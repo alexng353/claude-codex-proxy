@@ -1,0 +1,323 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { pbkdf2Sync } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { handleRequest } from "../src/app";
+import { setAuthenticator } from "../src/hygiene-api";
+import { emptyState } from "../src/hygiene";
+import { flushWakes, loadState, resetGateCache, setGateDeps, shieldSignature } from "../src/hygiene-gate";
+import { callHygieneTool, setHygieneFetcher, ROUTES, HYGIENE_TOOL_NAMES } from "../src/hygiene-mcp";
+
+const BUBBLE = "0b7c3073-04a4-404f-87d1-50e7f6359ba1";
+const OTHER_CHAT = "01a22444-f531-7490-b7bd-978a7062e4c0";
+const START = Date.parse("2026-11-28T15:05:00Z");
+const MIN = 60_000;
+const iso = (ms: number) => new Date(ms).toISOString();
+let clock = START;
+let dir: string;
+let saved: Record<string, string | undefined>;
+let wakes: Array<{ id: string; thread: string; text: string }>;
+beforeEach(() => {
+  saved = Object.fromEntries(["HYGIENE_GATE_STATE", "HYGIENE_GATE_DISABLED_FILE", "HYGIENE_GATE_REMOTE", "PROXY_STATE_DIR", "PROXY_API_KEY"].map(k => [k, process.env[k]]));
+  dir = mkdtempSync(join(tmpdir(), "settings-lock-test-"));
+  process.env.PROXY_STATE_DIR = dir;
+  process.env.HYGIENE_GATE_STATE = join(dir, "gate.json");
+  process.env.HYGIENE_GATE_DISABLED_FILE = join(dir, "disabled");
+  process.env.PROXY_API_KEY = "local-test-key";
+  delete process.env.HYGIENE_GATE_REMOTE;
+  clock = START;
+  wakes = [];
+  resetGateCache();
+  setGateDeps({ now: () => clock, bypassWords: () => "apple birch cloud", wake: async w => { wakes.push(w); return "sent"; } });
+  writeFileSync(process.env.HYGIENE_GATE_STATE, JSON.stringify(emptyState(iso(START + 86400_000))));
+  setAuthenticator(async token => token === "phone" ? { id: "phone", name: "phone", role: "phone" } : token === "agent" ? { id: "agent", name: "agent", role: "agent" } : null);
+  setHygieneFetcher(async (route, body) => {
+    const r = ROUTES[route];
+    const reply = await http(r.path, body, "local-test-key", false, r.method);
+    return { status: reply.code, body: reply.body };
+  });
+});
+afterEach(async () => {
+  await flushWakes();
+  setAuthenticator();
+  setHygieneFetcher();
+  setGateDeps({});
+  resetGateCache();
+  for (const [k, v] of Object.entries(saved)) v === undefined ? delete process.env[k] : process.env[k] = v;
+  rmSync(dir, { recursive: true, force: true });
+});
+async function http(path: string, body?: unknown, token = "phone", forwarded = true, method = "POST") {
+  const r = await handleRequest(new Request(`http://localhost${path}`, {
+    method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...(forwarded ? { "x-forwarded-for": "100.64.1.1" } : {}) },
+    ...(method === "POST" ? { body: JSON.stringify(body) } : {}),
+  }), "127.0.0.1");
+  return { code: r.status, body: await r.json() as any };
+}
+const api = (path: string, body?: unknown, token = "phone") => http(`/hygiene/api/v1${path}`, body, token);
+const local = (path: string, body?: unknown, method = "POST") => http(path, body, "local-test-key", false, method);
+const status = () => http("/hygiene/api/v1/status", undefined, "phone", true, "GET");
+const lock = async () => (await status()).body.screen_time_lock;
+const wakeOff = { field: "bedtime_enabled", before: true, after: false };
+const ask = (id = "req-1", change: unknown = wakeOff, reason = "Flight lands at 02:00") => api("/screen-time/change", { id, reason, change });
+const decide = (approve = true, id = "req-1", meta: unknown = { threadId: BUBBLE }) =>
+  callHygieneTool(approve ? "screen_time_change_approve" : "screen_time_change_deny", { id, reason: "Travel" }, meta);
+const bubbleSet = (field: string, value: unknown, meta: unknown = { threadId: BUBBLE }) =>
+  callHygieneTool("screen_time_set", { field, value, reason: "Alex asked in chat" }, meta);
+
+const SALT = Buffer.from("0123456789abcdef0123456789abcdef");
+const passcodeBody = (code = "4821093756", salt = SALT, iterations = 100_000) => ({
+  kdf: "pbkdf2-sha256", iterations, digits: 10, salt: salt.toString("base64"),
+  hash: pbkdf2Sync(code, salt, iterations, 32, "sha256").toString("base64"),
+});
+
+function report(extra: Record<string, unknown> = {}) {
+  return {
+    version: 1, build: "202611290100", reported_at: iso(clock), authorization: "approved", time_zone: "Asia/Jakarta",
+    bedtime_enabled: true, late_start_minute: 1380, full_start_minute: 0, wake_minute: 420,
+    late_app_count: 2, late_category_count: 0, late_web_count: 0, allowlist_app_count: 5, allowlist_category_count: 0,
+    allowlist_web_count: 1, scheduled_at: null, adult_filter_enabled: true, adult_filter_applied: true,
+    adult_filter_unlock_until: null, bedtime_full_from: true, ...extra,
+  };
+}
+
+const use = (id: string, extra: Record<string, unknown> = {}) => ({
+  id, at: iso(clock - 30 * MIN), outcome: "unlocked", failures: 0, build: "202611290100",
+  changes: [{ field: "wake_minute", before: 420, after: 570 }, { field: "late_apps", before: "2 apps, 0 sites (a1b2c3)", after: "1 app, 0 sites (d4e5f6)" }],
+  ...extra,
+});
+
+test("a change request persists, wakes Bubble once, changes nothing, and rejects a changed replay", async () => {
+  const sigBefore = shieldSignature();
+  const first = await ask();
+  expect(first.code).toBe(200);
+  expect(first.body).toMatchObject({ ok: true, id: "req-1", status: "pending", duplicate: false });
+  expect(first.body.gate.screen_time_lock.changes).toEqual([]);
+  await flushWakes();
+  expect(wakes).toHaveLength(1);
+  expect(wakes[0].thread).toBe(BUBBLE);
+  expect(wakes[0].text).toContain("req-1");
+  expect(wakes[0].text).toContain("Bedtime block on → off");
+  expect(wakes[0].text).toContain("Flight lands at 02:00");
+  expect(wakes[0].text).toContain("screen_time_change_approve");
+  resetGateCache();
+  expect((await ask()).body.duplicate).toBe(true);
+  await flushWakes();
+  expect(wakes).toHaveLength(1);
+  expect((await ask("req-1", wakeOff, "another reason")).code).toBe(409);
+  expect((await ask("req-1", { field: "bedtime_enabled", before: false, after: true })).code).toBe(409);
+  expect((await lock()).changes).toEqual([]);
+  expect((await lock()).requests).toEqual([{ id: "req-1", status: "pending" }]);
+  expect(shieldSignature()).toBe(sigBefore);
+});
+
+test("a request is validated before anything is stored; agents and strangers are refused", async () => {
+  for (const change of [
+    null, {}, { field: "nope", before: 1, after: 2 }, { field: "wake_minute", before: 420, after: 10 },
+    { field: "wake_minute", before: 420, after: 420 }, { field: "wake_minute", before: 420, after: 600.5 },
+    { field: "bedtime_enabled", before: true, after: "false" },
+    // The adult filter has no off switch, from the phone or from Bubble.
+    { field: "adult_filter_enabled", before: true, after: false },
+    { field: "late_apps", before: null, after: true }, { field: "late_apps", before: 3, after: "pick" },
+    { field: "gate_enabled", before: true, after: false, extra: 1 },
+  ]) expect((await ask("req-x", change)).code).toBe(400);
+  for (const body of [{ id: "bad/id", reason: "x", change: wakeOff }, { id: "a", reason: " ", change: wakeOff }, { id: "a", reason: "x".repeat(1001), change: wakeOff }, { id: "a", reason: "x", change: wakeOff, more: 1 }])
+    expect((await api("/screen-time/change", body)).code).toBe(400);
+  expect((await api("/screen-time/change", { id: "a", reason: "x", change: wakeOff }, "agent")).code).toBe(403);
+  expect((await api("/screen-time/change", { id: "a", reason: "x", change: wakeOff }, "nobody")).code).toBe(401);
+  expect(loadState().settingsLock?.requests ?? []).toEqual([]);
+  await flushWakes();
+  expect(wakes).toHaveLength(0);
+});
+
+test("only Bubble approves, by id; the approval reaches the phone once and expires", async () => {
+  await ask();
+  expect((await decide(true, "req-1", { threadId: OTHER_CHAT })).isError).toBe(true);
+  expect((await decide(true, "req-1", null)).isError).toBe(true);
+  // The local route checks the stamped caller too.
+  expect((await local("/hygiene/screen-time/change/approve", { id: "req-1", reason: "x", by: `chat:${OTHER_CHAT}` })).code).toBe(403);
+  expect((await lock()).changes).toEqual([]);
+  expect((await decide(true, "nope")).isError).toBe(true);
+  const sigBefore = shieldSignature();
+  const r = await decide();
+  expect(r.isError).toBe(false);
+  // Approving wakes the phone so it can apply the change.
+  expect(shieldSignature()).not.toBe(sigBefore);
+  const l = await lock();
+  expect(l.changes).toEqual([{ id: "req-1", source: "request", field: "bedtime_enabled", before: true, after: false, expires_at: iso(clock + 15 * MIN) }]);
+  expect(l.requests).toEqual([{ id: "req-1", status: "approved" }]);
+  // Repeating the same decision is idempotent; reversing it is refused.
+  expect((await decide()).isError).toBe(false);
+  expect((await decide(false)).isError).toBe(true);
+  clock += 15 * MIN;
+  expect((await lock()).changes).toEqual([]);
+  expect((await lock()).requests).toEqual([{ id: "req-1", status: "expired" }]);
+});
+
+test("a request that waited 15 minutes cannot be approved; a denial grants nothing", async () => {
+  await ask("old");
+  clock += 15 * MIN;
+  expect((await decide(true, "old")).isError).toBe(true);
+  expect((await lock()).requests).toEqual([{ id: "old", status: "expired" }]);
+  await ask("req-2");
+  expect((await decide(false, "req-2")).isError).toBe(false);
+  expect((await lock()).changes).toEqual([]);
+  expect((await lock()).requests).toContainEqual({ id: "req-2", status: "denied" });
+});
+
+test("the phone reports the result once; an applied change never comes back", async () => {
+  await ask();
+  await decide();
+  expect((await api("/screen-time/change/result", { id: "req-1", result: "applied", before: true, after: false })).code).toBe(200);
+  expect((await lock()).changes).toEqual([]);
+  expect((await lock()).requests).toEqual([{ id: "req-1", status: "applied" }]);
+  // A retry of the same report is fine; a different outcome is refused.
+  expect((await api("/screen-time/change/result", { id: "req-1", result: "applied", before: true, after: false })).code).toBe(200);
+  expect((await api("/screen-time/change/result", { id: "req-1", result: "stale" })).code).toBe(409);
+  expect((await api("/screen-time/change/result", { id: "missing", result: "applied" })).code).toBe(404);
+  await ask("req-3", { field: "wake_minute", before: 420, after: 480 });
+  // Only an approved change has a result.
+  expect((await api("/screen-time/change/result", { id: "req-3", result: "applied" })).code).toBe(409);
+  expect((await api("/screen-time/change/result", { id: "req-1", result: "weird" })).code).toBe(400);
+  expect(loadState().settingsLock!.requests.find(r => r.id === "req-1")).toMatchObject({ status: "applied", result: { result: "applied", before: true, after: false }, resultBy: "cairn:phone" });
+});
+
+test("a stale result wakes Bubble so the change can be asked again", async () => {
+  await ask("req-s", { field: "wake_minute", before: 420, after: 480 });
+  await decide(true, "req-s");
+  await flushWakes();
+  wakes = [];
+  expect((await api("/screen-time/change/result", { id: "req-s", result: "stale", before: 450 })).code).toBe(200);
+  await flushWakes();
+  expect(wakes).toHaveLength(1);
+  expect(wakes[0].text).toContain("req-s");
+  expect(wakes[0].text).toContain("stale");
+});
+
+test("Bubble changes settings from the proxy where Apple allows; only Bubble", async () => {
+  expect((await bubbleSet("wake_minute", 540, { threadId: OTHER_CHAT })).isError).toBe(true);
+  expect((await bubbleSet("adult_filter_enabled", false)).isError).toBe(true);
+  expect((await bubbleSet("wake_minute", 5)).isError).toBe(true);
+  expect((await local("/hygiene/screen-time/set", { field: "wake_minute", value: 540, reason: "x", by: `chat:${OTHER_CHAT}` })).code).toBe(403);
+  expect((await lock()).changes).toEqual([]);
+  expect((await bubbleSet("wake_minute", 540)).isError).toBe(false);
+  let changes = (await lock()).changes;
+  expect(changes).toHaveLength(1);
+  expect(changes[0]).toMatchObject({ source: "bubble", field: "wake_minute", before: null, after: 540, expires_at: iso(clock + 24 * 60 * MIN) });
+  // A newer value for the same field replaces the older one, so the phone never applies both.
+  clock += MIN;
+  expect((await bubbleSet("wake_minute", 600)).isError).toBe(false);
+  changes = (await lock()).changes;
+  expect(changes.map((c: any) => c.after)).toEqual([600]);
+  // Opaque app picks: Bubble can only open the picker once on the phone.
+  expect((await bubbleSet("late_apps", "pick")).isError).toBe(false);
+  expect((await bubbleSet("late_apps", 3)).isError).toBe(true);
+  expect((await lock()).changes.map((c: any) => c.field).sort()).toEqual(["late_apps", "wake_minute"]);
+  clock += 24 * 60 * MIN;
+  expect((await lock()).changes).toEqual([]);
+});
+
+test("the passcode hash is provisioned locally only, and status carries it to the phone", async () => {
+  expect((await lock()).passcode).toBeNull();
+  // Through Tailscale (forwarded) the local route is unreachable.
+  expect((await http("/hygiene/screen-time/passcode", passcodeBody(), "local-test-key", true)).code).toBe(403);
+  expect((await http("/hygiene/screen-time/passcode", passcodeBody(), "wrong", false)).code).toBe(401);
+  for (const bad of [
+    { ...passcodeBody(), kdf: "md5" }, { ...passcodeBody(), iterations: 10 }, { ...passcodeBody(), digits: 4 },
+    { ...passcodeBody(), salt: "short" }, { ...passcodeBody(), hash: Buffer.alloc(16).toString("base64") },
+    { ...passcodeBody(), plaintext: "4821093756" },
+  ]) expect((await local("/hygiene/screen-time/passcode", bad)).code).toBe(400);
+  const body = passcodeBody("4821093756", SALT, 600_000);
+  const set = await local("/hygiene/screen-time/passcode", body);
+  expect(set.code).toBe(200);
+  expect(set.body).toMatchObject({ ok: true, generation: 1, duplicate: false });
+  expect((await lock()).passcode).toEqual({ ...body, generation: 1 });
+  // The POST is retried after a lost answer: same hash, same generation.
+  expect((await local("/hygiene/screen-time/passcode", body)).body).toMatchObject({ generation: 1, duplicate: true });
+  const next = passcodeBody("7777777777", Buffer.from("fedcba9876543210fedcba9876543210"), 600_000);
+  expect((await local("/hygiene/screen-time/passcode", next)).body.generation).toBe(2);
+  expect((await lock()).passcode.generation).toBe(2);
+  await flushWakes();
+  expect(wakes.some(w => w.text.includes("passcode") && w.text.includes("generation 2"))).toBe(true);
+  for (const w of wakes) expect(w.text).not.toContain(next.hash);
+});
+
+test("Bubble resets the passcode's failure lockout; no other chat can, and the MCP view never shows the hash", async () => {
+  await local("/hygiene/screen-time/passcode", passcodeBody());
+  expect((await lock()).reset_generation).toBe(0);
+  expect((await callHygieneTool("screen_time_passcode_reset", { reason: "typo storm" }, { threadId: OTHER_CHAT })).isError).toBe(true);
+  expect((await callHygieneTool("screen_time_passcode_reset", { reason: "" }, { threadId: BUBBLE })).isError).toBe(true);
+  expect((await local("/hygiene/screen-time/passcode/reset", { reason: "x", by: `chat:${OTHER_CHAT}` })).code).toBe(403);
+  expect((await lock()).reset_generation).toBe(0);
+  expect((await callHygieneTool("screen_time_passcode_reset", { reason: "Alex mistyped offline" }, { threadId: BUBBLE })).isError).toBe(false);
+  expect((await lock()).reset_generation).toBe(1);
+  const view = await callHygieneTool("screen_time_lock_status", {}, { threadId: BUBBLE });
+  expect(view.isError).toBe(false);
+  expect(view.text).toContain("generation 1");
+  expect(view.text).toContain("reset 1");
+  expect(JSON.stringify(view)).not.toContain(passcodeBody().hash);
+  expect(JSON.stringify(view)).not.toContain(passcodeBody().salt);
+  expect(JSON.stringify((await local("/hygiene/screen-time/lock", undefined, "GET")).body)).not.toContain(passcodeBody().hash);
+  expect(HYGIENE_TOOL_NAMES).toContain("screen_time_set");
+});
+
+test("passcode uses, failed tries included, are stored once and Bubble gets the diff", async () => {
+  const uses = [use("use-1"), use("use-2", { outcome: "failed", failures: 3, changes: [] }), use("use-3", { outcome: "locked_out", failures: 10, changes: [] })];
+  const r = await api("/screen-time/passcode-uses", { uses });
+  expect(r.code).toBe(200);
+  expect(r.body.acknowledged).toEqual(["use-1", "use-2", "use-3"]);
+  await flushWakes();
+  expect(wakes).toHaveLength(1);
+  const text = wakes[0].text;
+  expect(text).toContain("passcode");
+  expect(text).toContain("Wake time 07:00 → 09:30");
+  expect(text).toContain("Late-night apps 2 apps, 0 sites (a1b2c3) → 1 app, 0 sites (d4e5f6)");
+  expect(text).toContain("failed try (3 of 10)");
+  expect(text).toContain("locked out");
+  // A retry after a lost answer stores nothing new and wakes no one.
+  expect((await api("/screen-time/passcode-uses", { uses })).body.acknowledged).toEqual(["use-1", "use-2", "use-3"]);
+  await flushWakes();
+  expect(wakes).toHaveLength(1);
+  expect(loadState().settingsLock!.uses).toHaveLength(3);
+  expect(loadState().settingsLock!.uses![0]).toMatchObject({ id: "use-1", device_id: "phone" });
+});
+
+test("passcode-use reports are strictly validated", async () => {
+  for (const bad of [
+    {}, { uses: "x" }, { uses: [use("u", { outcome: "maybe" })] }, { uses: [use("u", { changes: [{ field: "secret", before: 1, after: 2 }] })] },
+    { uses: [use("u", { changes: [{ field: "wake_minute", before: 1, after: "x".repeat(81) }] })] },
+    { uses: [use("u", { passcode: "1234567890" })] }, { uses: [use("bad/id")] }, { uses: Array.from({ length: 51 }, (_, i) => use(`u${i}`)) },
+    { uses: [use("u")], extra: true },
+  ]) expect((await api("/screen-time/passcode-uses", bad)).code).toBe(400);
+  expect((await api("/screen-time/passcode-uses", { uses: [use("u")] }, "agent")).code).toBe(403);
+  expect(loadState().settingsLock?.uses ?? []).toEqual([]);
+});
+
+test("old builds' Screen Time reports are accepted unchanged; a build that drops the lock wakes Bubble", async () => {
+  const old = report();
+  delete (old as any).bedtime_full_from;
+  expect((await api("/screen-time/status", old)).code).toBe(200);
+  expect((await api("/screen-time/status", report())).code).toBe(200);
+  await flushWakes();
+  expect(wakes).toHaveLength(0);
+  expect((await api("/screen-time/status", report({ settings_lock: true }))).code).toBe(200);
+  expect((await api("/screen-time/status", report({ settings_lock: "yes" }))).code).toBe(400);
+  await flushWakes();
+  expect(wakes).toHaveLength(0);
+  clock += MIN;
+  expect((await api("/screen-time/status", report({ build: "202611200000" }))).code).toBe(200);
+  await flushWakes();
+  expect(wakes).toHaveLength(1);
+  expect(wakes[0].text).toContain("202611200000");
+  expect(wakes[0].text).toContain("settings lock");
+  // Once per drop, not once per report.
+  clock += MIN;
+  await api("/screen-time/status", report({ build: "202611200000" }));
+  await flushWakes();
+  expect(wakes).toHaveLength(1);
+});
+
+test("the lock routes follow the hygiene kill switch like bedtime requests", async () => {
+  writeFileSync(process.env.HYGIENE_GATE_DISABLED_FILE!, "");
+  expect((await ask()).code).toBe(503);
+});

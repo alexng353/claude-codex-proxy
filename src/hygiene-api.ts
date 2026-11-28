@@ -11,7 +11,7 @@ import { weightReviews } from "./weight-worker";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { addDays, localTime, parseMoveItems, type ProofKind } from "./hygiene";
-import { adultFilterBypass, screenTimeReport, bedtimeAction, chargeMoves, refreshFaults, gateDisabled, gateStatus, moveRequest, noteDeviceZone, proofDays, proofFile, shieldBypass, submitProof, type ProofTarget } from "./hygiene-gate";
+import { adultFilterBypass, screenTimeReport, bedtimeAction, chargeMoves, refreshFaults, gateDisabled, gateStatus, moveRequest, noteDeviceZone, proofDays, proofFile, screenTimeLockStatus, settingsLockAction, shieldBypass, submitProof, type ProofTarget } from "./hygiene-gate";
 import { parseScreenTime } from "./hygiene-screen-time";
 import { passThrough, remoteGate } from "./hygiene-remote";
 
@@ -129,11 +129,13 @@ function status() {
     suspensions: s.suspensions,
     cancellations: s.cancellations,
     skips: s.skips,
+    // Absent on proxies before the settings lock; older Cairn builds ignore it.
+    screen_time_lock: screenTimeLockStatus(),
   };
 }
 
-/** Stop before buffering more than 4 KiB, including on followers and chunked requests. */
-async function boundedConfigBody(request: Request): Promise<string | Response> {
+/** Stop before buffering more than `limit` bytes, including on followers and chunked requests. */
+async function boundedConfigBody(request: Request, limit = 4096): Promise<string | Response> {
   const reader = request.body?.getReader();
   if (!reader) return json({ error: "body must be JSON" }, 400);
   const chunks: Uint8Array[] = [];
@@ -143,9 +145,9 @@ async function boundedConfigBody(request: Request): Promise<string | Response> {
       const { done, value } = await reader.read();
       if (done) break;
       bytes += value.byteLength;
-      if (bytes > 4096) {
+      if (bytes > limit) {
         await reader.cancel();
-        return json({ error: "body exceeds 4 KiB" }, 413);
+        return json({ error: `body exceeds ${limit / 1024} KiB` }, 413);
       }
       chunks.push(value);
     }
@@ -157,13 +159,21 @@ async function boundedConfigBody(request: Request): Promise<string | Response> {
   }
 }
 
+/** Cairn's settings-lock routes (hygiene-settings-lock.ts), each with its own body limit. */
+const LOCK_ROUTES: Record<string, { action: "request" | "result" | "uses"; limit: number }> = {
+  "/screen-time/change": { action: "request", limit: 4096 },
+  "/screen-time/change/result": { action: "result", limit: 4096 },
+  "/screen-time/passcode-uses": { action: "uses", limit: 64 * 1024 },
+};
+
 /** Routes under /hygiene/api/v1. Null for other paths. */
 export async function handleHygieneApi(request: Request, url: URL): Promise<Response | null> {
   if (url.pathname !== API_PREFIX && !url.pathname.startsWith(`${API_PREFIX}/`)) return null;
   const path = url.pathname.slice(API_PREFIX.length);
   let configBody: string | undefined;
-  if (request.method === "POST" && (path === "/screen-time/status" || path === "/adult-filter/bypass")) {
-    const bounded = await boundedConfigBody(request);
+  const lockRoute = request.method === "POST" ? LOCK_ROUTES[path] : undefined;
+  if (request.method === "POST" && (path === "/screen-time/status" || path === "/adult-filter/bypass" || lockRoute)) {
+    const bounded = await boundedConfigBody(request, lockRoute?.limit);
     if (bounded instanceof Response) return bounded;
     configBody = bounded;
     request = new Request(request, { body: bounded });
@@ -177,6 +187,11 @@ export async function handleHygieneApi(request: Request, url: URL): Promise<Resp
   if (configBody !== undefined) {
     let body;
     try { body = JSON.parse(configBody); } catch { return json({ error: "body must be JSON" }, 400); }
+    if (lockRoute) {
+      if (gateDisabled()) return json({ error: "hygiene gate is disabled" }, 503);
+      const result = await settingsLockAction(lockRoute.action, body, `cairn:${who.id}`);
+      return result.ok ? json({ ...result, gate: status() }) : json({ error: result.error }, result.statusCode);
+    }
     if (path === "/screen-time/status") {
       const report = parseScreenTime(body);
       if (!report) return json({ error: "invalid Screen Time v1 report: required config fields only" }, 400);

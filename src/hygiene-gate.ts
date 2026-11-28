@@ -11,6 +11,7 @@
 import { adultFilterUnlockUntil, bypassAdultFilter } from "./hygiene-adult-filter";
 import { screenTimeView, storeScreenTime, type ScreenTimeReport } from "./hygiene-screen-time";
 import { BEDTIME_MS, BEDTIME_OWNER, bedtimeFreeStatus, freeBedtime, bedtimeUnlockUntil, bypassBedtime, chargeBedtime, decideBedtime, requestBedtime, type BedtimeResult } from "./hygiene-bedtime";
+import { LOCK_OWNER, bubbleSet, changeResult, decideChange, lockLog, lockSignature, lockView, noteLockReport, recordUses, requestChange, resetPasscode, setPasscode, type LockResult } from "./hygiene-settings-lock";
 import { createHash } from "node:crypto";
 import { readFixStatus, type FixRef } from "./hygiene-fix";
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
@@ -530,6 +531,8 @@ export async function flushWakes(): Promise<void> {
     await refreshFaults();
     if (loadState().bedtime?.requests.some(r => r.status === "pending" && !r.notificationQueuedAt && Date.parse(r.at) + BEDTIME_MS > deps.now()))
       await serialized(async () => { queueBedtimeRequests(structuredClone(loadState())); });
+    if (loadState().settingsLock?.notices?.some(n => !n.queuedAt))
+      await serialized(async () => { queueLockNotices(structuredClone(loadState())); });
   }
   try {
     queueNotices(deps.now());
@@ -938,11 +941,65 @@ export async function bedtimeAction(action: "free" | "request" | "bypass" | "app
 }
 
 export async function screenTimeReport(report: ScreenTimeReport, deviceId: string): Promise<void> {
-  await serialized(async () => {
+  const noticed = await serialized(async () => {
     const state = structuredClone(loadState());
+    const previous = state.screenTime?.find(r => r.device_id === deviceId);
     storeScreenTime(state, report, deviceId, deps.now());
+    const dropped = noteLockReport(state, previous, report, deviceId, deps.now());
     saveState(state);
+    if (dropped) queueLockNotices(state);
+    return dropped;
   });
+  if (noticed) kickWakes();
+}
+
+/** Saved before queueing; a notice that could not be queued retries through the wake timer. */
+function queueLockNotices(state: GateState): void {
+  const now = deps.now();
+  for (const n of state.settingsLock?.notices ?? []) {
+    if (n.queuedAt) continue;
+    // A request Bubble can no longer decide is not worth a wake.
+    if (n.expiresAt && Date.parse(n.expiresAt) <= now) { n.queuedAt = new Date(now).toISOString(); saveState(state); continue; }
+    const hash = createHash("sha256").update(`settings-lock/${n.id}`).digest("hex").slice(0, 12);
+    try {
+      enqueueWake(statePath(), { id: `hygiene-notice-${Date.parse(n.at)}-${hash}`, thread: LOCK_OWNER, at: n.at, text: n.text });
+      n.queuedAt = new Date(now).toISOString();
+      saveState(state);
+    } catch (error) {
+      console.error("hygiene-gate: could not queue a settings-lock notice:", (error as Error).message);
+    }
+  }
+}
+
+export type LockAction = "request" | "approve" | "deny" | "set" | "result" | "passcode" | "reset" | "uses";
+
+/** Every settings-lock change, under the gate's lock; `by` is the authenticated caller. */
+export async function settingsLockAction(action: LockAction, input: unknown, by = "local"): Promise<LockResult> {
+  const result = await serialized(async () => {
+    const state = structuredClone(loadState());
+    const now = deps.now();
+    const before = state.settingsLock?.notices?.length ?? 0;
+    const deviceId = by.replace(/^cairn:/, "");
+    const result = action === "request" ? requestChange(state, input, by, now)
+      : action === "approve" || action === "deny" ? decideChange(state, input, action === "approve", now)
+      : action === "set" ? bubbleSet(state, input, now)
+      : action === "result" ? changeResult(state, input, by, now)
+      : action === "passcode" ? setPasscode(state, input, by, now)
+      : action === "reset" ? resetPasscode(state, input, now)
+      : recordUses(state, input, deviceId, now);
+    if (result.ok) {
+      saveState(state);
+      if ((state.settingsLock?.notices?.length ?? 0) !== before || state.settingsLock?.notices?.some(n => !n.queuedAt)) queueLockNotices(state);
+    }
+    return result;
+  });
+  if (result.ok) kickWakes();
+  return result;
+}
+
+/** The phone's part of status; kept out of gateStatus so no local status read carries the hash. */
+export function screenTimeLockStatus() {
+  return lockView(loadState(), deps.now());
 }
 
 export async function adultFilterBypass(phrase: unknown) {
@@ -1515,7 +1572,9 @@ export function startGymPolling(intervalMs?: number): () => Promise<void> {
  */
 export function shieldSignature(): string {
   const status = gateStatus();
-  return `${status.state}|${status.bypass.activeUntil ?? ""}|${status.badge}${status.bedtime_unlock_until ? `|bedtime:${status.bedtime_unlock_until}` : ""}${status.adult_filter_unlock_until ? `|adult-filter:${status.adult_filter_unlock_until}` : ""}${status.bedtime_full_from ? `|bedtime-full:${status.bedtime_full_from}` : ""}`;
+  // An approved settings change wakes Cairn so it can apply it.
+  const lock = lockSignature(loadState(), deps.now());
+  return `${status.state}|${status.bypass.activeUntil ?? ""}|${status.badge}${status.bedtime_unlock_until ? `|bedtime:${status.bedtime_unlock_until}` : ""}${status.adult_filter_unlock_until ? `|adult-filter:${status.adult_filter_unlock_until}` : ""}${status.bedtime_full_from ? `|bedtime-full:${status.bedtime_full_from}` : ""}${lock ? `|settings-lock:${lock}` : ""}`;
 }
 
 /** Wakes Cairn when the shield signature changes (authority only; never under tests). */
@@ -2089,6 +2148,18 @@ export async function handleHygieneRoute(request: Request, url: URL): Promise<Re
     if (!body || typeof body !== "object" || Array.isArray(body)) return Response.json({ error: "body must be an object" }, { status: 400 });
     const result = await bedtimeAction(bedtimeDecision[1] as "approve" | "deny", body);
     return result.ok ? Response.json({ ...result, gate: gateStatus() }) : Response.json({ error: result.error }, { status: result.statusCode });
+  }
+  // Settings-lock administration: Bubble's MCP tools and the passcode provisioning script.
+  if (url.pathname === "/hygiene/screen-time/lock" && request.method === "GET") return Response.json(lockLog(loadState(), deps.now()));
+  const lockRoute = /^\/hygiene\/screen-time\/(change\/approve|change\/deny|set|passcode|passcode\/reset)$/.exec(url.pathname);
+  if (lockRoute && request.method === "POST") {
+    if (gateDisabled()) return Response.json({ error: "hygiene gate is disabled" }, { status: 503 });
+    let body;
+    try { body = await request.json(); } catch { return Response.json({ error: "body must be JSON" }, { status: 400 }); }
+    const actions: Record<string, LockAction> = { "change/approve": "approve", "change/deny": "deny", set: "set", passcode: "passcode", "passcode/reset": "reset" };
+    const action = actions[lockRoute[1]];
+    const result = await settingsLockAction(action, body, action === "passcode" ? "local:provision" : undefined);
+    return result.ok ? Response.json(result) : Response.json({ error: result.error }, { status: result.statusCode });
   }
   // The whole state, for proxies that follow this gate (hygiene-remote.ts). Local callers only.
   if (url.pathname === "/hygiene/state" && request.method === "GET") return Response.json(loadState());

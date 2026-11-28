@@ -31,6 +31,7 @@
  *   Uplifting by its start plus a grace locks until a qualifying session.
  */
 import type { ScreenTimeSnapshot } from "./hygiene-screen-time";
+import type { SettingsLockState } from "./hygiene-settings-lock";
 import type { FixRef, FixStatus } from "./hygiene-fix";
 import { createHash } from "node:crypto";
 import type { BypassPhraseState } from "./bypass-phrase";
@@ -239,6 +240,8 @@ export type GateState = {
   shieldBypasses?: ShieldBypass[];
   /** Latest received configuration per authenticated device, no report history. */
   screenTime?: ScreenTimeSnapshot[];
+  /** Cairn's read-only Screen Time settings: change requests, the passcode hash, its uses. */
+  settingsLock?: SettingsLockState;
   adultFilter?: { unlockUntil?: string } & BypassPhraseState;
   /** Phone-only bedtime grants; never opens the hygiene gate. */
   bedtime?: {

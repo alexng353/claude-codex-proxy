@@ -185,7 +185,13 @@ describe("tools reach only their fixed local routes", () => {
   });
 
   test("the route table separates hygiene from bedtime decisions", () => {
-    expect(Object.values(ROUTES).map((r) => `${r.method} ${r.path}`)).toEqual(["GET /hygiene/status", "POST /hygiene/skip", "POST /hygiene/unskip", "POST /hygiene/bedtime/approve", "POST /hygiene/bedtime/deny"]);
+    expect(Object.values(ROUTES).map((r) => `${r.method} ${r.path}`)).toEqual([
+      "GET /hygiene/status", "POST /hygiene/skip", "POST /hygiene/unskip", "POST /hygiene/bedtime/approve", "POST /hygiene/bedtime/deny",
+      "POST /hygiene/screen-time/change/approve", "POST /hygiene/screen-time/change/deny", "POST /hygiene/screen-time/set",
+      "POST /hygiene/screen-time/passcode/reset", "GET /hygiene/screen-time/lock",
+    ]);
+    // The provisioning route is the script's, never a tool's.
+    expect(Object.values(ROUTES).map((r): string => r.path)).not.toContain("/hygiene/screen-time/passcode");
   });
 
   test("over HTTP, every request any tool makes goes to one of them", async () => {

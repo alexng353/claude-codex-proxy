@@ -15,6 +15,7 @@
  */
 import { summarizeScreenTime } from "./hygiene-screen-time";
 import { BEDTIME_OWNER } from "./hygiene-bedtime";
+import { LOCK_FIELDS, describeLockLog } from "./hygiene-settings-lock";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -32,6 +33,11 @@ export const ROUTES = {
   unskip: { method: "POST", path: "/hygiene/unskip" },
   bedtimeApprove: { method: "POST", path: "/hygiene/bedtime/approve" },
   bedtimeDeny: { method: "POST", path: "/hygiene/bedtime/deny" },
+  lockApprove: { method: "POST", path: "/hygiene/screen-time/change/approve" },
+  lockDeny: { method: "POST", path: "/hygiene/screen-time/change/deny" },
+  lockSet: { method: "POST", path: "/hygiene/screen-time/set" },
+  lockReset: { method: "POST", path: "/hygiene/screen-time/passcode/reset" },
+  lockStatus: { method: "GET", path: "/hygiene/screen-time/lock" },
 } as const;
 export type Route = keyof typeof ROUTES;
 
@@ -46,6 +52,35 @@ export const HYGIENE_TOOLS = [
     description: `Bubble only: ${action} a pending Cairn bedtime permission request by id. Approval grants 15 minutes from now and is logged as a bypass with an open debt; denial grants nothing. Requests expire after 15 minutes.`,
     inputSchema: { type: "object", properties: { id: { type: "string" }, reason: { type: "string", description: "Your reason for this decision." } }, required: ["id", "reason"], additionalProperties: false },
   })),
+  ...["approve", "deny"].map(action => ({
+    name: `screen_time_change_${action}`,
+    description: `Bubble only: ${action} a pending Cairn Screen Time settings change request by id (Cairn's settings are read-only; Alex asks for one change at a time). Approval lets the phone make exactly that change within 15 minutes; it unlocks nothing and is not a bypass. Requests expire after 15 minutes.`,
+    inputSchema: { type: "object", properties: { id: { type: "string" }, reason: { type: "string", description: "Your reason for this decision." } }, required: ["id", "reason"], additionalProperties: false },
+  })),
+  {
+    name: "screen_time_set",
+    description: "Bubble only: change one of Cairn's read-only Screen Time settings from here. Switches (bedtime_enabled, gate_enabled; adult_filter_enabled can only be turned on) take true/false, wake_minute takes 15-1365 (minutes after midnight). App picks are opaque to everyone but the phone, so late_apps, bedtime_allowlist and gate_keeps take \"pick\": Alex may choose those apps once on the phone. The phone applies it the next time Cairn is open or wakes, within 24 hours; a newer value for the same field replaces this one.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        field: { type: "string", enum: [...LOCK_FIELDS] },
+        value: { type: ["boolean", "integer", "string"], description: "true/false, a wake minute, or \"pick\"." },
+        reason: { type: "string", description: "Why, in one line; logged." },
+      },
+      required: ["field", "value", "reason"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "screen_time_passcode_reset",
+    description: "Bubble only: Cairn turns its offline Screen Time passcode off after 10 failed tries. This turns it back on (the phone clears its count on its next status read). Logged with your reason.",
+    inputSchema: { type: "object", properties: { reason: { type: "string" } }, required: ["reason"], additionalProperties: false },
+  },
+  {
+    name: "screen_time_lock_status",
+    description: "Cairn's Screen Time settings lock: recent change requests and their outcomes, whether the offline passcode is set (never the code or its hash), resets, and the passcode uses and failed tries the phone reported. Read-only.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
   {
     name: "hygiene_status",
     description:
@@ -257,6 +292,36 @@ export async function callHygieneTool(name: string, args: Record<string, unknown
         const r = await fetcher(name === "bedtime_unlock_approve" ? "bedtimeApprove" : "bedtimeDeny", { id: target, reason, by });
         if (r.status >= 400 || r.body?.ok === false) return done({ text: r.body?.error ?? `failed (${r.status})`, isError: true });
         return done({ text: r.body?.message ?? "done", isError: false });
+      }
+      case "screen_time_change_approve":
+      case "screen_time_change_deny":
+      case "screen_time_set":
+      case "screen_time_passcode_reset": {
+        if (chat !== BEDTIME_OWNER) return done({ text: "only Bubble may change Cairn's Screen Time settings", isError: true });
+        if (!reason) return done({ text: "a reason is required", isError: true });
+        let route: Route;
+        let body: Record<string, unknown>;
+        if (name === "screen_time_set") {
+          target = typeof args.field === "string" ? args.field : undefined;
+          route = "lockSet";
+          body = { field: args.field, value: args.value, reason, by };
+        } else if (name === "screen_time_passcode_reset") {
+          route = "lockReset";
+          body = { reason, by };
+        } else {
+          if (typeof args.id !== "string" || !/^[A-Za-z0-9._:-]{1,80}$/.test(args.id)) return done({ text: "id is required", isError: true });
+          target = args.id;
+          route = name === "screen_time_change_approve" ? "lockApprove" : "lockDeny";
+          body = { id: target, reason, by };
+        }
+        const r = await fetcher(route, body);
+        if (r.status >= 400 || r.body?.ok === false) return done({ text: r.body?.error ?? `failed (${r.status})`, isError: true }, { status: r.status });
+        return done({ text: r.body?.message ?? "done", isError: false }, { status: r.status });
+      }
+      case "screen_time_lock_status": {
+        const r = await fetcher("lockStatus");
+        if (r.status >= 400) return done({ text: r.body?.error ?? `failed (${r.status})`, isError: true });
+        return done({ text: describeLockLog(r.body), isError: false, structuredContent: r.body });
       }
       case "hygiene_status": {
         const r = await fetcher("status");

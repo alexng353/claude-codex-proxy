@@ -23,13 +23,15 @@ export type ScreenTimeReport = {
   adult_filter_unlock_until: string | null;
   /** Optional capability: this Cairn keeps the status's bedtime_full_from hold. Older builds omit it. */
   bedtime_full_from?: boolean;
+  /** Optional capability: this Cairn keeps its Screen Time settings read-only. Older builds omit it. */
+  settings_lock?: boolean;
 };
 export type ScreenTimeSnapshot = ScreenTimeReport & { device_id: string; received_at: string };
 const MINUTES = ["late_start_minute", "full_start_minute", "wake_minute"] as const;
 const COUNTS = ["late_app_count", "late_category_count", "late_web_count", "allowlist_app_count", "allowlist_category_count", "allowlist_web_count"] as const;
 const FLAGS = ["bedtime_enabled", "adult_filter_enabled", "adult_filter_applied"] as const;
 const KEYS = ["version", "build", "reported_at", "authorization", "time_zone", ...MINUTES, ...COUNTS, ...FLAGS, "scheduled_at", "adult_filter_unlock_until"] as const;
-const OPTIONAL = ["bedtime_full_from"] as const;
+const OPTIONAL = ["bedtime_full_from", "settings_lock"] as const;
 const ALLOWED: readonly string[] = [...KEYS, ...OPTIONAL];
 const ISO = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2})$/;
 function iso(v: unknown): v is string {

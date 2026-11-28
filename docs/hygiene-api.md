@@ -453,3 +453,109 @@ can receive ordinary justified/unjustified rulings and penance, but cannot excus
 or suspend hygiene items. The existing public debt `source` retains its meaning.
 The adult-filter bypass remains available and counted when the hygiene kill switch
 is set; its active grant still appears in status. Bedtime behavior is unchanged.
+
+## Screen Time settings lock
+
+Cairn keeps Settings > Bedtime · Screen Time and Gate · Screen Time read-only
+(Alex, Nov 29 WIB). The locked fields are `bedtime_enabled`, `wake_minute`,
+`adult_filter_enabled`, `gate_enabled` and the three app picks `late_apps`,
+`bedtime_allowlist` and `gate_keeps`. A change is a Bubble-approved request, a
+change Bubble makes here, or an offline passcode use that the phone reports
+later. None of these grants a bedtime unlock, opens the hygiene gate, pauses the
+adult filter or counts as a bypass. The adult filter can only be turned on, as
+before. Code: `src/hygiene-settings-lock.ts`.
+
+`GET /status` adds `screen_time_lock`:
+
+```json
+{ "version": 1,
+  "passcode": { "kdf": "pbkdf2-sha256", "iterations": 600000, "digits": 10, "salt": "<b64>", "hash": "<b64, 32 bytes>", "generation": 1 },
+  "reset_generation": 0,
+  "changes": [{ "id": "<id>", "source": "request", "field": "wake_minute", "before": 420, "after": 570, "expires_at": "<ISO>" }],
+  "requests": [{ "id": "<id>", "status": "approved" }] }
+```
+
+`passcode` is null until it is provisioned. `changes` lists the approved changes
+that the phone has not applied and that are not yet expired. `requests` lists the
+phone's last 20 requests. A status is `pending`, `approved`, `denied`, `expired`,
+`superseded`, `applied`, `stale` or `failed`. Older Cairn builds ignore the field.
+A new approval changes the phone-wake signature, so Cairn gets a silent push.
+The local `GET /hygiene/status` does not carry this field.
+
+### POST /screen-time/change
+
+`{ "id": "<new UUID>", "reason": "...", "change": { "field": "wake_minute", "before": 420, "after": 570 } }`
+
+This uses the same contract as `POST /bedtime/request`. The id has the same
+format, the reason is 1–1000 characters, and the proxy saves the request and
+wakes Bubble with its id, its change and the reason. A replay of the same id,
+reason and change is a duplicate. A replay that differs is `409`. A request
+expires after 15 minutes. The body is limited to 4 KiB and no other keys are
+accepted. For a switch or the wake time, `before` must be the phone's current
+value. For an app pick, `before` is null and `after` is `"pick"`: an approval
+lets Alex open that picker once. A change to the same value is `400`. At most
+20 requests can wait at once (`429`).
+
+Bubble decides with `screen_time_change_approve` or `screen_time_change_deny`
+`{id, reason}`. Only Bubble's Codex-stamped chat can use them, through the local
+routes `POST /hygiene/screen-time/change/approve|deny`. Those routes refuse any
+`by` other than Bubble. An approval is valid for 15 minutes from the decision. A
+repeated decision is idempotent; a reversed one is `409`. A newer approval for
+the same field supersedes an older one that the phone has not applied.
+
+### Bubble changes from the proxy
+
+`screen_time_set {field, value, reason}` (local route `POST /hygiene/screen-time/set`)
+is Bubble only. It takes `true`/`false` for a switch (the adult filter takes only
+`true`), 15–1365 for `wake_minute`, or `"pick"` for an app pick. Picks are opaque
+tokens that only the phone can make, so Bubble can only open the picker for Alex.
+The change appears in `changes` with `source: "bubble"` and `before: null` for
+24 hours. The phone applies it the next time Cairn is in the foreground or does a
+background refresh.
+
+### POST /screen-time/change/result
+
+`{ "id": "...", "result": "applied" | "stale" | "failed", "before"?: v, "after"?: v, "error"?: "..." }`
+
+The phone reports what it did with an approved change. Only an approved change
+takes a result. A late report for a change that expired after it was applied is
+accepted. Repeating the same result is idempotent; a different one is `409`.
+`stale` means that the phone's value no longer matched `before`, so nothing
+changed. A `stale` or `failed` result wakes Bubble.
+
+### Offline passcode
+
+The proxy stores only `{kdf, iterations, digits, salt, hash}`.
+`scripts/screen-time-passcode-provision.ts` sets them through the local route
+`POST /hygiene/screen-time/passcode`. No MCP tool reaches that route. A re-post
+of the same hash returns the same `generation`; a new hash increments it. The
+plaintext exists only in Alex's 1Password (Private vault). The script pipes it to
+`op item create --vault Private -` on stdin, and posts the hash only after op
+exits 0. The phone checks codes offline. It persists its failure count and
+measures the wait between tries on a monotonic clock, so a relaunch or a clock
+rollback does not reset either. After 10 failed tries the passcode is off until
+Bubble runs `screen_time_passcode_reset {reason}`, which increments
+`reset_generation`.
+
+`POST /screen-time/passcode-uses {"uses": [...]}` (1–50 uses, 64 KiB) reports
+every passcode event:
+`{id, at, outcome: "unlocked" | "failed" | "locked_out", failures, build?, changes: [{field, before, after}]}`.
+A value is a switch, an integer, or a summary of at most 80 characters such as
+`"2 apps, 0 sites (a1b2c3)"`, where the hex is a short digest of the opaque
+selection. Any other key is `400`. The proxy stores each id once, wakes Bubble
+with the diff of the new uses, and returns `acknowledged` with every id received.
+
+`screen_time_lock_status` gives Bubble the requests, decisions, results and uses,
+and says whether a passcode is set. It never returns the salt or the hash.
+`GET /hygiene/screen-time/lock` is the same view.
+
+### Builds without the lock
+
+A Screen Time report can carry the optional `settings_lock: true`. Older builds
+omit it, and their reports are accepted unchanged. If a device that reported
+`settings_lock: true` sends a report without it, Bubble is woken once: the phone
+now runs an older build that has no lock.
+
+Deploy order: proxy first. A proxy without this change rejects the new Cairn's
+Screen Time report (unknown key `settings_lock`, `400`) and answers `404` on the
+lock routes. Cairn then keeps its lock but cannot send requests or reports.
