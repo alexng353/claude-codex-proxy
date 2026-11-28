@@ -120,6 +120,8 @@ test("a request is validated before anything is stored; agents and strangers are
     { field: "adult_filter_enabled", before: true, after: false },
     { field: "late_apps", before: null, after: true }, { field: "late_apps", before: 3, after: "pick" },
     { field: "gate_enabled", before: true, after: false, extra: 1 },
+    // The phone always says what it has, so a stale approval can be told apart.
+    { field: "wake_minute", before: null, after: 600 }, { field: "gate_enabled", after: false },
   ]) expect((await ask("req-x", change)).code).toBe(400);
   for (const body of [{ id: "bad/id", reason: "x", change: wakeOff }, { id: "a", reason: " ", change: wakeOff }, { id: "a", reason: "x".repeat(1001), change: wakeOff }, { id: "a", reason: "x", change: wakeOff, more: 1 }])
     expect((await api("/screen-time/change", body)).code).toBe(400);
@@ -320,4 +322,23 @@ test("old builds' Screen Time reports are accepted unchanged; a build that drops
 test("the lock routes follow the hygiene kill switch like bedtime requests", async () => {
   writeFileSync(process.env.HYGIENE_GATE_DISABLED_FILE!, "");
   expect((await ask()).code).toBe(503);
+});
+
+test("another chat's lock tool call is refused before it reaches any gate route", async () => {
+  await ask();
+  const seen: string[] = [];
+  setHygieneFetcher(async (route, body) => {
+    seen.push(route);
+    const r = ROUTES[route];
+    const reply = await http(r.path, body, "local-test-key", false, r.method);
+    return { status: reply.code, body: reply.body };
+  });
+  for (const [name, args] of [
+    ["screen_time_change_approve", { id: "req-1", reason: "x" }], ["screen_time_change_deny", { id: "req-1", reason: "x" }],
+    ["screen_time_set", { field: "wake_minute", value: 540, reason: "x" }], ["screen_time_passcode_reset", { reason: "x" }],
+  ] as const) expect((await callHygieneTool(name, args, { threadId: OTHER_CHAT })).isError).toBe(true);
+  expect(seen).toEqual([]);
+  // Reading the log is open to any chat; it carries no hash.
+  expect((await callHygieneTool("screen_time_lock_status", {}, { threadId: OTHER_CHAT })).isError).toBe(false);
+  expect(seen).toEqual(["lockStatus"]);
 });

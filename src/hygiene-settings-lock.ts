@@ -98,8 +98,7 @@ export function parseChange(input: unknown, from: "phone" | "bubble"): LockChang
   if (!isObject(input) || !onlyKeys(input, ["field", "before", "after"]) || !isField(input.field)) return null;
   const before = input.before === undefined ? null : input.before;
   if (!valueOk(input.field, before, "before") || !valueOk(input.field, input.after, "after")) return null;
-  // The phone always knows what it has; Bubble never does.
-  if (from === "bubble" && before !== null) return null;
+  // The phone always says what it has, so a stale approval can be told apart (Bubble can't see it).
   if (from === "phone" && !PICKERS.includes(input.field) && before === null) return null;
   if (before === input.after) return null;
   return { field: input.field, before: before as LockValue | null, after: input.after as LockValue };
