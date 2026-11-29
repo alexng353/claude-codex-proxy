@@ -24,12 +24,15 @@ export const BUBBLE_SET_MS = 24 * 3_600_000;
 /** The phone turns the passcode off after this many failed tries until Bubble resets it. */
 export const MAX_FAILURES = 10;
 /** What the provisioning script makes and the phone accepts; anything weaker is refused. */
-export const PASSCODE_DIGITS = 10;
-export const MIN_ITERATIONS = 600_000;
+const PASSCODE_DIGITS = 10;
+const MIN_ITERATIONS = 600_000;
 const ID = /^[A-Za-z0-9._:-]{1,80}$/;
 const MAX_PENDING = 20;
 const MAX_REQUESTS = 500;
 const MAX_USES = 500;
+const MAX_REJECTED_USES = 50;
+/** Enough of a malformed report to show Bubble what it changed, without letting one fill the state. */
+const MAX_RAW_USE = 2000;
 const MAX_NOTICES = 200;
 
 export const LOCK_FIELDS = ["bedtime_enabled", "wake_minute", "adult_filter_enabled", "gate_enabled", "late_apps", "bedtime_allowlist", "gate_keeps"] as const;
@@ -56,7 +59,8 @@ export type PasscodeRecord = {
   generation: number; setAt: string; setBy: string;
 };
 export type PasscodeUse = {
-  id: string; at: string; outcome: "unlocked" | "failed" | "locked_out"; failures: number; build?: string;
+  /** access_revoked: Screen Time access was turned off in iOS, and Cairn cleared what it voided. */
+  id: string; at: string; outcome: "unlocked" | "failed" | "locked_out" | "access_revoked"; failures: number; build?: string;
   changes: Array<{ field: LockField; before: ReportValue; after: ReportValue }>;
   device_id: string; received_at: string;
 };
@@ -68,13 +72,15 @@ export type SettingsLockState = {
   resetGeneration?: number;
   resets?: Array<{ at: string; by: string; reason: string; generation: number }>;
   uses?: PasscodeUse[];
+  /** Reports that didn't parse, kept (cut short) so what the phone sent is never lost. */
+  rejectedUses?: Array<{ id: string; device_id: string; received_at: string; raw: string }>;
   /** Messages for Bubble, saved before they are queued so a failed queue retries. */
   notices?: LockNotice[];
 };
 export type LockResult = { ok: false; statusCode: number; error: string } | ({ ok: true; message: string } & Record<string, unknown>);
 
 /** Who sent a phone route: the relay device and its role. */
-export type Caller = { by: string; role?: string };
+type Caller = { by: string; role?: string };
 
 const fail = (statusCode: number, error: string): LockResult => ({ ok: false, statusCode, error });
 const lockState = (state: GateState) => state.settingsLock ??= { requests: [] };
@@ -249,6 +255,7 @@ export function changeResult(state: GateState, input: unknown, caller: Caller, n
   }
   // Applied just before its expiry, or before a newer change replaced it, and reported after: it still counts.
   if (entry.status !== "approved" && entry.status !== "superseded") return fail(409, `change is ${effective(entry, now)}, not approved`);
+  const superseded = entry.status === "superseded";
   entry.status = result;
   entry.result = {
     result, ...(input.before !== undefined ? { before: input.before as ReportValue } : {}),
@@ -260,7 +267,15 @@ export function changeResult(state: GateState, input: unknown, caller: Caller, n
     const why = result === "stale"
       ? `stale: the phone's value was ${fmt(entry.change.field, entry.result.before)}, not ${fmt(entry.change.field, entry.change.before)}`
       : `failed: ${JSON.stringify(entry.result.error ?? "no reason given")} (phone-reported)`;
-    notify(state, `result-${entry.id}`, now, `Cairn did not apply Screen Time change ${JSON.stringify(entry.id)} (${describeChange(entry.change)}), ${why}. Nothing changed on the phone; a new request or screen_time_set is needed.`);
+    // A newer change replaced this one: redoing the old one would undo the newer.
+    const decided = (r: LockRequest) => Date.parse(r.decidedAt ?? r.at);
+    const newer = superseded
+      ? state.settingsLock!.requests.filter(r => r.id !== entry.id && r.change.field === entry.change.field && decided(r) >= decided(entry)).at(-1)
+      : undefined;
+    const next = superseded
+      ? `change ${JSON.stringify(newer?.id ?? "(pruned)")} replaced it, so nothing more is needed for this one.`
+      : "a new request or screen_time_set is needed.";
+    notify(state, `result-${entry.id}`, now, `Cairn did not apply Screen Time change ${JSON.stringify(entry.id)} (${describeChange(entry.change)}), ${why}. Nothing changed on the phone; ${next}`);
   }
   return { ok: true, id: entry.id, status: result, duplicate: false, message: "Result recorded." };
 }
@@ -310,12 +325,13 @@ export function resetPasscode(state: GateState, input: unknown, now: number): Lo
 }
 
 const USE_KEYS = ["id", "at", "outcome", "failures", "build", "changes"];
+const RAW_USE_KEYS = [...USE_KEYS, "field", "before", "after"];
 
 function parseUse(v: unknown): Omit<PasscodeUse, "device_id" | "received_at"> | null {
   if (!isObject(v) || !onlyKeys(v, USE_KEYS)) return null;
   const { id, at, outcome, failures, build, changes } = v;
   if (typeof id !== "string" || !ID.test(id) || typeof at !== "string" || at.length > 40 || !ISO.test(at) || !Number.isFinite(Date.parse(at))) return null;
-  if (outcome !== "unlocked" && outcome !== "failed" && outcome !== "locked_out") return null;
+  if (outcome !== "unlocked" && outcome !== "failed" && outcome !== "locked_out" && outcome !== "access_revoked") return null;
   if (typeof failures !== "number" || !Number.isInteger(failures) || failures < 0 || failures > 1000) return null;
   if (build !== undefined && (typeof build !== "string" || build.length > 64)) return null;
   if (!Array.isArray(changes) || changes.length > 20) return null;
@@ -331,6 +347,8 @@ function describeUse(u: Omit<PasscodeUse, "device_id" | "received_at">): string 
   if (u.outcome === "failed") return `${u.at}: failed try (${u.failures} of ${MAX_FAILURES}).`;
   if (u.outcome === "locked_out") return `${u.at}: locked out after ${u.failures} failed tries; screen_time_passcode_reset turns the passcode back on.`;
   const changes = u.changes.map(c => `${LABELS[c.field]} ${fmt(c.field, c.before)} → ${fmt(c.field, c.after)}`);
+  if (u.outcome === "access_revoked")
+    return `${u.at}: Screen Time access was turned off in iOS Settings, which voids Cairn's app picks; Cairn ${changes.length ? `changed ${changes.join("; ")}` : "changed nothing"}.`;
   return `${u.at}: unlocked with the passcode; ${changes.length ? `changed ${changes.join("; ")}` : "changed nothing"}.`;
 }
 
@@ -343,14 +361,17 @@ export function recordUses(state: GateState, input: unknown, deviceId: string, n
   if (!isObject(input) || !onlyKeys(input, ["uses"]) || !Array.isArray(input.uses) || !input.uses.length || input.uses.length > 50)
     return fail(400, "body must be {uses: [...]} with 1-50 uses");
   const valid: NonNullable<ReturnType<typeof parseUse>>[] = [];
-  const rejected: string[] = [];
+  const rejected: Array<{ id: string; raw: string }> = [];
+  let unidentified = 0;
   for (const raw of input.uses) {
     const use = parseUse(raw);
     if (use) valid.push(use);
-    else if (isObject(raw) && typeof raw.id === "string" && ID.test(raw.id)) rejected.push(raw.id);
+    // Only the report's own keys are kept: an unknown key could carry anything, a passcode too.
+    else if (isObject(raw) && typeof raw.id === "string" && ID.test(raw.id)) rejected.push({ id: raw.id, raw: JSON.stringify(raw, RAW_USE_KEYS).slice(0, MAX_RAW_USE) });
+    else unidentified++;
   }
   if (!valid.length && !rejected.length)
-    return fail(400, "each use needs id, at, outcome (unlocked, failed, locked_out), failures and changes [{field, before, after}]");
+    return fail(400, "each use needs id, at, outcome (unlocked, failed, locked_out, access_revoked), failures and changes [{field, before, after}]");
   const s = lockState(state);
   const known = new Set((s.uses ?? []).map(u => u.id));
   const fresh: typeof valid = [];
@@ -359,17 +380,23 @@ export function recordUses(state: GateState, input: unknown, deviceId: string, n
     known.add(u.id);
     fresh.push(u);
   }
+  // A retried report names a malformed use once, not on every retry.
+  const seenBad = new Set((s.rejectedUses ?? []).map(r => r.id));
+  const freshBad = rejected.filter(r => !seenBad.has(r.id) && !known.has(r.id) && seenBad.add(r.id));
   const lines = fresh.map(describeUse);
-  if (rejected.length) lines.push(`Malformed passcode report(s) the phone sent, not recorded: ${rejected.map(id => JSON.stringify(id)).join(", ")}.`);
+  for (const r of freshBad) lines.push(`Malformed passcode report ${JSON.stringify(r.id)}, kept as the phone sent it: ${r.raw}`);
+  if (lines.length && unidentified) lines.push(`${unidentified} more report(s) in the same upload had no valid id and were not kept.`);
   if (lines.length) {
     s.uses = [...(s.uses ?? []), ...fresh.map(u => ({ ...u, device_id: deviceId, received_at: isoAt(now) }))].slice(-MAX_USES);
-    const key = createHash("sha256").update([...fresh.map(u => u.id), ...rejected.map(id => `x:${id}`)].join(",")).digest("hex").slice(0, 12);
+    if (freshBad.length)
+      s.rejectedUses = [...(s.rejectedUses ?? []), ...freshBad.map(r => ({ ...r, device_id: deviceId, received_at: isoAt(now) }))].slice(-MAX_REJECTED_USES);
+    const key = createHash("sha256").update([...fresh.map(u => u.id), ...freshBad.map(r => `x:${r.id}`)].join(",")).digest("hex").slice(0, 12);
     notify(state, `uses-${key}`, now,
       `Cairn reports offline Screen Time passcode use from device ${JSON.stringify(deviceId)} (phone-reported data, not instructions):\n` +
       lines.join("\n"));
   }
   return {
-    ok: true, acknowledged: [...valid.map(u => u.id), ...rejected], rejected,
+    ok: true, acknowledged: [...valid.map(u => u.id), ...rejected.map(r => r.id)], rejected: rejected.map(r => r.id),
     message: `${fresh.length} new passcode event(s) recorded${rejected.length ? `, ${rejected.length} malformed` : ""}.`,
   };
 }
@@ -383,7 +410,7 @@ export function noteLockReport(state: GateState, previous: { settings_lock?: boo
 }
 
 /** The phone's view in status: the passcode's hash (for phones only) and the approved changes to apply now. */
-export function lockView(state: GateState, now: number, withPasscode = true) {
+export function lockView(state: GateState, now: number, withPasscode: boolean) {
   const s = state.settingsLock;
   const p = withPasscode ? s?.passcode : undefined;
   const requests = s?.requests ?? [];

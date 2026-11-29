@@ -44,6 +44,7 @@ code=$?
 cat "$FAKE_LOG/ssh-stdout.$$"
 cat "$FAKE_LOG/ssh-stdout.$$" >> "$FAKE_LOG/ssh-stdout"
 rm "$FAKE_LOG/ssh-stdout.$$"
+[ -n "$FAKE_SSH_DROP" ] && exit 255
 exit $code
 `;
 // op: log argv; \`item create -\` keeps stdin as the vault item and echoes it, as op prints the item.
@@ -52,6 +53,8 @@ printf '%s\\n' "$@" >> "$FAKE_LOG/op-argv"
 if [ "$1" = "--version" ]; then echo 2.41.1; exit 0; fi
 if [ "$1 $2 $3" = "item create --help" ]; then echo 'Usage: op item create [{ <itemJSON> | - }] [flags]'; exit 0; fi
 if [ "$1 $2" = "item create" ]; then
+  # What the script has kept while op runs, as it would be found after a crash here.
+  [ -f "$PROVISION_STATE_DIR/pending-hash.json" ] && cp "$PROVISION_STATE_DIR/pending-hash.json" "$FAKE_LOG/pending-during-op"
   cat > "$FAKE_VAULT/item.json"
   cat "$FAKE_VAULT/item.json"
   [ -n "$FAKE_OP_DENY" ] && { rm "$FAKE_VAULT/item.json"; echo '[ERROR] 2026/11/29 authorization prompt dismissed (request 4815162342)' >&2; exit 1; }
@@ -128,6 +131,9 @@ test("one run: the code reaches only op's stdin; the proxy gets salt, hash and p
   const ssh = read(join(dir, "log", "ssh-argv"));
   expect(ssh.split("\n")).toContain("macbook");
   expect(ssh).toContain("BatchMode=yes");
+  // No terminal on the far side, so nothing there can echo the piped code.
+  expect(ssh.split("\n")).toContain("-T");
+  expect(r.out).toContain("account: the one op last signed in to");
   expect(read(join(dir, "log", "op-argv")).trim().split("\n")).toEqual(["item", "create", "--vault", "Private", "-"]);
   // Nowhere else: not argv, not the script's output, not over the link (op's echo stays remote), not a file.
   expect(ssh).not.toContain(code);
@@ -160,6 +166,8 @@ test("op denied: nothing is posted and nothing is kept, and op's stderr is shown
   expect(posts).toHaveLength(0);
   expect(existsSync(pending())).toBe(false);
   expect((await phoneLock()).passcode).toBeNull();
+  // While op ran, the hash was already kept as unconfirmed, in case this process died then.
+  expect(JSON.parse(read(join(dir, "log", "pending-during-op")))).toMatchObject({ unconfirmed: true });
   expect(scrub("a 123456 b 12345")).toBe("a [digits] b 12345");
 });
 
@@ -184,11 +192,22 @@ test("proxy down: only the hash is kept, a rerun refuses to make a second code, 
   expect((await phoneLock()).passcode.hash).toBe(kept.payload.hash);
 });
 
-for (const [what, extra] of [["a timeout", { FAKE_SSH_HANG: "1", PROVISION_OP_TIMEOUT_MS: "300" }], ["ssh losing the link", { FAKE_SSH_FAIL: "1" }]] as const) {
+test("ssh failing before op starts: nothing is posted or kept, and the code is gone", async () => {
+  const r = await run([], { FAKE_SSH_FAIL: "1" });
+  expect(r.code).toBe(2);
+  expect(r.out).toContain("failed before op started");
+  expect(r.out).toContain("Network is unreachable");
+  expect(posts).toHaveLength(0);
+  expect(existsSync(pending())).toBe(false);
+  expect(existsSync(join(dir, "log", "op-argv"))).toBe(false);
+});
+
+for (const [what, extra] of [["a timeout", { FAKE_SSH_HANG: "1", PROVISION_OP_TIMEOUT_MS: "300" }], ["ssh losing the link while op ran", { FAKE_SSH_DROP: "1" }]] as const) {
   test(`op's outcome unknown after ${what}: the hash is kept unconfirmed and sent only once Alex says the item exists`, async () => {
     const r = await run([], extra);
     expect(r.code).toBe(4);
     expect(r.out).toContain("may exist in 1Password");
+    expect(r.out).not.toContain("cairn-op-start");
     expect(posts).toHaveLength(0);
     const kept = JSON.parse(read(pending()));
     expect(kept.unconfirmed).toBe(true);
@@ -203,7 +222,9 @@ for (const [what, extra] of [["a timeout", { FAKE_SSH_HANG: "1", PROVISION_OP_TI
 }
 
 test("--host arch sends op to Arch; --account picks the account; a host it cannot quote is refused before anything runs", async () => {
-  expect((await run(["--host", "arch", "--account", "my"])).code).toBe(0);
+  const pinned = await run(["--host", "arch", "--account", "my"]);
+  expect(pinned.code).toBe(0);
+  expect(pinned.out).toContain("(account: my)");
   expect(read(join(dir, "log", "ssh-argv")).split("\n")).toContain("arch");
   expect(read(join(dir, "log", "op-argv")).trim().split("\n")).toEqual(["item", "create", "--vault", "Private", "--account", "my", "-"]);
   rmSync(join(dir, "log"), { recursive: true });

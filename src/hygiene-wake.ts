@@ -312,16 +312,16 @@ let chain: Promise<void> = Promise.resolve();
 /** Resolves once the sends already started have finished (for draining). */
 export const wakesIdle = (): Promise<void> => chain;
 
-/** Sends every due wake once; concurrent calls queue behind each other. */
-export function flushWakes(statePath: string, send: WakeSender, now: () => number): Promise<void> {
-  const run = chain.then(() => flushOnce(statePath, send, now()));
+/** Sends every due wake once (or only those `only` picks); concurrent calls queue behind each other. */
+export function flushWakes(statePath: string, send: WakeSender, now: () => number, only?: (w: Wake) => boolean): Promise<void> {
+  const run = chain.then(() => flushOnce(statePath, send, now(), only));
   chain = run.catch(() => {});
   return run;
 }
 
-async function flushOnce(statePath: string, send: WakeSender, now: number): Promise<void> {
+async function flushOnce(statePath: string, send: WakeSender, now: number, only?: (w: Wake) => boolean): Promise<void> {
   const path = storePath(statePath);
-  const isDue = (w: Wake) => !w.sentAt && !w.failedAt && (!!w.text || !!w.notice) && (w.nextAttemptAt ?? 0) <= now;
+  const isDue = (w: Wake) => !w.sentAt && !w.failedAt && (!!w.text || !!w.notice) && (w.nextAttemptAt ?? 0) <= now && (only?.(w) ?? true);
   const due = read(path).wakes.filter(isDue).map((w) => w.id);
   for (const id of due) {
     // Read again just before sending: an earlier send may have taken seconds.

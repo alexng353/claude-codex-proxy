@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { handleRequest } from "../src/app";
 import { setAuthenticator } from "../src/hygiene-api";
 import { emptyState } from "../src/hygiene";
-import { flushWakes, loadState, resetGateCache, setGateDeps, shieldSignature } from "../src/hygiene-gate";
+import { flushWakes, loadState, resetGateCache, setGateDeps, shieldSignature, startWakeRetries, statePath } from "../src/hygiene-gate";
+import { enqueueWake, wakesIdle } from "../src/hygiene-wake";
 import { callHygieneTool, setHygieneFetcher, ROUTES, HYGIENE_TOOL_NAMES } from "../src/hygiene-mcp";
 import { saltFingerprint } from "../src/hygiene-settings-lock";
 
@@ -209,11 +210,13 @@ test("a result comes from the phone the change was for; a superseded change stil
   expect(loadState().settingsLock!.requests.find(r => r.id === bubbleId)!.result!.error).toBe("e".repeat(200));
 });
 
-test("Bubble's changes get ids that never collide", async () => {
-  for (const v of [500, 510, 520]) expect((await bubbleSet("wake_minute", v)).isError).toBe(false);
+test("Bubble's changes get ids that never collide, even at one instant once old entries are pruned", async () => {
+  // The clock stands still: an id built from the time and the list's length repeats past 500.
+  for (let i = 0; i < 503; i++) expect((await bubbleSet("wake_minute", 15 + (i % 1000))).isError).toBe(false);
   const ids = loadState().settingsLock!.requests.map(r => r.id);
-  expect(new Set(ids).size).toBe(3);
-});
+  expect(ids.length).toBe(500);
+  expect(new Set(ids).size).toBe(ids.length);
+}, 30_000);
 
 test("a stale result wakes Bubble so the change can be asked again", async () => {
   await ask("req-s", { field: "wake_minute", before: 420, after: 480 });
@@ -298,6 +301,8 @@ test("Bubble resets the passcode's failure lockout; no other chat can, and the M
   expect(view.text).toContain("generation 1");
   expect(view.text).toContain("reset 1");
   expect(view.text).toContain(`salt ${saltFingerprint(passcodeBody().salt)}`);
+  // Pinned, from Python's hashlib: the provisioning script and the 1Password title use the same one.
+  expect(saltFingerprint(passcodeBody().salt)).toBe("2cf5e6ec");
   expect(JSON.stringify(view)).not.toContain(passcodeBody().hash);
   expect(JSON.stringify(view)).not.toContain(passcodeBody().salt);
   expect(JSON.stringify((await local("/hygiene/screen-time/lock", undefined, "GET")).body)).not.toContain(passcodeBody().hash);
@@ -345,7 +350,30 @@ test("passcode-use reports are strictly validated; one bad use never holds back 
   expect(JSON.stringify(loadState())).not.toContain("1234567890");
   await flushWakes();
   expect(wakes).toHaveLength(1);
-  expect(wakes[0].text).toContain('Malformed passcode report(s) the phone sent, not recorded: "m1", "m2", "m3", "m4"');
+  // What a malformed use changed still reaches Bubble, quoted as data, but never an unknown key.
+  expect(wakes[0].text).toContain('Malformed passcode report "m2", kept as the phone sent it: {"id":"m2"');
+  expect(wakes[0].text).toContain('"field":"secret","before":1,"after":2');
+  expect(wakes[0].text).toContain('Malformed passcode report "m4"');
+  expect(wakes[0].text).not.toContain("1234567890");
+  expect(loadState().settingsLock!.rejectedUses!.map(u => u.id)).toEqual(["m1", "m2", "m3", "m4"]);
+  expect(loadState().settingsLock!.rejectedUses![0]).toMatchObject({ device_id: "phone" });
+  // A retry names them once; a use with no valid id is counted, not dropped silently.
+  const again = await api("/screen-time/passcode-uses", { uses: [...malformed, { at: "x" }, use("good-2")] });
+  expect(again.body.rejected).toEqual(["m1", "m2", "m3", "m4"]);
+  await flushWakes();
+  expect(wakes).toHaveLength(2);
+  expect(wakes[1].text).not.toContain("Malformed");
+  expect(wakes[1].text).toContain("1 more report(s) in the same upload had no valid id");
+  expect(loadState().settingsLock!.rejectedUses).toHaveLength(4);
+});
+
+test("Screen Time access turned off in iOS reaches Bubble with what Cairn cleared", async () => {
+  const revoked = use("rev-1", { outcome: "access_revoked", failures: 0, changes: [{ field: "bedtime_enabled", before: true, after: false }] });
+  expect((await api("/screen-time/passcode-uses", { uses: [revoked] })).body.acknowledged).toEqual(["rev-1"]);
+  await flushWakes();
+  expect(wakes).toHaveLength(1);
+  expect(wakes[0].text).toContain("Screen Time access was turned off in iOS Settings");
+  expect(wakes[0].text).not.toContain("unlocked with the passcode");
 });
 
 test("old builds' Screen Time reports are accepted unchanged; a build that drops the lock wakes Bubble", async () => {
@@ -380,6 +408,48 @@ test("the kill switch stops new requests like bedtime ones, never the record of 
   expect((await api("/screen-time/passcode-uses", { uses: [use("use-k")] })).code).toBe(200);
   expect((await api("/screen-time/change/result", { id: "req-1", result: "applied", before: true, after: false })).code).toBe(200);
   expect(loadState().settingsLock!.uses!.map(u => u.id)).toEqual(["use-k"]);
+});
+
+test("under the kill switch a lock report sends only the lock's notices, never the gate's other wakes", async () => {
+  writeFileSync(process.env.HYGIENE_GATE_DISABLED_FILE!, "");
+  enqueueWake(statePath(), { id: "hygiene-notice-1-0123456789ab", thread: "11111111-2222-4333-8444-555555555555", at: new Date(clock).toISOString(), text: "a gate fault" });
+  expect((await api("/screen-time/passcode-uses", { uses: [use("use-q", { outcome: "failed", failures: 1, changes: [] })] })).code).toBe(200);
+  for (let i = 0; i < 50 && !wakes.length; i++) await Bun.sleep(5);
+  await wakesIdle();
+  expect(wakes.map(w => w.id)).not.toContain("hygiene-notice-1-0123456789ab");
+  expect(wakes).toHaveLength(1);
+  expect(wakes[0].text).toContain("failed try (1 of 10)");
+});
+
+test("a superseded change that failed names the change that replaced it, not a redo", async () => {
+  await ask("req-o", { field: "wake_minute", before: 420, after: 480 });
+  await decide(true, "req-o");
+  expect((await bubbleSet("wake_minute", 540)).isError).toBe(false);
+  const newer = loadState().settingsLock!.requests.at(-1)!.id;
+  await flushWakes();
+  wakes = [];
+  expect((await api("/screen-time/change/result", { id: "req-o", result: "stale", before: 540 })).code).toBe(200);
+  await flushWakes();
+  const text = wakes.map(w => w.text).join("\n");
+  expect(text).toContain(`change "${newer}" replaced it`);
+  expect(text).not.toContain("a new request or screen_time_set is needed");
+});
+
+test("while the kill switch is set, a lock notice that failed to send is still retried", async () => {
+  let down = true;
+  setGateDeps({ now: () => clock, bypassWords: () => "apple birch cloud", wake: async w => { if (down) return "retry"; wakes.push(w); return "sent"; } });
+  writeFileSync(process.env.HYGIENE_GATE_DISABLED_FILE!, "");
+  expect((await api("/screen-time/passcode-uses", { uses: [use("use-d", { outcome: "failed", failures: 2, changes: [] })] })).code).toBe(200);
+  await flushWakes();
+  expect(wakes).toHaveLength(0);
+  // Today comes back; only the retry timer can deliver it now.
+  down = false;
+  clock += 60 * MIN;
+  const stop = startWakeRetries(10);
+  for (let i = 0; i < 50 && !wakes.length; i++) await Bun.sleep(10);
+  await stop();
+  expect(wakes).toHaveLength(1);
+  expect(wakes[0].text).toContain("failed try (2 of 10)");
 });
 
 test("another chat's lock tool call is refused before it reaches any gate route", async () => {

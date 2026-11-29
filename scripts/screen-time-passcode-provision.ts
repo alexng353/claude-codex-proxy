@@ -37,6 +37,8 @@ const TITLE = "Cairn Screen Time passcode";
 const OP_TIMEOUT_MS = Number(process.env.PROVISION_OP_TIMEOUT_MS) || 10 * 60_000;
 /** ssh's own failure, as opposed to the remote command's. */
 const SSH_FAILED = 255;
+/** Printed to stderr on the remote side just before op runs: ssh exit 255 without it means op never started. */
+const OP_START = "cairn-op-start";
 
 type Options = {
   host: string | null; vault: string; title: string; account: string | null; proxy: string;
@@ -102,13 +104,14 @@ function template(code: string, title: string): string {
 }
 
 /** `args` as local argv, or as one remote shell line for ssh. */
-function opCommand(o: Options, args: string[]): string[] {
+function opCommand(o: Options, args: string[], marker = false): string[] {
   if (o.host === null) return args;
   // Non-interactive ssh on a Mac doesn't load the profile; op lives in Homebrew there.
-  const line = `export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; ${args.map(a => `'${a}'`).join(" ")}`;
+  const line = `export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; ${marker ? `echo ${OP_START} >&2; ` : ""}${args.map(a => `'${a}'`).join(" ")}`;
   return ssh(o, line);
 }
-const ssh = (o: Options, line: string) => ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", o.host!, line];
+// -T: no terminal, so nothing on the far side can echo the code piped to op's stdin.
+const ssh = (o: Options, line: string) => ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", o.host!, line];
 
 /** stderr can only carry op's own messages, but scrub digit runs anyway before showing it. */
 export const scrub = (s: string) => s.replace(/\d{6,}/g, "[digits]").trim().split("\n").slice(-4).join("\n");
@@ -208,27 +211,40 @@ export async function main(argv: string[]): Promise<number> {
   const input = Buffer.from(template(code, title));
   // Drops this reference only: JavaScript strings can't be wiped. `input` is zeroed below.
   code = "";
-  console.log(`Creating "${title}" in ${o.vault} on ${o.host ?? "this machine"}; approve the 1Password prompt there.`);
-  const cmd = opCommand(o, ["op", "item", "create", "--vault", o.vault, ...(o.account ? ["--account", o.account] : []), "-"]);
+  console.log(
+    `Creating "${title}" in ${o.vault} (account: ${o.account ?? "the one op last signed in to; --account pins it"}) ` +
+    `on ${o.host ?? "this machine"}; approve the 1Password prompt there.`);
+  const cmd = opCommand(o, ["op", "item", "create", "--vault", o.vault, ...(o.account ? ["--account", o.account] : []), "-"], true);
   // Remote: op's stdout is dropped on that side; local: here.
   if (o.host !== null) cmd[cmd.length - 1] += " >/dev/null";
+  // Kept as unconfirmed before op starts: if this process dies while op runs, the item may
+  // exist and its hash is still here. Cleared below once op's failure is known.
+  keep(o, { payload, title, unconfirmed: true });
   const op = Bun.spawn(cmd, { stdin: "pipe", stdout: "ignore", stderr: "pipe" });
   op.stdin.write(input);
   await op.stdin.end();
   input.fill(0);
   let timedOut = false;
   const timer = setTimeout(() => { timedOut = true; op.kill(); }, OP_TIMEOUT_MS);
-  const [exit, err] = await Promise.all([op.exited, new Response(op.stderr).text()]);
+  const [exit, rawErr] = await Promise.all([op.exited, new Response(op.stderr).text()]);
   clearTimeout(timer);
+  const started = o.host === null || rawErr.includes(OP_START);
+  const err = rawErr.split("\n").filter(l => l.trim() !== OP_START).join("\n");
+  // ssh failed before the remote line ran (no route, host key, auth): op never saw the code.
+  if (!timedOut && !op.signalCode && o.host !== null && exit === SSH_FAILED && !started) {
+    rmSync(pendingPath(o), { force: true });
+    console.error(`ssh to ${o.host} failed before op started (exit ${exit}); nothing was sent to the proxy and the code is gone.${err.trim() ? `\n${scrub(err)}` : ""}`);
+    return 2;
+  }
   // Killed, or ssh itself failed: op may have saved the item before the link went.
   if (timedOut || op.signalCode || (o.host !== null && exit === SSH_FAILED)) {
-    keep(o, { payload, title, unconfirmed: true });
     console.error(
       `op's outcome is unknown (${timedOut ? "timed out" : op.signalCode ?? `ssh exit ${exit}`}): "${title}" may exist in 1Password. Nothing was sent to the proxy. ` +
       `Check 1Password before --retry --item-exists; the hash is kept in ${pendingPath(o)} (hash only).${err.trim() ? `\n${scrub(err)}` : ""}`);
     return 4;
   }
   if (exit !== 0) {
+    rmSync(pendingPath(o), { force: true });
     console.error(`op item create failed (${exit}); nothing was sent to the proxy and the code is gone.${err.trim() ? `\n${scrub(err)}` : ""}`);
     return 2;
   }

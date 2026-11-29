@@ -549,7 +549,9 @@ function kickWakes(): void {
 /** Retry wakes that could not be sent (Today down, daemon restarting). */
 export function startWakeRetries(intervalMs = 30_000): () => Promise<void> {
   const timer = setInterval(() => {
-    if (!gateDisabled() && !remoteGate()) kickWakes();
+    if (remoteGate()) return;
+    if (!gateDisabled()) kickWakes();
+    else void flushLockNotices().catch((error) => console.error("hygiene-gate: settings-lock notice flush failed:", (error as Error).message));
   }, intervalMs);
   timer.unref();
   return async () => {
@@ -953,6 +955,20 @@ export async function screenTimeReport(report: ScreenTimeReport, deviceId: strin
   if (noticed) kickWakes();
 }
 
+const lockWakeId = (n: { id: string; at: string }) =>
+  `hygiene-notice-${Date.parse(n.at)}-${createHash("sha256").update(`settings-lock/${n.id}`).digest("hex").slice(0, 12)}`;
+
+/**
+ * The kill switch pauses the gate's other wakes, never the record of what Cairn's Screen Time
+ * lock did: the phone's passcode uses and results are still accepted, so Bubble still hears them.
+ */
+export async function flushLockNotices(): Promise<void> {
+  if (loadState().settingsLock?.notices?.some(n => !n.queuedAt))
+    await serialized(async () => { queueLockNotices(structuredClone(loadState())); });
+  const ids = new Set((loadState().settingsLock?.notices ?? []).map(lockWakeId));
+  await flushWakeQueue(statePath(), deps.wake, deps.now, w => ids.has(w.id));
+}
+
 /** Saved before queueing; a notice that could not be queued retries through the wake timer. */
 function queueLockNotices(state: GateState): void {
   const now = deps.now();
@@ -960,9 +976,8 @@ function queueLockNotices(state: GateState): void {
     if (n.queuedAt) continue;
     // A request Bubble can no longer decide is not worth a wake.
     if (n.expiresAt && Date.parse(n.expiresAt) <= now) { n.queuedAt = new Date(now).toISOString(); saveState(state); continue; }
-    const hash = createHash("sha256").update(`settings-lock/${n.id}`).digest("hex").slice(0, 12);
     try {
-      enqueueWake(statePath(), { id: `hygiene-notice-${Date.parse(n.at)}-${hash}`, thread: LOCK_OWNER, at: n.at, text: n.text });
+      enqueueWake(statePath(), { id: lockWakeId(n), thread: LOCK_OWNER, at: n.at, text: n.text });
       n.queuedAt = new Date(now).toISOString();
       saveState(state);
     } catch (error) {
@@ -996,7 +1011,9 @@ export async function settingsLockAction(action: LockAction, input: unknown, by 
     }
     return result;
   });
-  if (result.ok) kickWakes();
+  // With the kill switch set, only the lock's own notices go: the gate's other wakes stay paused.
+  if (result.ok && !gateDisabled()) kickWakes();
+  else if (result.ok) void flushLockNotices().catch((error) => console.error("hygiene-gate: settings-lock notice flush failed:", (error as Error).message));
   return result;
 }
 

@@ -164,7 +164,8 @@ async function boundedConfigBody(request: Request, limit = 4096): Promise<string
 const LOCK_ROUTES: Record<string, { action: "request" | "result" | "uses"; limit: number }> = {
   "/screen-time/change": { action: "request", limit: 4096 },
   "/screen-time/change/result": { action: "result", limit: 4096 },
-  "/screen-time/passcode-uses": { action: "uses", limit: 64 * 1024 },
+  // Cairn keeps a report under 48 KiB; the largest the parser takes (50 full uses) still fits.
+  "/screen-time/passcode-uses": { action: "uses", limit: 256 * 1024 },
 };
 
 /** Routes under /hygiene/api/v1. Null for other paths. */

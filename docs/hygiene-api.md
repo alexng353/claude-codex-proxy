@@ -549,19 +549,25 @@ rollback does not reset either. After 10 failed tries the passcode is off until
 Bubble runs `screen_time_passcode_reset {reason}`, which increments
 `reset_generation`. A new passcode does not clear the phone's failures.
 
-`POST /screen-time/passcode-uses {"uses": [...]}` (1–50 uses, 64 KiB) reports
-every passcode event:
-`{id, at, outcome: "unlocked" | "failed" | "locked_out", failures, build?, changes: [{field, before, after}]}`.
+`POST /screen-time/passcode-uses {"uses": [...]}` (1–50 uses, 256 KiB; Cairn keeps a
+report under 48 KiB) reports every passcode event:
+`{id, at, outcome: "unlocked" | "failed" | "locked_out" | "access_revoked", failures, build?, changes: [{field, before, after}]}`.
+`access_revoked` is not a passcode use: Screen Time access was turned off in iOS, and
+its changes are what Cairn cleared because of it. A value the phone couldn't read is
+`"unreadable"`.
 A value is a switch, an integer, or a summary of at most 80 characters such as
 `"2 apps, 0 sites (a1b2c3)"`, where the hex is a short digest of the opaque
 selection. The proxy stores each id once, wakes Bubble with the diff of the new
 uses, and returns `acknowledged` with every id received. A use that does not
-parse (an unknown key or field, a bad value) but has a valid id is not stored: it
-is listed in `rejected`, acknowledged so that the phone stops sending it, and
-named to Bubble. A body with no valid use and no valid id is `400`.
+parse (an unknown key or field, a bad value) but has a valid id is not stored as a
+use: it is listed in `rejected` and acknowledged so that the phone stops sending it.
+Its report keys (never an unknown key's value) are kept, cut to 2,000 characters, in
+`rejectedUses` and quoted to Bubble once per id. A body with no valid use and no valid
+id is `400`; entries without a valid id are counted in the notice.
 
 The hygiene kill switch refuses new change requests (`503`). Results and
-passcode uses are still recorded.
+passcode uses are still recorded, and their notices to Bubble still go and are
+retried; the gate's other wakes stay paused.
 
 `screen_time_lock_status` gives Bubble the requests, decisions, results and uses,
 and says whether a passcode is set. It never returns the salt or the hash.
