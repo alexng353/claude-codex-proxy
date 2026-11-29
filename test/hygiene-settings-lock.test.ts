@@ -421,6 +421,20 @@ test("under the kill switch a lock report sends only the lock's notices, never t
   expect(wakes[0].text).toContain("failed try (1 of 10)");
 });
 
+test("under the kill switch a build that drops the lock sends only that notice, never the gate's other wakes", async () => {
+  expect((await api("/screen-time/status", report({ settings_lock: true }))).code).toBe(200);
+  await flushWakes();
+  writeFileSync(process.env.HYGIENE_GATE_DISABLED_FILE!, "");
+  enqueueWake(statePath(), { id: "hygiene-notice-1-0123456789ab", thread: "11111111-2222-4333-8444-555555555555", at: new Date(clock).toISOString(), text: "a gate fault" });
+  clock += MIN;
+  expect((await api("/screen-time/status", report({ build: "202611200000" }))).code).toBe(200);
+  for (let i = 0; i < 50 && !wakes.length; i++) await Bun.sleep(5);
+  await wakesIdle();
+  expect(wakes.map(w => w.id)).not.toContain("hygiene-notice-1-0123456789ab");
+  expect(wakes).toHaveLength(1);
+  expect(wakes[0].text).toContain("202611200000");
+});
+
 test("a superseded change that failed names the change that replaced it, not a redo", async () => {
   await ask("req-o", { field: "wake_minute", before: 420, after: 480 });
   await decide(true, "req-o");

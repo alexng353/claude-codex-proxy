@@ -39,12 +39,13 @@ case "$last" in
   *) echo 'fake ssh: not a line the script builds' >&2; exit 97 ;;
 esac
 [ "$(command -v op)" = "$FAKE_BIN/op" ] || { echo 'fake ssh: op on PATH is not the fake' >&2; exit 98; }
-sh -c "$line" > "$FAKE_LOG/ssh-stdout.$$"
+# FAKE_SSH_LOSE_ERR: op runs, but the link drops before its stderr (the start marker) gets back.
+if [ -n "$FAKE_SSH_LOSE_ERR" ]; then sh -c "$line" > "$FAKE_LOG/ssh-stdout.$$" 2>/dev/null; else sh -c "$line" > "$FAKE_LOG/ssh-stdout.$$"; fi
 code=$?
 cat "$FAKE_LOG/ssh-stdout.$$"
 cat "$FAKE_LOG/ssh-stdout.$$" >> "$FAKE_LOG/ssh-stdout"
 rm "$FAKE_LOG/ssh-stdout.$$"
-[ -n "$FAKE_SSH_DROP" ] && exit 255
+[ -n "$FAKE_SSH_DROP$FAKE_SSH_LOSE_ERR" ] && exit 255
 exit $code
 `;
 // op: log argv; \`item create -\` keeps stdin as the vault item and echoes it, as op prints the item.
@@ -192,17 +193,26 @@ test("proxy down: only the hash is kept, a rerun refuses to make a second code, 
   expect((await phoneLock()).passcode.hash).toBe(kept.payload.hash);
 });
 
-test("ssh failing before op starts: nothing is posted or kept, and the code is gone", async () => {
+// ssh's exit 255 can't tell "never connected" from "dropped after op ran" (the start marker can be
+// lost with the link), so both keep the hash unconfirmed rather than drop a code 1Password may hold.
+test("ssh failing before op starts: nothing is posted, the hash is kept unconfirmed", async () => {
   const r = await run([], { FAKE_SSH_FAIL: "1" });
-  expect(r.code).toBe(2);
-  expect(r.out).toContain("failed before op started");
+  expect(r.code).toBe(4);
+  expect(r.out).toContain("op may not have started");
+  expect(r.out).toContain("may exist in 1Password");
   expect(r.out).toContain("Network is unreachable");
   expect(posts).toHaveLength(0);
-  expect(existsSync(pending())).toBe(false);
+  expect(JSON.parse(read(pending())).unconfirmed).toBe(true);
   expect(existsSync(join(dir, "log", "op-argv"))).toBe(false);
+  expect((await run(["--retry"])).code).toBe(4);
+  expect(posts).toHaveLength(0);
 });
 
-for (const [what, extra] of [["a timeout", { FAKE_SSH_HANG: "1", PROVISION_OP_TIMEOUT_MS: "300" }], ["ssh losing the link while op ran", { FAKE_SSH_DROP: "1" }]] as const) {
+for (const [what, extra] of [
+  ["a timeout", { FAKE_SSH_HANG: "1", PROVISION_OP_TIMEOUT_MS: "300" }],
+  ["ssh losing the link while op ran", { FAKE_SSH_DROP: "1" }],
+  ["ssh losing the link and op's start marker after op saved the item", { FAKE_SSH_LOSE_ERR: "1" }],
+] as const) {
   test(`op's outcome unknown after ${what}: the hash is kept unconfirmed and sent only once Alex says the item exists`, async () => {
     const r = await run([], extra);
     expect(r.code).toBe(4);

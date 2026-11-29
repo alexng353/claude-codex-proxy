@@ -542,7 +542,8 @@ first 8 hex digits of SHA-256 over the base64 salt; Bubble's notice and
 `screen_time_lock_status` show it too, so the two can be matched. The script
 pipes the item to `op item create --vault Private -` on stdin, and posts the hash
 only after op exits 0. If op's outcome is unknown (a timeout, or ssh lost the
-link), it keeps the hash as unconfirmed and sends it only with
+link, including an ssh failure before op seems to have started), it keeps the
+hash as unconfirmed and sends it only with
 `--retry --item-exists`. The phone checks codes offline. It persists its failure count and
 measures the wait between tries on a monotonic clock, so a relaunch or a clock
 rollback does not reset either. After 10 failed tries the passcode is off until

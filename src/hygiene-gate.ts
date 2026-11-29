@@ -952,7 +952,9 @@ export async function screenTimeReport(report: ScreenTimeReport, deviceId: strin
     if (dropped) queueLockNotices(state);
     return dropped;
   });
-  if (noticed) kickWakes();
+  // Like settingsLockAction: under the kill switch only the lock's own notice goes.
+  if (noticed && !gateDisabled()) kickWakes();
+  else if (noticed) void flushLockNotices().catch((error) => console.error("hygiene-gate: settings-lock notice flush failed:", (error as Error).message));
 }
 
 const lockWakeId = (n: { id: string; at: string }) =>

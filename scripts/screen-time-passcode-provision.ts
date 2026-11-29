@@ -18,8 +18,9 @@
  * 3. Only after op exits 0: POSTs kdf, iterations, digits, salt and hash to the proxy's local
  *    route. If op fails or is denied, nothing is posted and the code is dropped. If the POST
  *    fails, only the hash is kept (mode 600) for --retry. If op's outcome is unknown (a timeout,
- *    or ssh lost the link), the hash is kept as unconfirmed: the item may exist, and --retry
- *    sends it only with --item-exists, after Alex has looked in 1Password.
+ *    or any ssh failure, even one before op seems to have started: its start marker can be lost
+ *    with the link), the hash is kept as unconfirmed: the item may exist, and --retry sends it
+ *    only with --item-exists, after Alex has looked in 1Password.
  *
  * This script never prints the code. Alex reads it in 1Password (Private: no agent can fetch it).
  */
@@ -37,7 +38,10 @@ const TITLE = "Cairn Screen Time passcode";
 const OP_TIMEOUT_MS = Number(process.env.PROVISION_OP_TIMEOUT_MS) || 10 * 60_000;
 /** ssh's own failure, as opposed to the remote command's. */
 const SSH_FAILED = 255;
-/** Printed to stderr on the remote side just before op runs: ssh exit 255 without it means op never started. */
+/**
+ * Printed to stderr on the remote side just before op runs. Only a hint in messages: ssh exit 255
+ * without it may still follow an op that ran, since the marker can be lost with the link.
+ */
 const OP_START = "cairn-op-start";
 
 type Options = {
@@ -230,16 +234,12 @@ export async function main(argv: string[]): Promise<number> {
   clearTimeout(timer);
   const started = o.host === null || rawErr.includes(OP_START);
   const err = rawErr.split("\n").filter(l => l.trim() !== OP_START).join("\n");
-  // ssh failed before the remote line ran (no route, host key, auth): op never saw the code.
-  if (!timedOut && !op.signalCode && o.host !== null && exit === SSH_FAILED && !started) {
-    rmSync(pendingPath(o), { force: true });
-    console.error(`ssh to ${o.host} failed before op started (exit ${exit}); nothing was sent to the proxy and the code is gone.${err.trim() ? `\n${scrub(err)}` : ""}`);
-    return 2;
-  }
-  // Killed, or ssh itself failed: op may have saved the item before the link went.
+  // Killed, or ssh itself failed: op may have saved the item before the link went. Without the
+  // start marker op probably never ran, but a lost marker looks the same, so the hash stays.
   if (timedOut || op.signalCode || (o.host !== null && exit === SSH_FAILED)) {
+    const why = timedOut ? "timed out" : op.signalCode ?? `ssh exit ${exit}${started ? "" : "; op may not have started"}`;
     console.error(
-      `op's outcome is unknown (${timedOut ? "timed out" : op.signalCode ?? `ssh exit ${exit}`}): "${title}" may exist in 1Password. Nothing was sent to the proxy. ` +
+      `op's outcome is unknown (${why}): "${title}" may exist in 1Password. Nothing was sent to the proxy. ` +
       `Check 1Password before --retry --item-exists; the hash is kept in ${pendingPath(o)} (hash only).${err.trim() ? `\n${scrub(err)}` : ""}`);
     return 4;
   }
