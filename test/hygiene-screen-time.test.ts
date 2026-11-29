@@ -61,7 +61,7 @@ const status = () => http("/hygiene/api/v1/status", undefined, "phone", true, "G
 const tap = (at = clock, minutes = 15) => api("/bypass", { source: "cairn-bedtime", at: iso(at), minutes });
 
 const report = (changes: Record<string, unknown> = {}) => ({
-  version: 1, build: "123", reported_at: iso(START), authorization: "approved", time_zone: "Asia/Jakarta",
+  version: 1, build: "123", reported_at: iso(START), authorization: "approved", time_zone: "America/Vancouver",
   bedtime_enabled: true, late_start_minute: 1380, full_start_minute: 0, wake_minute: 420,
   late_app_count: 2, late_category_count: 0, late_web_count: 0,
   allowlist_app_count: 1, allowlist_category_count: 0, allowlist_web_count: 0,
@@ -172,6 +172,7 @@ test("reported adult unlock is diagnostic only and never affects any grant or wa
 
 test("adult challenge grants exactly fifteen minutes, is counted as adult-filter, expires and never stacks", async () => {
   const signature = shieldSignature();
+  await telemetry(); // a daytime report: without one the proxy refuses any adult pause
   const challenge = await adult();
   expect(challenge.code).toBe(200);
   expect(challenge.body).toMatchObject({ ok: true, granted: false });
@@ -202,6 +203,7 @@ test("adult grants never open bedtime or hygiene, including while hygiene is arm
   writeFileSync(process.env.HYGIENE_GATE_STATE!, JSON.stringify(emptyState(iso(START - 86400_000))));
   resetGateCache();
   expect(gateStatus().state).toBe("armed");
+  await telemetry(); // a daytime report: without one the proxy refuses any adult pause
   await adultGrant();
   expect((await status()).body).not.toHaveProperty("bedtime_unlock_until");
   expect(gateStatus().state).toBe("armed");
@@ -218,6 +220,7 @@ test("bedtime challenge, emergency and Bubble approval never open adult filter",
   expect((await status()).body).not.toHaveProperty("adult_filter_unlock_until");
   // Obtaining a bedtime grant must not retire the separate adult challenge.
   words = "river stone maple";
+  await telemetry(); // a daytime report: without one the proxy refuses any adult pause
   const challenge = await adult();
   expect(challenge.body.granted).toBe(false);
   expect(challenge.body.message).toContain("BYPASS river stone maple");
@@ -229,6 +232,7 @@ test("hygiene bypass never opens adult filter and adult accounting cannot charge
   writeFileSync(process.env.HYGIENE_GATE_STATE!, JSON.stringify(s)); resetGateCache();
   expect((await status()).body).not.toHaveProperty("adult_filter_unlock_until");
   clock += 10 * MIN;
+  await telemetry(); // a daytime report: without one the proxy refuses any adult pause
   await adultGrant();
   const r = await api("/bypass", { source: "cairn-shield", at: iso(START + 5 * MIN), minutes: 15 });
   expect(r.body.debt_id).toBeNull();
@@ -246,6 +250,7 @@ test("there is no adult-filter request, approval or MCP grant path", async () =>
 
 test("adult debts cannot suspend hygiene through a fault ruling", async () => {
   setGateDeps({ now: () => clock, bypassWords: () => words, fixStatus: () => "open", wake: async () => "sent" });
+  await telemetry(); // a daytime report: without one the proxy refuses any adult pause
   await adultGrant();
   const debt = loadState().debts[0];
   const fault = { verdict: "justified", reasonClass: "gate_fault", item: "shower", fixRef: { kind: "q", id: "fixture" }, reason: "x" };
@@ -258,6 +263,7 @@ test("adult debts cannot suspend hygiene through a fault ruling", async () => {
 });
 
 test("adult grant is returned by other embedded status responses, without extending it", async () => {
+  await telemetry(); // a daytime report: without one the proxy refuses any adult pause
   await adultGrant();
   clock += MIN;
   expect((await request()).body.gate.adult_filter_unlock_until).toBe(iso(START + 15 * MIN));
@@ -304,6 +310,7 @@ test("MCP status omits unknown diagnostic fields and never returns grant challen
 test("adult input validation and concurrent phrase submissions cannot mint extra grants", async () => {
   for (const body of [null, [], {}, { phrase: 1 }, { phrase: "" }, { phrase: "x".repeat(201) }, { phrase: "BYPASS", by: BUBBLE }])
     expect((await api("/adult-filter/bypass", body)).code).toBe(400);
+  await telemetry(); // a daytime report: without one the proxy refuses any adult pause
   await adult();
   const results = await Promise.all([adult(`BYPASS ${words}`), adult(`BYPASS ${words}`)]);
   expect(results.map(r => r.body.gate.adult_filter_unlock_until)).toEqual([iso(START + 15 * MIN), iso(START + 15 * MIN)]);
@@ -337,6 +344,7 @@ test("disabled hygiene still stores Screen Time diagnostics", async () => {
 test("disabled hygiene still grants and counts an independent adult-filter pause", async () => {
   writeFileSync(process.env.HYGIENE_GATE_DISABLED_FILE!, "disabled");
   const signature = shieldSignature();
+  await telemetry(); // a daytime report: without one the proxy refuses any adult pause
   const grant = await adultGrant();
   expect(grant.code).toBe(200);
   expect(grant.body).toMatchObject({ granted: true, gate: { enabled: false, adult_filter_unlock_until: iso(START + 15 * MIN) } });

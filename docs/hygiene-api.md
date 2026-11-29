@@ -440,6 +440,22 @@ expiry are independent of bedtime and hygiene. Repeating a request while the
 grant is active returns the original expiry and does not charge or extend it.
 There is no adult-filter request, approval, denial or agent grant tool.
 
+From 00:00 until the morning unlock on the phone's wall clock, no pause is granted.
+The clock is the zone (`time_zone`) and wake time (`wake_minute`) of the latest
+Screen Time report, read by wall clock, so a DST change moves the instants and not
+the rule. In that window the route returns `200 {ok:true, granted:false, message:
+"Adult sites stay blocked until 07:00."}` and mints no phrase, counts no bypass and
+adds no debt. A pause granted before 00:00 ends at 00:00, and a stored grant that
+runs past 00:00 is reported only up to 00:00 and not at all after it. With no
+report or no known zone the proxy fails closed: every request is refused. LATER's
+01:00 cap and the 00:00 whole-phone lock are separate and unchanged.
+
+This is an approved settings change, recorded here because the settings-lock log
+holds only Cairn's own fields. Alex, 2026-11-29 19:55 WIB: "can you have it block
+adult sites past midnight then?"; Bubble approved it. Before: a 15-minute pause at
+any hour. After: none from 00:00 to the morning unlock (07:00 at wake 420), and
+earlier pauses end at 00:00.
+
 The authoritative optional `adult_filter_unlock_until` appears in phone status,
 local status and every embedded phone `gate` response only while unexpired. A
 change or expiry triggers the existing phone wake mechanism. Cairn must also
