@@ -973,20 +973,23 @@ function queueLockNotices(state: GateState): void {
 
 export type LockAction = "request" | "approve" | "deny" | "set" | "result" | "passcode" | "reset" | "uses";
 
-/** Every settings-lock change, under the gate's lock; `by` is the authenticated caller. */
-export async function settingsLockAction(action: LockAction, input: unknown, by = "local"): Promise<LockResult> {
+/** Every settings-lock change, under the gate's lock; `by` and `role` are the authenticated caller. */
+export async function settingsLockAction(action: LockAction, input: unknown, by = "local", role?: string): Promise<LockResult> {
   const result = await serialized(async () => {
     const state = structuredClone(loadState());
     const now = deps.now();
     const before = state.settingsLock?.notices?.length ?? 0;
-    const deviceId = by.replace(/^cairn:/, "");
-    const result = action === "request" ? requestChange(state, input, by, now)
-      : action === "approve" || action === "deny" ? decideChange(state, input, action === "approve", now)
-      : action === "set" ? bubbleSet(state, input, now)
-      : action === "result" ? changeResult(state, input, by, now)
-      : action === "passcode" ? setPasscode(state, input, by, now)
-      : action === "reset" ? resetPasscode(state, input, now)
-      : recordUses(state, input, deviceId, now);
+    let result: LockResult;
+    switch (action) {
+      case "request": result = requestChange(state, input, by, now); break;
+      case "approve": result = decideChange(state, input, true, now); break;
+      case "deny": result = decideChange(state, input, false, now); break;
+      case "set": result = bubbleSet(state, input, now); break;
+      case "result": result = changeResult(state, input, { by, role }, now); break;
+      case "passcode": result = setPasscode(state, input, by, now); break;
+      case "reset": result = resetPasscode(state, input, now); break;
+      case "uses": result = recordUses(state, input, by.replace(/^cairn:/, ""), now); break;
+    }
     if (result.ok) {
       saveState(state);
       if ((state.settingsLock?.notices?.length ?? 0) !== before || state.settingsLock?.notices?.some(n => !n.queuedAt)) queueLockNotices(state);
@@ -998,8 +1001,8 @@ export async function settingsLockAction(action: LockAction, input: unknown, by 
 }
 
 /** The phone's part of status; kept out of gateStatus so no local status read carries the hash. */
-export function screenTimeLockStatus() {
-  return lockView(loadState(), deps.now());
+export function screenTimeLockStatus(withPasscode: boolean) {
+  return lockView(loadState(), deps.now(), withPasscode);
 }
 
 export async function adultFilterBypass(phrase: unknown) {

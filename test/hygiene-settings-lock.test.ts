@@ -8,6 +8,7 @@ import { setAuthenticator } from "../src/hygiene-api";
 import { emptyState } from "../src/hygiene";
 import { flushWakes, loadState, resetGateCache, setGateDeps, shieldSignature } from "../src/hygiene-gate";
 import { callHygieneTool, setHygieneFetcher, ROUTES, HYGIENE_TOOL_NAMES } from "../src/hygiene-mcp";
+import { saltFingerprint } from "../src/hygiene-settings-lock";
 
 const BUBBLE = "0b7c3073-04a4-404f-87d1-50e7f6359ba1";
 const OTHER_CHAT = "01a22444-f531-7490-b7bd-978a7062e4c0";
@@ -31,7 +32,10 @@ beforeEach(() => {
   resetGateCache();
   setGateDeps({ now: () => clock, bypassWords: () => "apple birch cloud", wake: async w => { wakes.push(w); return "sent"; } });
   writeFileSync(process.env.HYGIENE_GATE_STATE, JSON.stringify(emptyState(iso(START + 86400_000))));
-  setAuthenticator(async token => token === "phone" ? { id: "phone", name: "phone", role: "phone" } : token === "agent" ? { id: "agent", name: "agent", role: "agent" } : null);
+  setAuthenticator(async token => ({
+    phone: { id: "phone", name: "phone", role: "phone" }, phone2: { id: "phone-2", name: "ipad", role: "phone" },
+    admin: { id: "admin", name: "mac", role: "admin" }, agent: { id: "agent", name: "agent", role: "agent" },
+  } as Record<string, { id: string; name: string; role: string }>)[token] ?? null);
   setHygieneFetcher(async (route, body) => {
     const r = ROUTES[route];
     const reply = await http(r.path, body, "local-test-key", false, r.method);
@@ -66,7 +70,7 @@ const bubbleSet = (field: string, value: unknown, meta: unknown = { threadId: BU
   callHygieneTool("screen_time_set", { field, value, reason: "Alex asked in chat" }, meta);
 
 const SALT = Buffer.from("0123456789abcdef0123456789abcdef");
-const passcodeBody = (code = "4821093756", salt = SALT, iterations = 100_000) => ({
+const passcodeBody = (code = "4821093756", salt = SALT, iterations = 600_000) => ({
   kdf: "pbkdf2-sha256", iterations, digits: 10, salt: salt.toString("base64"),
   hash: pbkdf2Sync(code, salt, iterations, 32, "sha256").toString("base64"),
 });
@@ -184,6 +188,33 @@ test("the phone reports the result once; an applied change never comes back", as
   expect(loadState().settingsLock!.requests.find(r => r.id === "req-1")).toMatchObject({ status: "applied", result: { result: "applied", before: true, after: false }, resultBy: "cairn:phone" });
 });
 
+test("a result comes from the phone the change was for; a superseded change still takes its result; a long error is cut", async () => {
+  await ask("req-a", { field: "wake_minute", before: 420, after: 480 });
+  await decide(true, "req-a");
+  const result = (id: string, token = "phone", extra: Record<string, unknown> = {}) =>
+    http("/hygiene/api/v1/screen-time/change/result", { id, result: "applied", before: 420, after: 480, ...extra }, token);
+  // Another phone, or a non-phone device, cannot settle it.
+  expect((await result("req-a", "phone2")).code).toBe(403);
+  expect((await result("req-a", "admin")).code).toBe(403);
+  // Bubble replaced it before the phone's report came in: the phone had applied it, so it counts.
+  expect((await bubbleSet("wake_minute", 540)).isError).toBe(false);
+  expect(loadState().settingsLock!.requests.find(r => r.id === "req-a")!.status).toBe("superseded");
+  expect((await result("req-a")).code).toBe(200);
+  expect(loadState().settingsLock!.requests.find(r => r.id === "req-a")).toMatchObject({ status: "applied", resultBy: "cairn:phone" });
+  // A Bubble change has no asking phone: any phone may report it, nothing else.
+  const bubbleId = (await lock()).changes[0].id as string;
+  expect(bubbleId).toMatch(/^bubble-[0-9a-f-]{36}$/);
+  expect((await result(bubbleId, "admin", { result: "failed", error: "x" })).code).toBe(403);
+  expect((await result(bubbleId, "phone2", { result: "failed", error: "e".repeat(500) })).code).toBe(200);
+  expect(loadState().settingsLock!.requests.find(r => r.id === bubbleId)!.result!.error).toBe("e".repeat(200));
+});
+
+test("Bubble's changes get ids that never collide", async () => {
+  for (const v of [500, 510, 520]) expect((await bubbleSet("wake_minute", v)).isError).toBe(false);
+  const ids = loadState().settingsLock!.requests.map(r => r.id);
+  expect(new Set(ids).size).toBe(3);
+});
+
 test("a stale result wakes Bubble so the change can be asked again", async () => {
   await ask("req-s", { field: "wake_minute", before: 420, after: 480 });
   await decide(true, "req-s");
@@ -226,6 +257,8 @@ test("the passcode hash is provisioned locally only, and status carries it to th
   expect((await http("/hygiene/screen-time/passcode", passcodeBody(), "wrong", false)).code).toBe(401);
   for (const bad of [
     { ...passcodeBody(), kdf: "md5" }, { ...passcodeBody(), iterations: 10 }, { ...passcodeBody(), digits: 4 },
+    // What the phone would refuse is refused here too: 10 digits, at least 600k iterations.
+    passcodeBody("4821093756", SALT, 100_000), { ...passcodeBody(), digits: 8 }, { ...passcodeBody(), digits: 12 },
     { ...passcodeBody(), salt: "short" }, { ...passcodeBody(), hash: Buffer.alloc(16).toString("base64") },
     { ...passcodeBody(), plaintext: "4821093756" },
   ]) expect((await local("/hygiene/screen-time/passcode", bad)).code).toBe(400);
@@ -240,8 +273,15 @@ test("the passcode hash is provisioned locally only, and status carries it to th
   expect((await local("/hygiene/screen-time/passcode", next)).body.generation).toBe(2);
   expect((await lock()).passcode.generation).toBe(2);
   await flushWakes();
-  expect(wakes.some(w => w.text.includes("passcode") && w.text.includes("generation 2"))).toBe(true);
+  const notice = wakes.find(w => w.text.includes("passcode") && w.text.includes("generation 2"));
+  expect(notice?.text).toContain(`salt ${saltFingerprint(next.salt)}`);
+  expect(notice?.text).toContain("does not clear the phone's failed tries");
   for (const w of wakes) expect(w.text).not.toContain(next.hash);
+  // Only phones, the devices that check it, get the hash.
+  const admin = await http("/hygiene/api/v1/status", undefined, "admin", true, "GET");
+  expect(admin.code).toBe(200);
+  expect(admin.body.screen_time_lock.passcode).toBeNull();
+  expect(JSON.stringify(admin.body)).not.toContain(next.hash);
 });
 
 test("Bubble resets the passcode's failure lockout; no other chat can, and the MCP view never shows the hash", async () => {
@@ -257,6 +297,7 @@ test("Bubble resets the passcode's failure lockout; no other chat can, and the M
   expect(view.isError).toBe(false);
   expect(view.text).toContain("generation 1");
   expect(view.text).toContain("reset 1");
+  expect(view.text).toContain(`salt ${saltFingerprint(passcodeBody().salt)}`);
   expect(JSON.stringify(view)).not.toContain(passcodeBody().hash);
   expect(JSON.stringify(view)).not.toContain(passcodeBody().salt);
   expect(JSON.stringify((await local("/hygiene/screen-time/lock", undefined, "GET")).body)).not.toContain(passcodeBody().hash);
@@ -273,7 +314,8 @@ test("passcode uses, failed tries included, are stored once and Bubble gets the 
   const text = wakes[0].text;
   expect(text).toContain("passcode");
   expect(text).toContain("Wake time 07:00 → 09:30");
-  expect(text).toContain("Late-night apps 2 apps, 0 sites (a1b2c3) → 1 app, 0 sites (d4e5f6)");
+  // Phone-reported text is quoted, so it reads as data.
+  expect(text).toContain('Late-night apps "2 apps, 0 sites (a1b2c3)" → "1 app, 0 sites (d4e5f6)"');
   expect(text).toContain("failed try (3 of 10)");
   expect(text).toContain("locked out");
   // A retry after a lost answer stores nothing new and wakes no one.
@@ -284,15 +326,26 @@ test("passcode uses, failed tries included, are stored once and Bubble gets the 
   expect(loadState().settingsLock!.uses![0]).toMatchObject({ id: "use-1", device_id: "phone" });
 });
 
-test("passcode-use reports are strictly validated", async () => {
+test("passcode-use reports are strictly validated; one bad use never holds back the rest", async () => {
   for (const bad of [
-    {}, { uses: "x" }, { uses: [use("u", { outcome: "maybe" })] }, { uses: [use("u", { changes: [{ field: "secret", before: 1, after: 2 }] })] },
-    { uses: [use("u", { changes: [{ field: "wake_minute", before: 1, after: "x".repeat(81) }] })] },
-    { uses: [use("u", { passcode: "1234567890" })] }, { uses: [use("bad/id")] }, { uses: Array.from({ length: 51 }, (_, i) => use(`u${i}`)) },
-    { uses: [use("u")], extra: true },
+    {}, { uses: "x" }, { uses: [] }, { uses: [use("bad/id")] }, { uses: ["x"] },
+    { uses: Array.from({ length: 51 }, (_, i) => use(`u${i}`)) }, { uses: [use("u")], extra: true },
   ]) expect((await api("/screen-time/passcode-uses", bad)).code).toBe(400);
   expect((await api("/screen-time/passcode-uses", { uses: [use("u")] }, "agent")).code).toBe(403);
   expect(loadState().settingsLock?.uses ?? []).toEqual([]);
+  const malformed = [
+    use("m1", { outcome: "maybe" }), use("m2", { changes: [{ field: "secret", before: 1, after: 2 }] }),
+    use("m3", { changes: [{ field: "wake_minute", before: 1, after: "x".repeat(81) }] }), use("m4", { passcode: "1234567890" }),
+  ];
+  const r = await api("/screen-time/passcode-uses", { uses: [...malformed, use("good")] });
+  expect(r.code).toBe(200);
+  expect(r.body.acknowledged.sort()).toEqual(["good", "m1", "m2", "m3", "m4"]);
+  expect(r.body.rejected).toEqual(["m1", "m2", "m3", "m4"]);
+  expect(loadState().settingsLock!.uses!.map(u => u.id)).toEqual(["good"]);
+  expect(JSON.stringify(loadState())).not.toContain("1234567890");
+  await flushWakes();
+  expect(wakes).toHaveLength(1);
+  expect(wakes[0].text).toContain('Malformed passcode report(s) the phone sent, not recorded: "m1", "m2", "m3", "m4"');
 });
 
 test("old builds' Screen Time reports are accepted unchanged; a build that drops the lock wakes Bubble", async () => {
@@ -319,9 +372,14 @@ test("old builds' Screen Time reports are accepted unchanged; a build that drops
   expect(wakes).toHaveLength(1);
 });
 
-test("the lock routes follow the hygiene kill switch like bedtime requests", async () => {
+test("the kill switch stops new requests like bedtime ones, never the record of what the phone did", async () => {
+  await ask();
+  await decide();
   writeFileSync(process.env.HYGIENE_GATE_DISABLED_FILE!, "");
-  expect((await ask()).code).toBe(503);
+  expect((await ask("req-2")).code).toBe(503);
+  expect((await api("/screen-time/passcode-uses", { uses: [use("use-k")] })).code).toBe(200);
+  expect((await api("/screen-time/change/result", { id: "req-1", result: "applied", before: true, after: false })).code).toBe(200);
+  expect(loadState().settingsLock!.uses!.map(u => u.id)).toEqual(["use-k"]);
 });
 
 test("another chat's lock tool call is refused before it reaches any gate route", async () => {

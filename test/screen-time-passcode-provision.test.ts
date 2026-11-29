@@ -1,6 +1,7 @@
 /**
  * The provisioning script end to end: a fake `op` behind a fake `ssh`, and the real proxy route
- * on a throwaway gate state. Nothing here reaches 1Password or Agent Gate.
+ * on a throwaway gate state. Nothing here reaches 1Password or Agent Gate: the fake ssh runs only
+ * the script's own remote line, and only once `op` on PATH is the fake.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import { pbkdf2Sync } from "node:crypto";
@@ -11,6 +12,8 @@ import { handleRequest } from "../src/app";
 import { setAuthenticator } from "../src/hygiene-api";
 import { emptyState } from "../src/hygiene";
 import { resetGateCache, setGateDeps } from "../src/hygiene-gate";
+import { saltFingerprint } from "../src/hygiene-settings-lock";
+import { fingerprint, scrub } from "../scripts/screen-time-passcode-provision";
 
 const SCRIPT = join(import.meta.dir, "..", "scripts", "screen-time-passcode-provision.ts");
 let dir: string;
@@ -18,6 +21,44 @@ let saved: Record<string, string | undefined>;
 let proxy: ReturnType<typeof Bun.serve>;
 let refusing: ReturnType<typeof Bun.serve>;
 let posts: string[];
+
+// ssh: log argv, then run the remote line here with stdin passed through, as over a real link.
+// Sealed: it runs only a line the script built, after stripping its PATH prefix, and only with
+// the fake op first on PATH, so a real op on this machine can never run. What the remote line
+// prints comes back as over a real link and is also logged to ssh-stdout: for item create that
+// must stay empty, because op's echo of the item has to end on the far side.
+const FAKE_SSH = `#!/bin/sh
+printf '%s\\n' "$@" >> "$FAKE_LOG/ssh-argv"
+[ -n "$FAKE_SSH_FAIL" ] && { echo 'ssh: connect to host macbook port 22: Network is unreachable' >&2; exit 255; }
+[ -n "$FAKE_SSH_HANG" ] && { cat > /dev/null; exec sleep 5; }
+for last; do :; done
+prefix='export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; '
+case "$last" in
+  "$prefix"*) line=\${last#"$prefix"} ;;
+  'if [ -f '*) line=$last ;;
+  *) echo 'fake ssh: not a line the script builds' >&2; exit 97 ;;
+esac
+[ "$(command -v op)" = "$FAKE_BIN/op" ] || { echo 'fake ssh: op on PATH is not the fake' >&2; exit 98; }
+sh -c "$line" > "$FAKE_LOG/ssh-stdout.$$"
+code=$?
+cat "$FAKE_LOG/ssh-stdout.$$"
+cat "$FAKE_LOG/ssh-stdout.$$" >> "$FAKE_LOG/ssh-stdout"
+rm "$FAKE_LOG/ssh-stdout.$$"
+exit $code
+`;
+// op: log argv; \`item create -\` keeps stdin as the vault item and echoes it, as op prints the item.
+const FAKE_OP = `#!/bin/sh
+printf '%s\\n' "$@" >> "$FAKE_LOG/op-argv"
+if [ "$1" = "--version" ]; then echo 2.41.1; exit 0; fi
+if [ "$1 $2 $3" = "item create --help" ]; then echo 'Usage: op item create [{ <itemJSON> | - }] [flags]'; exit 0; fi
+if [ "$1 $2" = "item create" ]; then
+  cat > "$FAKE_VAULT/item.json"
+  cat "$FAKE_VAULT/item.json"
+  [ -n "$FAKE_OP_DENY" ] && { rm "$FAKE_VAULT/item.json"; echo '[ERROR] 2026/11/29 authorization prompt dismissed (request 4815162342)' >&2; exit 1; }
+  exit 0
+fi
+exit 9
+`;
 
 beforeAll(() => {
   proxy = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async (req) => {
@@ -42,10 +83,8 @@ beforeEach(() => {
   writeFileSync(process.env.HYGIENE_GATE_STATE, JSON.stringify(emptyState(new Date(Date.now() + 86400_000).toISOString())));
   setAuthenticator(async token => token === "phone" ? { id: "phone", name: "phone", role: "phone" } : null);
   posts = [];
-  // ssh: log argv, then run the remote line here (stdin passes through, as over a real link).
-  writeFileSync(join(dir, "bin", "ssh"), `#!/bin/sh\nprintf '%s\\n' "$@" >> "$FAKE_LOG/ssh-argv"\nfor last; do :; done\nexec sh -c "$last"\n`);
-  // op: log argv; `item create -` keeps stdin as the vault item and echoes it, as op prints the item.
-  writeFileSync(join(dir, "bin", "op"), `#!/bin/sh\nprintf '%s\\n' "$@" >> "$FAKE_LOG/op-argv"\nif [ "$1" = "--version" ]; then echo 2.41.1; exit 0; fi\nif [ "$1 $2" = "item create" ]; then cat > "$FAKE_VAULT/item.json"; cat "$FAKE_VAULT/item.json"; [ -n "$FAKE_OP_DENY" ] && { rm "$FAKE_VAULT/item.json"; echo '[ERROR] authorization prompt dismissed' >&2; exit 1; }; exit 0; fi\nexit 9\n`);
+  writeFileSync(join(dir, "bin", "ssh"), FAKE_SSH);
+  writeFileSync(join(dir, "bin", "op"), FAKE_OP);
   chmodSync(join(dir, "bin", "ssh"), 0o755);
   chmodSync(join(dir, "bin", "op"), 0o755);
 });
@@ -57,19 +96,21 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-async function run(args: string[], extra: Record<string, string> = {}, url = `http://127.0.0.1:${proxy.port}`) {
-  const p = Bun.spawn([process.execPath, SCRIPT, ...args], {
-    env: {
-      PATH: `${join(dir, "bin")}:${process.env.PATH}`, HOME: dir, FAKE_LOG: join(dir, "log"), FAKE_VAULT: join(dir, "vault"),
-      PROVISION_STATE_DIR: join(dir, "state"), PROVISION_PROXY_URL: url, PROXY_API_KEY: "local-test-key", ...extra,
-    },
-    stdout: "pipe", stderr: "pipe",
-  });
+function env(extra: Record<string, string> = {}, url = `http://127.0.0.1:${proxy.port}`) {
+  return {
+    PATH: `${join(dir, "bin")}:${process.env.PATH}`, HOME: dir, FAKE_BIN: join(dir, "bin"), FAKE_LOG: join(dir, "log"), FAKE_VAULT: join(dir, "vault"),
+    PROVISION_STATE_DIR: join(dir, "state"), PROVISION_PROXY_URL: url, PROXY_API_KEY: "local-test-key", ...extra,
+  };
+}
+async function run(args: string[], extra: Record<string, string> = {}, url?: string) {
+  const p = Bun.spawn([process.execPath, SCRIPT, ...args], { env: env(extra, url), stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
   return { code, out: stdout + stderr };
 }
 const read = (p: string) => existsSync(p) ? readFileSync(p, "utf8") : "";
-const vaultCode = () => (JSON.parse(read(join(dir, "vault", "item.json"))).fields as any[]).find(f => f.id === "password").value as string;
+const item = () => JSON.parse(read(join(dir, "vault", "item.json")));
+const vaultCode = () => (item().fields as any[]).find(f => f.id === "password").value as string;
+const pending = () => join(dir, "state", "pending-hash.json");
 function filesUnder(root: string): string[] {
   return readdirSync(root, { withFileTypes: true }).flatMap(e => e.isDirectory() ? filesUnder(join(root, e.name)) : [join(root, e.name)]);
 }
@@ -83,17 +124,17 @@ test("one run: the code reaches only op's stdin; the proxy gets salt, hash and p
   expect(r.code).toBe(0);
   const code = vaultCode();
   expect(code).toMatch(/^\d{10}$/);
-  const item = JSON.parse(read(join(dir, "vault", "item.json")));
-  expect(item).toMatchObject({ title: "Cairn Screen Time passcode", category: "PASSWORD" });
-  // Over ssh to the MacBook, into Private, from stdin.
+  // Over ssh to the MacBook alias, into Private, from stdin.
   const ssh = read(join(dir, "log", "ssh-argv"));
-  expect(ssh).toContain("alex@100.69.84.126");
+  expect(ssh.split("\n")).toContain("macbook");
   expect(ssh).toContain("BatchMode=yes");
   expect(read(join(dir, "log", "op-argv")).trim().split("\n")).toEqual(["item", "create", "--vault", "Private", "-"]);
-  // Nowhere else: not argv, not the script's output (op echoed it; that went to /dev/null), not a file.
+  // Nowhere else: not argv, not the script's output, not over the link (op's echo stays remote), not a file.
   expect(ssh).not.toContain(code);
   expect(read(join(dir, "log", "op-argv"))).not.toContain(code);
   expect(r.out).not.toContain(code);
+  expect(existsSync(join(dir, "log", "ssh-stdout"))).toBe(true);
+  expect(read(join(dir, "log", "ssh-stdout"))).toBe("");
   for (const f of filesUnder(dir)) if (!f.endsWith(join("vault", "item.json"))) expect(read(f)).not.toContain(code);
   expect(r.out).toContain("generation 1");
   expect(posts).toHaveLength(1);
@@ -103,28 +144,34 @@ test("one run: the code reaches only op's stdin; the proxy gets salt, hash and p
   expect(Buffer.from(body.salt, "base64")).toHaveLength(16);
   expect(body.hash).toBe(pbkdf2Sync(code, Buffer.from(body.salt, "base64"), 600_000, 32, "sha256").toString("base64"));
   expect(await phoneLock()).toMatchObject({ passcode: { ...body, generation: 1 } });
-  expect(existsSync(join(dir, "state", "pending-hash.json"))).toBe(false);
+  expect(existsSync(pending())).toBe(false);
+  // A unique title Alex can match with what Bubble sees.
+  expect(fingerprint(body.salt)).toBe(saltFingerprint(body.salt));
+  expect(item()).toMatchObject({ category: "PASSWORD", title: `Cairn Screen Time passcode ${new Date().toISOString().slice(0, 10)} ${saltFingerprint(body.salt)}` });
+  expect(r.out).toContain(item().title);
 });
 
-test("op denied: nothing is posted and nothing is kept", async () => {
+test("op denied: nothing is posted and nothing is kept, and op's stderr is shown without digit runs", async () => {
   const r = await run([], { FAKE_OP_DENY: "1" });
   expect(r.code).toBe(2);
   expect(r.out).toContain("nothing was sent");
-  expect(r.out).toContain("authorization prompt dismissed");
+  expect(r.out).toContain("authorization prompt dismissed (request [digits])");
+  expect(r.out).not.toContain("4815162342");
   expect(posts).toHaveLength(0);
-  expect(existsSync(join(dir, "state", "pending-hash.json"))).toBe(false);
+  expect(existsSync(pending())).toBe(false);
   expect((await phoneLock()).passcode).toBeNull();
+  expect(scrub("a 123456 b 12345")).toBe("a [digits] b 12345");
 });
 
 test("proxy down: only the hash is kept, a rerun refuses to make a second code, --retry sends the kept hash", async () => {
   const r = await run([], {}, `http://127.0.0.1:${refusing.port}`);
   expect(r.code).toBe(3);
   const code = vaultCode();
-  const pending = join(dir, "state", "pending-hash.json");
-  expect(statSync(pending).mode & 0o777).toBe(0o600);
-  const kept = JSON.parse(read(pending));
-  expect(read(pending)).not.toContain(code);
-  expect(kept.hash).toBe(pbkdf2Sync(code, Buffer.from(kept.salt, "base64"), 600_000, 32, "sha256").toString("base64"));
+  expect(statSync(pending()).mode & 0o777).toBe(0o600);
+  const kept = JSON.parse(read(pending()));
+  expect(read(pending())).not.toContain(code);
+  expect(kept.title).toBe(item().title);
+  expect(kept.payload.hash).toBe(pbkdf2Sync(code, Buffer.from(kept.payload.salt, "base64"), 600_000, 32, "sha256").toString("base64"));
   rmSync(join(dir, "log", "op-argv"));
   const again = await run([]);
   expect(again.code).toBe(1);
@@ -132,17 +179,37 @@ test("proxy down: only the hash is kept, a rerun refuses to make a second code, 
   expect(existsSync(join(dir, "log", "op-argv"))).toBe(false);
   const retry = await run(["--retry"]);
   expect(retry.code).toBe(0);
-  expect(JSON.parse(posts.at(-1)!)).toEqual(kept);
-  expect(existsSync(pending)).toBe(false);
-  expect((await phoneLock()).passcode.hash).toBe(kept.hash);
+  expect(JSON.parse(posts.at(-1)!)).toEqual(kept.payload);
+  expect(existsSync(pending())).toBe(false);
+  expect((await phoneLock()).passcode.hash).toBe(kept.payload.hash);
 });
 
-test("--host arch sends op to Arch; a host it cannot quote is refused before anything runs", async () => {
-  expect((await run(["--host", "arch"])).code).toBe(0);
+for (const [what, extra] of [["a timeout", { FAKE_SSH_HANG: "1", PROVISION_OP_TIMEOUT_MS: "300" }], ["ssh losing the link", { FAKE_SSH_FAIL: "1" }]] as const) {
+  test(`op's outcome unknown after ${what}: the hash is kept unconfirmed and sent only once Alex says the item exists`, async () => {
+    const r = await run([], extra);
+    expect(r.code).toBe(4);
+    expect(r.out).toContain("may exist in 1Password");
+    expect(posts).toHaveLength(0);
+    const kept = JSON.parse(read(pending()));
+    expect(kept.unconfirmed).toBe(true);
+    expect(kept.title).toMatch(/^Cairn Screen Time passcode \d{4}-\d{2}-\d{2} [0-9a-f]{8}$/);
+    const blind = await run(["--retry"]);
+    expect(blind.code).toBe(4);
+    expect(blind.out).toContain("--item-exists");
+    expect(posts).toHaveLength(0);
+    expect((await run(["--retry", "--item-exists"])).code).toBe(0);
+    expect(JSON.parse(posts.at(-1)!)).toEqual(kept.payload);
+  });
+}
+
+test("--host arch sends op to Arch; --account picks the account; a host it cannot quote is refused before anything runs", async () => {
+  expect((await run(["--host", "arch", "--account", "my"])).code).toBe(0);
   expect(read(join(dir, "log", "ssh-argv")).split("\n")).toContain("arch");
+  expect(read(join(dir, "log", "op-argv")).trim().split("\n")).toEqual(["item", "create", "--vault", "Private", "--account", "my", "-"]);
   rmSync(join(dir, "log"), { recursive: true });
   mkdirSync(join(dir, "log"));
   expect((await run(["--host", "bad;host"])).code).toBe(1);
+  expect((await run(["--account", "a'b"])).code).toBe(1);
   expect(existsSync(join(dir, "log", "ssh-argv"))).toBe(false);
 });
 
@@ -153,13 +220,25 @@ test("--local runs op on this machine without ssh", async () => {
   expect(r.out).not.toContain(vaultCode());
 });
 
-test("--preflight runs only op --version and reads one setting: nothing that can prompt", async () => {
+test("--preflight runs only op --version and op item create --help, reads no Mac settings, and checks the proxy", async () => {
   const r = await run(["--preflight"]);
   expect(r.code).toBe(0);
-  expect(r.out).toContain("op 2.41.1");
-  expect(r.out).toContain("app integration:");
-  expect(read(join(dir, "log", "op-argv")).trim()).toBe("--version");
-  expect(read(join(dir, "log", "ssh-argv"))).not.toMatch(/whoami|account|signin|item/);
+  expect(r.out).toContain("op 2.41.1 on macbook");
+  expect(r.out).toContain("op item create: available");
+  expect(r.out).toContain("app integration: not read");
+  expect(r.out).toContain("proxy: reachable; no passcode yet");
+  expect(read(join(dir, "log", "op-argv")).trim().split("\n")).toEqual(["--version", "item", "create", "--help"]);
+  expect(read(join(dir, "log", "ssh-argv"))).not.toMatch(/whoami|account|signin|Group Containers|Library/);
   expect(existsSync(join(dir, "vault", "item.json"))).toBe(false);
   expect(posts).toHaveLength(0);
+  const down = await run(["--preflight"], {}, `http://127.0.0.1:${refusing.port}`);
+  expect(down.code).toBe(1);
+  expect(down.out).toContain("proxy: 503");
+});
+
+test("the fake ssh is sealed: a line the script didn't build, or a PATH without the fake op, never runs", async () => {
+  const ssh = (line: string, path: string) => Bun.spawnSync([join(dir, "bin", "ssh"), "-o", "BatchMode=yes", "macbook", line], { env: { ...env(), PATH: path } }).exitCode;
+  expect(ssh("'op' '--version'", env().PATH)).toBe(97);
+  expect(ssh("export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; 'op' '--version'", "/usr/bin:/bin")).toBe(98);
+  expect(ssh("export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; 'op' '--version'", env().PATH)).toBe(0);
 });

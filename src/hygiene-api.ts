@@ -106,7 +106,7 @@ function decodeImage(body: { image?: unknown; media_type?: unknown }): { mediaTy
 
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 
-function status() {
+function status(who: Device) {
   const s = gateStatus();
   return {
     ...(s.adult_filter_unlock_until ? { adult_filter_unlock_until: s.adult_filter_unlock_until } : {}),
@@ -130,7 +130,8 @@ function status() {
     cancellations: s.cancellations,
     skips: s.skips,
     // Absent on proxies before the settings lock; older Cairn builds ignore it.
-    screen_time_lock: screenTimeLockStatus(),
+    // The passcode's hash goes only to phones, the devices that check it.
+    screen_time_lock: screenTimeLockStatus(who.role === "phone"),
   };
 }
 
@@ -188,9 +189,10 @@ export async function handleHygieneApi(request: Request, url: URL): Promise<Resp
     let body;
     try { body = JSON.parse(configBody); } catch { return json({ error: "body must be JSON" }, 400); }
     if (lockRoute) {
-      if (gateDisabled()) return json({ error: "hygiene gate is disabled" }, 503);
-      const result = await settingsLockAction(lockRoute.action, body, `cairn:${who.id}`);
-      return result.ok ? json({ ...result, gate: status() }) : json({ error: result.error }, result.statusCode);
+      // The kill switch stops new requests, never the record of what the phone did.
+      if (gateDisabled() && lockRoute.action === "request") return json({ error: "hygiene gate is disabled" }, 503);
+      const result = await settingsLockAction(lockRoute.action, body, `cairn:${who.id}`, who.role);
+      return result.ok ? json({ ...result, gate: status(who) }) : json({ error: result.error }, result.statusCode);
     }
     if (path === "/screen-time/status") {
       const report = parseScreenTime(body);
@@ -201,7 +203,7 @@ export async function handleHygieneApi(request: Request, url: URL): Promise<Resp
     if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).some(k => k !== "phrase"))
       return json({ error: "body must contain only phrase" }, 400);
     const result = await adultFilterBypass(body.phrase);
-    return result.ok ? json({ ...result, gate: status() }) : json({ error: result.error }, result.statusCode);
+    return result.ok ? json({ ...result, gate: status(who) }) : json({ error: result.error }, result.statusCode);
   }
 
   if (path === "/weight-reviews" && request.method === "GET") return json(weightReviews());
@@ -212,7 +214,7 @@ export async function handleHygieneApi(request: Request, url: URL): Promise<Resp
     if (zone) await noteDeviceZone(zone);
     await refreshFaults();
     await chargeMoves();
-    return json(status());
+    return json(status(who));
   }
 
   if ((path === "/bedtime/free" || path === "/bedtime/request" || path === "/bedtime/bypass") && request.method === "POST") {
@@ -224,7 +226,7 @@ export async function handleHygieneApi(request: Request, url: URL): Promise<Resp
     const zone = path === "/bedtime/free" ? request.headers.get("x-device-time-zone") : null;
     if (zone) await noteDeviceZone(zone);
     const result = await bedtimeAction(path === "/bedtime/free" ? "free" : path === "/bedtime/request" ? "request" : "bypass", body, `cairn:${who.id}`);
-    return result.ok ? json({ ...result, gate: status() }) : json({ error: result.error }, result.statusCode);
+    return result.ok ? json({ ...result, gate: status(who) }) : json({ error: result.error }, result.statusCode);
   }
 
   // Cairn's app-shield "Emergency" button (see shieldBypass).
@@ -240,7 +242,7 @@ export async function handleHygieneApi(request: Request, url: URL): Promise<Resp
       return json({ error: "minutes (number), source and at (strings) are required" }, 400);
     const result = await shieldBypass({ minutes: body.minutes, source: body.source, at: body.at });
     if (!result.ok) return json({ error: result.error }, result.status);
-    return json({ ...result, gate: status() });
+    return json({ ...result, gate: status(who) });
   }
 
   // Cairn's Move button: the chat's MOVE/LATER (docs/hygiene-api.md). Never a bypass.
@@ -259,7 +261,7 @@ export async function handleHygieneApi(request: Request, url: URL): Promise<Resp
       return json({ error: "item must be teeth, morning teeth, night teeth, shower, weight, creatine, walk, morning, gym or all" }, 400);
     const result = await moveRequest({ ...items, time: body.to.slice(0, 40), otherDay: false }, `cairn:${who.name}`.slice(0, 80));
     if (!result.ok) return json({ error: result.error }, 400);
-    return json({ ok: true, message: result.message, moved: result.moved, ...(result.plan ? { plan: result.plan } : {}), gate: status() });
+    return json({ ok: true, message: result.message, moved: result.moved, ...(result.plan ? { plan: result.plan } : {}), gate: status(who) });
   }
 
   if (path === "/proofs" && request.method === "POST") {
@@ -283,7 +285,7 @@ export async function handleHygieneApi(request: Request, url: URL): Promise<Resp
         return json({ error: "sent_at must be an ISO time with Z or an offset, or epoch milliseconds as a number" }, 400);
     }
     const result = await submitProof(image, target, sentAt);
-    return json({ ...result, gate: status() });
+    return json({ ...result, gate: status(who) });
   }
 
   if (path === "/photos" && request.method === "GET") {

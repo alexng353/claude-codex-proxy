@@ -475,7 +475,8 @@ before. Code: `src/hygiene-settings-lock.ts`.
   "requests": [{ "id": "<id>", "status": "approved" }] }
 ```
 
-`passcode` is null until it is provisioned. `changes` lists the approved changes
+`passcode` is null until it is provisioned, and for a device whose role is not
+`phone`: only phones check codes. `changes` lists the approved changes
 that the phone has not applied and that are not yet expired. `requests` lists the
 phone's last 20 requests. A status is `pending`, `approved`, `denied`, `expired`,
 `superseded`, `applied`, `stale` or `failed`. Older Cairn builds ignore the field.
@@ -509,7 +510,8 @@ the same field supersedes an older one that the phone has not applied.
 is Bubble only. It takes `true`/`false` for a switch (the adult filter takes only
 `true`), 15–1365 for `wake_minute`, or `"pick"` for an app pick. Picks are opaque
 tokens that only the phone can make, so Bubble can only open the picker for Alex.
-The change appears in `changes` with `source: "bubble"` and `before: null` for
+The change appears in `changes` with `source: "bubble"`, an id
+`bubble-<random UUID>` and `before: null` for
 24 hours. The phone applies it the next time Cairn is in the foreground or does a
 background refresh.
 
@@ -518,32 +520,48 @@ background refresh.
 `{ "id": "...", "result": "applied" | "stale" | "failed", "before"?: v, "after"?: v, "error"?: "..." }`
 
 The phone reports what it did with an approved change. Only an approved change
-takes a result. A late report for a change that expired after it was applied is
-accepted. Repeating the same result is idempotent; a different one is `409`.
+takes a result. A late report for a change that expired, or that a newer change
+superseded, after the phone applied it is accepted. A request's result must come
+from the device that asked; a Bubble change's from a device with the role
+`phone` (`403` otherwise). An `error` over 200 characters is cut to 200.
+Repeating the same result is idempotent; a different one is `409`.
 `stale` means that the phone's value no longer matched `before`, so nothing
 changed. A `stale` or `failed` result wakes Bubble.
 
 ### Offline passcode
 
-The proxy stores only `{kdf, iterations, digits, salt, hash}`.
+The proxy stores only `{kdf, iterations, digits, salt, hash}`, with `digits`
+exactly 10 and `iterations` from 600000 to 10000000; the phone refuses anything
+weaker, too.
 `scripts/screen-time-passcode-provision.ts` sets them through the local route
 `POST /hygiene/screen-time/passcode`. No MCP tool reaches that route. A re-post
 of the same hash returns the same `generation`; a new hash increments it. The
-plaintext exists only in Alex's 1Password (Private vault). The script pipes it to
-`op item create --vault Private -` on stdin, and posts the hash only after op
-exits 0. The phone checks codes offline. It persists its failure count and
+plaintext is saved only to Alex's 1Password (Private vault), in an item titled
+`Cairn Screen Time passcode <date> <salt fingerprint>`. The fingerprint is the
+first 8 hex digits of SHA-256 over the base64 salt; Bubble's notice and
+`screen_time_lock_status` show it too, so the two can be matched. The script
+pipes the item to `op item create --vault Private -` on stdin, and posts the hash
+only after op exits 0. If op's outcome is unknown (a timeout, or ssh lost the
+link), it keeps the hash as unconfirmed and sends it only with
+`--retry --item-exists`. The phone checks codes offline. It persists its failure count and
 measures the wait between tries on a monotonic clock, so a relaunch or a clock
 rollback does not reset either. After 10 failed tries the passcode is off until
 Bubble runs `screen_time_passcode_reset {reason}`, which increments
-`reset_generation`.
+`reset_generation`. A new passcode does not clear the phone's failures.
 
 `POST /screen-time/passcode-uses {"uses": [...]}` (1–50 uses, 64 KiB) reports
 every passcode event:
 `{id, at, outcome: "unlocked" | "failed" | "locked_out", failures, build?, changes: [{field, before, after}]}`.
 A value is a switch, an integer, or a summary of at most 80 characters such as
 `"2 apps, 0 sites (a1b2c3)"`, where the hex is a short digest of the opaque
-selection. Any other key is `400`. The proxy stores each id once, wakes Bubble
-with the diff of the new uses, and returns `acknowledged` with every id received.
+selection. The proxy stores each id once, wakes Bubble with the diff of the new
+uses, and returns `acknowledged` with every id received. A use that does not
+parse (an unknown key or field, a bad value) but has a valid id is not stored: it
+is listed in `rejected`, acknowledged so that the phone stops sending it, and
+named to Bubble. A body with no valid use and no valid id is `400`.
+
+The hygiene kill switch refuses new change requests (`503`). Results and
+passcode uses are still recorded.
 
 `screen_time_lock_status` gives Bubble the requests, decisions, results and uses,
 and says whether a passcode is set. It never returns the salt or the hash.
