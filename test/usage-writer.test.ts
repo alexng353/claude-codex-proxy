@@ -3,7 +3,14 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { handleRequest } from "../src/app";
-import { drainUsage, flushUsage, openUsageDb, recordUsage, setUsageWriteDelayForTests } from "../src/usage";
+import {
+  drainUsage,
+  flushUsage,
+  openUsageDb,
+  recordUsage,
+  resetUsageWriterForTests,
+  setUsageWriteDelayForTests,
+} from "../src/usage";
 
 // proxy-sync-io-stall (Nov 30, Forge): usage writes ran on the HTTP thread, so
 // a disk under I/O pressure stalled /health and every turn for 3-12 s.
@@ -18,6 +25,8 @@ beforeEach(() => {
 afterEach(async () => {
   setUsageWriteDelayForTests(0);
   await flushUsage();
+  // The drain test gives up on the writer; later files need a live one.
+  resetUsageWriterForTests();
   process.env.PROXY_STATE_DIR = oldStateDir;
 });
 

@@ -11,7 +11,7 @@ import { pinsToken } from "../src/pins";
 import { processStartTime } from "../src/handoff";
 import { inFlightPath, sharedThreadsInFlight } from "../src/in-flight";
 import { pinThreadAccount, threadAccount, threadPin } from "../src/sessions";
-import { flushUsage, openUsageDb, recordUsage, setUsageWriteDelayForTests } from "../src/usage";
+import { flushUsage, openUsageDb, recordUsage, resetUsageWriterForTests, setUsageWriteDelayForTests } from "../src/usage";
 
 let directory = "";
 let state = "";
@@ -573,6 +573,9 @@ test("init sees a cleared pin history committed by a separate connection", async
 // ends. Until its row commits, the thread must not look idle to /pins/move,
 // in this copy or (through the shared in-flight table) in the other slot.
 test("a thread whose last turn's usage is still being written is not idle", async () => {
+  // Off the HTTP thread, as in production, whatever another test file did.
+  expect(await flushUsage(10_000)).toBe(true);
+  resetUsageWriterForTests();
   pinThreadAccount("eng-usage", "spare");
   const move = () => call("/pins/move", { from: "spare", to: "default", idleForMs: 0, threadIds: ["eng-usage"], dryRun: true });
   setUsageWriteDelayForTests(1500);

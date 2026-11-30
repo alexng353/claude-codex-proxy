@@ -125,6 +125,17 @@ export function setUsageWriteDelayForTests(ms: number): void {
   testDelayMs = ms;
 }
 
+/**
+ * Tests only: after drainUsage (or a writer failure) gave up on the writer,
+ * let the next record start a fresh one. Test files share this module.
+ */
+export function resetUsageWriterForTests(): void {
+  if (queued.size > 0) throw new Error("usage records still queued; await flushUsage() first");
+  writer?.terminate();
+  writer = undefined;
+  writerFailed = false;
+}
+
 function settled(id: number): void {
   const item = queued.get(id);
   // A record written twice (a writer that dies mid-write) settles once.
