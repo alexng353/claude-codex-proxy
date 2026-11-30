@@ -10,7 +10,7 @@
  * bytes for a later authority check and remember that they were delivered, so
  * recovery never removes them from the model's conversation history.
  */
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, fsyncSync, openSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { imageMarker, isWithheld, partsOf, type GateState } from "./hygiene";
@@ -56,6 +56,15 @@ function authorityHeaders(): Record<string, string> {
   return { [HOP_HEADER]: "1", ...(key ? { authorization: `Bearer ${key}` } : {}) };
 }
 
+/** A tunnel changes the TCP destination port, while both proxies use the configured service PORT. */
+function nativeAuthorityHost(base: string): string | undefined {
+  const url = new URL(base);
+  if (!["127.0.0.1", "[::1]", "localhost"].includes(url.hostname)) return;
+  const port = process.env.PORT ?? "3456";
+  if (!/^[1-9]\d{0,4}$/.test(port) || Number(port) > 65535) return;
+  return `${url.hostname}:${port}`;
+}
+
 /**
  * The authority's decision for one Responses request, or null when it can't be
  * reached, including a timeout: an unknown decision must not block delivery.
@@ -66,7 +75,8 @@ export async function remoteGateRequest(
   deferDelivery = false,
 ): Promise<GateDecision | null> {
   try {
-    if (deferDelivery && !process.env.PROXY_API_KEY)
+    const host = deferDelivery ? nativeAuthorityHost(base) : undefined;
+    if (deferDelivery && (!process.env.PROXY_API_KEY || !host))
       return {
         action: "respond",
         text: "Native photo delivery requires an authenticated hygiene authority.",
@@ -78,7 +88,7 @@ export async function remoteGateRequest(
       headers: {
         "content-type": "application/json",
         [GATE_ONLY_HEADER]: "1",
-        ...(deferDelivery ? { [DEFER_HEADER]: "1" } : {}),
+        ...(host ? { [DEFER_HEADER]: "1", host } : {}),
         [MACHINE_HEADER]: localMachine(),
         ...authorityHeaders(),
       },
@@ -254,7 +264,7 @@ function capPending(store: PhotoStore): void {
 }
 
 /** Merge under flock: overlapping proxy copies must not lose each other's photos. */
-function updateStore(path: string, edit: (store: PhotoStore) => void): PhotoStore {
+function updateStore(path: string, edit: (store: PhotoStore) => void, durable = false): PhotoStore {
   let updated: PhotoStore | undefined;
   try {
     privateDirectory(path);
@@ -265,7 +275,7 @@ function updateStore(path: string, edit: (store: PhotoStore) => void): PhotoStor
       updated = store;
       memory.set(path, store);
       const temporary = `${path}.${process.pid}.tmp`;
-      writeFileSync(temporary, JSON.stringify({ ...store, keys: [...store.keys], checked: [...store.checked], dropped: [...store.dropped] }), { mode: 0o600 });
+      writeFileSync(temporary, JSON.stringify({ ...store, keys: [...store.keys], checked: [...store.checked], dropped: [...store.dropped] }), { mode: 0o600, flush: durable });
       if (corrupt.has(path) && existsSync(path)) {
         const backup = `${path}.corrupt.${randomUUID()}`;
         renameSync(path, backup);
@@ -273,6 +283,10 @@ function updateStore(path: string, edit: (store: PhotoStore) => void): PhotoStor
         corrupt.delete(path);
       }
       renameSync(temporary, path);
+      if (durable) {
+        const parent = openSync(dirname(path), "r");
+        try { fsyncSync(parent); } finally { closeSync(parent); }
+      }
       fingerprints.set(path, fingerprint(path));
       unsaved.delete(path);
       return store;
@@ -347,7 +361,8 @@ export function markOutageKeys(keys: string[]) {
   if (keys.length)
     updateStore(uncheckedPath(), (store) => {
       for (const key of keys) store.keys.add(key);
-    });
+    }, true);
+  return !keys.length || !unsaved.has(uncheckedPath());
 }
 export function issueOutageTicket(request: ResponsesRequest) {
   return issueTicket(outageKeys(request));
@@ -358,9 +373,11 @@ export function receiveOutageTicket(ticket: string, keys: string[]) {
 export async function sendOutageTicket(base: string, ticket: string, keys: string[]): Promise<boolean> {
   if (base !== remoteGate() || !process.env.PROXY_API_KEY) return false;
   try {
+    const host = nativeAuthorityHost(base);
+    if (!host) return false;
     const response = await fetch(`${base}/hygiene/native-delivery`, {
       method: "POST",
-      headers: { "content-type": "application/json", ...authorityHeaders() },
+      headers: { "content-type": "application/json", ...authorityHeaders(), host },
       body: JSON.stringify({ ticket, keys }),
       redirect: "error",
       signal: AbortSignal.timeout(3000),

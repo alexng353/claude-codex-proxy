@@ -180,7 +180,7 @@ export async function retryNativeReceipts(base: string) {
 }
 
 function acknowledgeLocal(db: Database, thread: string, dispatch: string, summary: Summary) {
-  markOutageKeys(summary.keys);
+  if (!markOutageKeys(summary.keys)) return;
   db.query("UPDATE turns SET local_pending=0 WHERE thread=? AND dispatch=? AND outcome='dispatched'").run(
     thread,
     dispatch,

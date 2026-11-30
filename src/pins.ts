@@ -133,7 +133,7 @@ export function refuseLocal(request: Request, url: URL, peer: string | undefined
 }
 
 /** Check the socket and HTTP envelope before applying a route's own authentication. */
-export function refuseNonlocal(request: Request, url: URL, peer: string | undefined, label: string): Response | undefined {
+export function refuseNonlocal(request: Request, url: URL, peer: string | undefined, label: string, ipv6Host = false): Response | undefined {
   const fail = (message: string, status: number) =>
     Response.json({ error: { message, type: "invalid_request_error" } }, { status });
   // Fails closed: a caller that cannot name the socket peer gets nothing.
@@ -143,6 +143,7 @@ export function refuseNonlocal(request: Request, url: URL, peer: string | undefi
     return fail(`${label}: browser requests (with an Origin header) are refused`, 403);
   const port = process.env.PORT ?? "3456";
   const hosts = [`127.0.0.1:${port}`, `localhost:${port}`];
+  if (ipv6Host) hosts.push(`[::1]:${port}`);
   const host = request.headers.get("host");
   if (!hosts.includes(url.host) || (host !== null && !hosts.includes(host)))
     return fail(`${label}: Host must be ${hosts.join(" or ")}`, 403);

@@ -150,7 +150,7 @@ export async function handleRequest(request: Request, peer?: string): Promise<Re
   if (!authorized(request)) return error("Invalid API key", 401);
   if (["/hygiene/native-delivery", "/hygiene/native-gate"].includes(url.pathname)) {
     if (process.env.PROXY_NATIVE_ENGINE !== "1") return error("Not found", 404);
-    const refusal = refuseNonlocal(request, url, peer, "Native hygiene authority");
+    const refusal = refuseNonlocal(request, url, peer, "Native hygiene authority", true);
     if (refusal) return refusal;
     if (!process.env.PROXY_API_KEY || !request.headers.has(HOP_HEADER) || remoteGate())
       return error("Authenticated authority hop required", 403);
@@ -168,9 +168,13 @@ export async function handleRequest(request: Request, peer?: string): Promise<Re
       !body.keys.every((k: unknown) => typeof k === "string")
     )
       return error("Invalid delivery ticket", 400);
-    return receiveOutageTicket(body.ticket, body.keys)
-      ? json({ ok: true })
-      : error("Unknown delivery ticket", 404);
+    try {
+      return receiveOutageTicket(body.ticket, body.keys)
+        ? json({ ok: true })
+        : error("Unknown delivery ticket", 404);
+    } catch {
+      return error("Delivery marker persistence pending", 503);
+    }
   }
   if (url.pathname === "/accounts" && request.method === "GET")
     return json({ accounts: accountStatus() });

@@ -2,6 +2,7 @@ import { beforeEach, afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { readFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync, unlinkSync } from "node:fs";
+import { createServer, connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleRequest } from "../src/app";
@@ -76,7 +77,7 @@ const withPhoto = (image_url: string): ResponsesRequest => ({
 });
 async function post(route: string, body: unknown) {
   const res = await handleRequest(
-    new Request("http://127.0.0.1:3456/native/v1/turns/" + route, {
+    new Request("http://127.0.0.1:" + process.env.PORT + "/native/v1/turns/" + route, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: "Bearer fixture-key" },
       body: JSON.stringify(body),
@@ -220,12 +221,25 @@ test("authority defers its own outage delivery until the follower finishes dispa
       stderr: "ignore",
     },
   );
+  const relay = createServer();
   try {
     const reader = child.stdout.getReader();
     const { value } = await reader.read();
     const port = Number(new TextDecoder().decode(value).trim());
     expect(port).toBeGreaterThan(0);
-    process.env.HYGIENE_GATE_REMOTE = "http://127.0.0.1:" + port;
+    relay.on("connection", (client) => {
+      const upstream = connect(port, "127.0.0.1");
+      client.pipe(upstream).pipe(client);
+      client.on("error", () => upstream.destroy());
+      upstream.on("error", () => client.destroy());
+      client.on("close", () => upstream.destroy());
+    });
+    await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
+    const address = relay.address();
+    if (!address || typeof address === "string") throw new Error("missing relay port");
+    expect(address.port).not.toBe(port);
+    process.env.PORT = String(port);
+    process.env.HYGIENE_GATE_REMOTE = "http://127.0.0.1:" + address.port;
     const keys = () => JSON.parse(readFileSync(join(home, "hygiene-unchecked.json"), "utf8")).keys;
     const first = await prepare(withPhoto(photo("authority abandon")));
     expect(first.gateUnavailable).toBe(true);
@@ -241,6 +255,7 @@ test("authority defers its own outage delivery until the follower finishes dispa
     await finish(second.lease, "dispatched");
     expect(keys()).toHaveLength(1);
   } finally {
+    relay.close();
     child.kill();
     await child.exited;
   }
@@ -260,6 +275,88 @@ test("the ledger and response omit original images", async () => {
   const db = new Database(join(dir, "state/native-turns.sqlite"));
   try {
     expect(JSON.stringify(db.query("SELECT * FROM turns").all())).not.toContain(url);
+  } finally {
+    db.close();
+  }
+});
+
+test.each(["other.invalid:3456", "127.0.0.1:3477"])(
+  "authority refuses unconfigured Host %s",
+  async (host) => {
+    process.env.HYGIENE_GATE_REMOTE = "";
+    for (const route of ["native-gate", "native-delivery"]) {
+      const res = await handleRequest(
+        new Request("http://127.0.0.1:3456/hygiene/" + route, {
+          method: "POST",
+          headers: {
+            host,
+            authorization: "Bearer fixture-key",
+            "content-type": "application/json",
+            "x-hygiene-gate-hop": "1",
+            "x-hygiene-gate-only": "1",
+            "x-hygiene-defer-delivery": "1",
+          },
+          body: "{}",
+        }),
+        "127.0.0.1",
+      );
+      expect(res.status).toBe(403);
+    }
+  },
+);
+test("authority ticket survives an unsaved marker and restart", async () => {
+  const { issueTicket } = await import("../src/native-delivery");
+  const { receiveOutageTicket } = await import("../src/hygiene-remote");
+  const key = "fixture-hash";
+  const ticket = issueTicket([key])!;
+  const path = join(dir, "state", "hygiene-unchecked.json");
+  mkdirSync(path + "." + process.pid + ".tmp");
+  try {
+    receiveOutageTicket(ticket, [key]);
+  } catch {}
+  const db = new Database(join(dir, "state", "native-delivery.sqlite"));
+  try {
+    expect(db.query("SELECT hashes FROM delivery WHERE ticket=?").get(ticket)).toEqual({
+      hashes: JSON.stringify([key]),
+    });
+  } finally {
+    db.close();
+  }
+  const recovered = Bun.spawnSync(
+    [
+      process.execPath,
+      "-e",
+      'import {receiveOutageTicket} from "./src/hygiene-remote"; if(!receiveOutageTicket(process.argv[1],[process.argv[2]])) process.exit(1)',
+      ticket,
+      key,
+    ],
+    { env: process.env },
+  );
+  expect(recovered.exitCode).toBe(0);
+  expect(JSON.parse(readFileSync(path, "utf8")).keys).toEqual([key]);
+});
+test("local_pending survives an unsaved marker and restart", async () => {
+  answer = () => new Response(null, { status: 503 });
+  const ready = await prepare(withPhoto(photo("pending restart")));
+  const path = join(dir, "state", "hygiene-unchecked.json");
+  mkdirSync(path + "." + process.pid + ".tmp");
+  await finish(ready.lease, "dispatched");
+  const db = new Database(join(dir, "state", "native-turns.sqlite"));
+  const pending = () => db.query("SELECT local_pending FROM turns WHERE dispatch=?").get(dispatch);
+  try {
+    expect(pending()).toEqual({ local_pending: 1 });
+    expect(JSON.parse(readFileSync(path, "utf8")).keys).toEqual([]);
+    const recovered = Bun.spawnSync(
+      [
+        process.execPath,
+        "-e",
+        'import {retryNativeReceipts} from "./src/native-turns"; await retryNativeReceipts(process.env.HYGIENE_GATE_REMOTE)',
+      ],
+      { env: process.env },
+    );
+    expect(recovered.exitCode).toBe(0);
+    expect(JSON.parse(readFileSync(path, "utf8")).keys).toHaveLength(1);
+    expect(pending()).toEqual({ local_pending: 0 });
   } finally {
     db.close();
   }

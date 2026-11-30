@@ -37,7 +37,7 @@ export function issueTicket(keys: string[]) {
 export function acknowledgeTicket(
   ticket: string,
   delivered: Set<string>,
-  mark: (keys: string[]) => void,
+  mark: (keys: string[]) => boolean,
 ): boolean {
   const db = open();
   return db
@@ -48,7 +48,7 @@ export function acknowledgeTicket(
       if (!row) return false;
       const keys = JSON.parse(row.hashes) as string[];
       if (keys.length) {
-        mark(keys.filter((key) => delivered.has(key)));
+        if (!mark(keys.filter((key) => delivered.has(key)))) throw new Error("Delivery marker pending");
         db.query("UPDATE delivery SET hashes='[]' WHERE ticket=?").run(ticket);
       }
       return true;
