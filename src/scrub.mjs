@@ -627,6 +627,9 @@ export function createScrubber(options = {}) {
       failing.delete(file);
     } else {
       failureCount++;
+      // Forget the last good stamp: a later revert to that mtime and size
+      // with new content must be read, not skipped as already loaded.
+      stamps.delete(file);
       const wasFailing = failing.has(file);
       failing.set(file, { stamp: current, attemptAt: now() });
       if (!wasFailing) onLoadFailure(file);

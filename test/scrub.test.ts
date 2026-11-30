@@ -625,4 +625,32 @@ describe("load failures", () => {
     expect(s.scrub(`x ${FAKE_FLAKY}`)).toBe("x [REDACTED:api_token]");
     expect(s.loadFailures()).toEqual({ count: 1, files: [] });
   });
+
+  // A file that loaded at stamp A and then failed must not keep stamp A: if
+  // it returns to the same mtime and size with new content, it is read again.
+  test("a failed load clears the old stamp, so a revert to it with new content is read", () => {
+    const file = join(directory, "revert.json");
+    const first = "first-" + repeat("Hj5kLm", 8);
+    const second = "secnd-" + repeat("Pq8rSt", 8);
+    expect(second.length).toBe(first.length);
+    const pinned = new Date(1_700_000_000_000);
+    writeFileSync(file, JSON.stringify({ api_token: first }));
+    utimesSync(file, pinned, pinned);
+    let clock = 0;
+    const s = createScrubber({ files: [file], refreshMs: 1000, now: () => clock, onLoadFailure: () => {} });
+    expect(s.scrub(`x ${first}`)).toBe("x [REDACTED:api_token]");
+    // Malformed, at a different size and mtime: a counted failure.
+    writeFileSync(file, JSON.stringify({ api_token: first }) + "]");
+    const later = new Date(1_700_000_100_000);
+    utimesSync(file, later, later);
+    clock = 1000;
+    s.scrub("some text long enough");
+    expect(s.loadFailures()).toEqual({ count: 1, files: [file] });
+    // Back to the first size and mtime, with a new token.
+    writeFileSync(file, JSON.stringify({ api_token: second }));
+    utimesSync(file, pinned, pinned);
+    clock = 2000;
+    expect(s.scrub(`y ${second}`)).toBe("y [REDACTED:api_token]");
+    expect(s.loadFailures()).toEqual({ count: 1, files: [] });
+  });
 });
