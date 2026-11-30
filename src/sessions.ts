@@ -46,7 +46,7 @@ let checkpointer: Worker | undefined;
 let checkpointerFailed = false;
 let checkpointId = 0;
 const checkpointWaiters = new Map<number, (result: CheckpointResult) => void>();
-type CheckpointResult = { busy: number; log: number; checkpointed: number };
+type CheckpointResult = { busy: number; log: number; checkpointed: number; keeper?: "written" | "skipped" | "failed" };
 
 /** Point the checkpointer at `path`, starting it once. False if it cannot run. */
 function startCheckpointer(path: string): boolean {
@@ -83,15 +83,18 @@ function startCheckpointer(path: string): boolean {
   }
 }
 
-/** Checkpoint sessions.sqlite on the checkpointer now (tests and diagnostics). */
-export function checkpointSessionsNow(): Promise<CheckpointResult> {
+/**
+ * Checkpoint sessions.sqlite on the checkpointer now (tests and diagnostics).
+ * `keeperHoldMs` (tests only) holds the WAL-restart write's lock that long.
+ */
+export function checkpointSessionsNow(options: { keeperHoldMs?: number } = {}): Promise<CheckpointResult> {
   open();
   const target = checkpointer;
   if (!target) return Promise.resolve({ busy: 1, log: -1, checkpointed: -1 });
   const id = checkpointId++;
   return new Promise((resolve) => {
     checkpointWaiters.set(id, resolve);
-    target.postMessage({ type: "now", id });
+    target.postMessage({ type: "now", id, keeperHoldMs: options.keeperHoldMs ?? 0 });
   });
 }
 
@@ -160,6 +163,9 @@ function open(): Database {
     session_id TEXT NOT NULL,
     parked_at INTEGER NOT NULL
   )`);
+  // Written only by the checkpointer, to restart the WAL on its own thread
+  // (wal-checkpoint-worker.ts); nothing reads it.
+  db.exec("CREATE TABLE IF NOT EXISTS wal_keeper (id INTEGER PRIMARY KEY, at INTEGER NOT NULL)");
   return db;
 }
 
