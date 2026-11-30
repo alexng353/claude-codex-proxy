@@ -191,9 +191,12 @@ export async function finish(
   dispatch: string,
   lease: unknown,
   outcome: unknown,
+  failure?: unknown,
 ): Promise<Response> {
   if (
     typeof lease !== "string" ||
+    (failure !== undefined &&
+      (outcome !== "abandoned" || (failure !== "auth_failed" && failure !== "rate_limited"))) ||
     !["dispatched", "abandoned", "auth_failed", "rate_limited"].includes(String(outcome))
   )
     return Response.json({ error: "Invalid native receipt" }, { status: 400 });
@@ -203,27 +206,34 @@ export async function finish(
       const row = rowFor(db, thread, dispatch);
       if (!row?.decision || row.owner || row.lease !== lease) return conflict();
       const summary = JSON.parse(row.decision) as Summary;
+      const reported = outcome === "abandoned" ? failure : outcome === "dispatched" ? undefined : outcome;
+      if (row.outcome && (outcome === "dispatched" || outcome === "abandoned") && row.outcome !== outcome)
+        return conflict();
+      if (reported !== undefined) {
+        if (
+          (outcome !== "abandoned" && row.outcome !== "dispatched") ||
+          (row.failure && row.failure !== reported)
+        )
+          return conflict();
+        if (!row.failure) {
+          const account = listAccounts().find((a) => a.name === summary.account);
+          if (!account) return conflict();
+          if (reported === "auth_failed") markAuthFailed(account);
+          else markLimited(account);
+          db.query("UPDATE turns SET failure=? WHERE thread=? AND dispatch=?").run(
+            String(reported),
+            thread,
+            dispatch,
+          );
+        }
+      }
       if (outcome === "dispatched" || outcome === "abandoned") {
-        if (row.outcome && row.outcome !== outcome) return conflict();
         if (!row.outcome) {
           db.query(
             "UPDATE turns SET outcome=?, local_pending=?, ticket=CASE WHEN ?='dispatched' THEN ticket END WHERE thread=? AND dispatch=?",
           ).run(outcome, outcome === "dispatched" && summary.keys.length ? 1 : 0, outcome, thread, dispatch);
         }
         if (outcome === "dispatched") return { ticket: row.ticket, base: row.authority, summary };
-      } else {
-        if (row.outcome !== "dispatched" || (row.failure && row.failure !== outcome)) return conflict();
-        if (!row.failure) {
-          const account = listAccounts().find((a) => a.name === summary.account);
-          if (!account) return conflict();
-          if (outcome === "auth_failed") markAuthFailed(account);
-          else markLimited(account);
-          db.query("UPDATE turns SET failure=? WHERE thread=? AND dispatch=?").run(
-            String(outcome),
-            thread,
-            dispatch,
-          );
-        }
       }
     })
     .immediate();

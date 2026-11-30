@@ -361,3 +361,27 @@ test("local_pending survives an unsaved marker and restart", async () => {
     db.close();
   }
 });
+
+test.each(["auth_failed", "rate_limited"])(
+  "pre-replay %s abandons the leased login without photo delivery",
+  async (failure) => {
+    answer = () => new Response(null, { status: 503 });
+    const image = photo("abandoned startup");
+    const ready = await prepare(withPhoto(image));
+    expect(ready.accountName).toBe("default");
+    const body = { thread, dispatch, lease: ready.lease, outcome: "abandoned", failure };
+    expect(await post("finish", body)).toEqual({ ok: true });
+    expect(await post("finish", body)).toEqual({ ok: true });
+    const db = new Database(join(dir, "state/native-turns.sqlite"));
+    try {
+      expect(
+        db.query("SELECT outcome,failure,local_pending,ticket FROM turns WHERE dispatch=?").get(dispatch),
+      ).toEqual({ outcome: "abandoned", failure, local_pending: 0, ticket: null });
+    } finally {
+      db.close();
+    }
+    expect(wasDelivered(image)).toBe(false);
+    dispatch = crypto.randomUUID();
+    expect((await prepare()).accountName).toBe("spare");
+  },
+);
