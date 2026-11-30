@@ -285,7 +285,7 @@ Inspired by [wende/claude-max-api-proxy](https://github.com/wende/claude-max-api
 
 ## Cache behavior and diagnostics
 
-`usage.jsonl` records every Claude result, including errors, with UTC timestamp, request ID, worker ID, worker turn number, retry attempt, model, effort, Codex thread ID (`prompt_cache_key`), Claude session ID and fork parent, durations, raw `usage`, and `modelUsage`. It does not contain prompts, responses, screenshots, or credentials. Missing usage remains null; it is not fabricated as zero. Logging failures go to stderr without dropping completed inference.
+`usage.jsonl` records every Claude result, including errors, with UTC timestamp, request ID, worker ID, worker turn number, retry attempt, model, effort, Codex thread ID (`prompt_cache_key`), Claude session ID and fork parent, durations, raw `usage`, and `modelUsage`. It does not contain prompts, responses, screenshots, or credentials. Missing usage remains null; it is not fabricated as zero. Logging failures go to stderr without dropping completed inference. Records are written off the request thread and `usage.jsonl` is not fsynced, so a record still queued is lost on a process crash (an accepted trade, 2026-11-30: usage is accounting, not user data).
 
 ### Usage history
 

@@ -140,6 +140,13 @@ function open(): Database {
   // turn, and each fsync waited seconds under I/O pressure (proxy-sync-io-stall).
   // In WAL mode NORMAL stays consistent after a process crash; an OS crash
   // or power loss can drop the last commits (a resume or a pin change).
+  // ACCEPTED TRADE (Bubble, 2026-11-30 14:05 MST; no durable-ack or
+  // group-commit item): sessions on NORMAL may lose their last acknowledged
+  // commits on an OS crash or power loss; usage rows still in the writer
+  // queue (usage.ts) may be lost on a process crash; usage.jsonl is not
+  // fsynced. Reasons: Forge rarely loses power; a lost session mapping is
+  // recoverable (resume, repin, claude-account-move); usage is accounting,
+  // not user data. The database itself is never corrupted (WAL + NORMAL).
   db.exec("PRAGMA synchronous = NORMAL");
   // A checkpoint fsyncs the WAL and the database, and auto-checkpoint runs it
   // on the committing connection: this one, on the HTTP thread. A worker

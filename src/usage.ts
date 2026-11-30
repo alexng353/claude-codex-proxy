@@ -67,6 +67,9 @@ type Totals = {
  * the append and the SQLite commit can wait seconds on a busy disk, and on
  * the HTTP thread that wait stalled /health and every turn (Nov 30, Forge,
  * I/O pressure 52%). Await {@link flushUsage} to read the record back.
+ * Accepted trade (Bubble, 2026-11-30; see sessions.ts at synchronous =
+ * NORMAL): a record still queued is lost on a process crash, and
+ * usage.jsonl is not fsynced. Usage is accounting, not user data.
  */
 export function recordUsage(result: ClaudeResult, metadata: UsageMetadata): void {
   const record: UsageRecord = {

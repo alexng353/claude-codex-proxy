@@ -33,6 +33,33 @@ let path = "";
 // (even during the keeper) makes the next tick run.
 let lastVersion: number | undefined;
 let timer: ReturnType<typeof setInterval> | undefined;
+let reportedOpenFailure = false;
+
+/**
+ * Open this worker's connection to `path` if it is not open yet. A failure
+ * (SQLITE_BUSY_RECOVERY while another connection recovers the WAL, a file
+ * not there yet) is retried on the next tick or request. It must not throw:
+ * an uncaught error ends the worker, and sessions.ts then checkpoints on the
+ * HTTP thread again for the rest of the process.
+ */
+function connect(): boolean {
+  if (db) return true;
+  if (!path) return false;
+  let opened: Database | undefined;
+  try {
+    opened = new Database(path);
+    opened.exec("PRAGMA busy_timeout = 0");
+    opened.exec("PRAGMA synchronous = NORMAL");
+    db = opened;
+    reportedOpenFailure = false;
+    return true;
+  } catch (cause) {
+    try { opened?.close(); } catch { /* never opened */ }
+    if (!reportedOpenFailure) console.error("Sessions checkpointer: open failed, retrying:", (cause as Error).message);
+    reportedOpenFailure = true;
+    return false;
+  }
+}
 
 /**
  * Restart the WAL here, so its header fsync runs on this thread. Never throws:
@@ -85,7 +112,7 @@ function tick(holdMs = 0, id?: number): Result {
 
 function onTimer(): void {
   try {
-    if (db) tick();
+    if (connect()) tick();
   } catch (cause) {
     console.error("Sessions checkpoint failed:", (cause as Error).message);
   }
@@ -96,11 +123,10 @@ self.onmessage = (event: MessageEvent<Message>) => {
   if (message.type === "open") {
     if (message.path !== path) {
       db?.close();
+      db = undefined;
       path = message.path;
       lastVersion = undefined;
-      db = new Database(path);
-      db.exec("PRAGMA busy_timeout = 0");
-      db.exec("PRAGMA synchronous = NORMAL");
+      connect();
     }
     if (timer) clearInterval(timer);
     timer = setInterval(onTimer, message.everyMs);
@@ -108,6 +134,7 @@ self.onmessage = (event: MessageEvent<Message>) => {
   }
   let result: Result | { error: string };
   try {
+    if (!connect()) throw new Error("sessions database not open yet");
     const hold = message.keeperHoldMs ?? 0;
     result = message.tick ? tick(hold, message.id) : cycle(hold, message.id);
   } catch (cause) {

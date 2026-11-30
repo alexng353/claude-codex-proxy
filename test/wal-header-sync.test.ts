@@ -5,8 +5,10 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   checkpointSessionsNow,
+  claimThreadAccount,
   pinThreadAccount,
   recordThreadPark,
+  saveSession,
   sessionsDb,
   stateDir,
   threadAccount,
@@ -123,6 +125,39 @@ test("a pin write during a 3 s keeper hold waits, does not throw, and lands", as
   expect(waited).toBeGreaterThan(2000);
   expect(threadAccount("collide-pin")).toBe("spare");
 }, 15_000);
+
+// A new chat's first turn: its account claim (claude.ts runClaudeTurn, uncaught)
+// and its session save must survive a slow keeper, not fail the turn.
+test("a new chat's account claim and session save during a 3 s keeper hold wait and land", async () => {
+  recordThreadPark("new-chat-seed", "seed");
+  const claim = await duringKeeperHold(3000, () => claimThreadAccount("new-chat", "spare"));
+  expect(claim.result.keeper).toBe("written");
+  expect(claim.error).toBeUndefined();
+  expect(claim.waited).toBeGreaterThan(2000);
+  expect(threadAccount("new-chat")).toBe("spare");
+
+  recordThreadPark("new-chat-seed", "seed-2");
+  const sessionId = crypto.randomUUID();
+  const save = await duringKeeperHold(3000, () =>
+    saveSession({
+      sessionId,
+      model: "claude-opus-5-5",
+      effort: "high",
+      instructionsHash: "i",
+      toolsHash: "t",
+      seenCount: 1,
+      prefixHash: "p",
+      lastText: "",
+      lastCallIds: [],
+    }),
+  );
+  expect(save.result.keeper).toBe("written");
+  expect(save.error).toBeUndefined();
+  expect(save.waited).toBeGreaterThan(2000);
+  expect(sessionsDb().query("SELECT session_id FROM sessions WHERE session_id = ?").get(sessionId)).toEqual({
+    session_id: sessionId,
+  });
+}, 20_000);
 
 // r1 L1: the timer cycles only when another connection committed since the
 // last cycle (PRAGMA data_version, read before the cycle). A commit that lands
