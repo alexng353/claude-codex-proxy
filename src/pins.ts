@@ -30,7 +30,7 @@ import {
   type PinWrite,
 } from "./sessions";
 import { sharedThreadsInFlight } from "./in-flight";
-import { openUsageDb } from "./usage";
+import { openUsageDb, usagePendingThreads } from "./usage";
 
 /**
  * Local API over thread -> account pins (thread_accounts in sessions.sqlite).
@@ -506,6 +506,9 @@ export function movePins(input: unknown): PinResult {
   // This copy's own turns, plus every live copy's from the shared table (the
   // other handoff slot). Fails closed like the usage history.
   const running = idleSince === undefined ? undefined : threadsInFlight();
+  // A finished turn whose usage row is not written yet (usage.ts writes it
+  // off this thread): the row is what proves idleness, so wait for it.
+  const recording = idleSince === undefined ? undefined : usagePendingThreads();
   let elsewhere: Map<string, number[]> | undefined;
   if (idleSince !== undefined) {
     try {
@@ -528,6 +531,10 @@ export function movePins(input: unknown): PinResult {
           if (idleSince === undefined) return true;
           if (running!.has(threadId)) {
             warnings.push(`${threadId}: skipped, a turn is running in this proxy copy`);
+            return false;
+          }
+          if (recording!.has(threadId)) {
+            warnings.push(`${threadId}: skipped, its last turn's usage is still being recorded`);
             return false;
           }
           const pids = elsewhere!.get(threadId)?.filter((pid) => pid !== process.pid);

@@ -11,7 +11,7 @@ import { pinsToken } from "../src/pins";
 import { processStartTime } from "../src/handoff";
 import { inFlightPath, sharedThreadsInFlight } from "../src/in-flight";
 import { pinThreadAccount, threadAccount, threadPin } from "../src/sessions";
-import { openUsageDb } from "../src/usage";
+import { flushUsage, openUsageDb, recordUsage, setUsageWriteDelayForTests } from "../src/usage";
 
 let directory = "";
 let state = "";
@@ -463,6 +463,8 @@ test("runClaude saves with the generation it read: a mid-turn A -> C -> A surviv
   });
   // The turn ran on default (nocreds is logged out) but must not overwrite the explicit pin.
   expect(threadAccount(thread)).toBe("nocreds");
+  // The mark is held until the turn's usage row commits (usage.ts).
+  expect(await flushUsage()).toBe(true);
   expect(sharedThreadsInFlight().has(thread)).toBe(false);
 }, 30_000);
 
@@ -478,6 +480,7 @@ test("runClaude balances a start mark that was queued under contention", async (
       locked = false;
       expect(sharedThreadsInFlight().get(thread)).toEqual([process.pid]);
     });
+    expect(await flushUsage()).toBe(true);
     expect(sharedThreadsInFlight().has(thread)).toBe(false);
   } finally {
     if (locked) blocker.exec("ROLLBACK");
@@ -565,3 +568,31 @@ test("init sees a cleared pin history committed by a separate connection", async
     expect(connection.query("SELECT account FROM thread_accounts WHERE thread_id = ?").get("init-other-connection")).toBeNull();
   } finally { connection.close(); }
 });
+
+// proxy-sync-io-stall M2: usage is written off the HTTP thread after the turn
+// ends. Until its row commits, the thread must not look idle to /pins/move,
+// in this copy or (through the shared in-flight table) in the other slot.
+test("a thread whose last turn's usage is still being written is not idle", async () => {
+  pinThreadAccount("eng-usage", "spare");
+  const move = () => call("/pins/move", { from: "spare", to: "default", idleForMs: 0, threadIds: ["eng-usage"], dryRun: true });
+  setUsageWriteDelayForTests(1500);
+  try {
+    recordUsage(
+      { type: "result", subtype: "success", is_error: false, duration_ms: 1, duration_api_ms: 1, usage: { input_tokens: 1, output_tokens: 1 } as never },
+      { requestId: "usage-pending", workerId: "w-usage", workerTurn: 1, model: "opus", attempt: 1, launchMode: "minimal", resumed: false, threadId: "eng-usage" },
+    );
+    const busy = await move();
+    expect(busy.status).toBe(200);
+    expect(busy.body.changes).toEqual([]);
+    expect(busy.body.warnings.join("\n")).toContain("eng-usage");
+    // What the other handoff slot reads: this pid holds the thread.
+    expect(sharedThreadsInFlight().get("eng-usage")).toEqual([process.pid]);
+  } finally {
+    setUsageWriteDelayForTests(0);
+  }
+  expect(await flushUsage(10_000)).toBe(true);
+  expect(sharedThreadsInFlight().has("eng-usage")).toBe(false);
+  // Written: the row is the guard now. idleForMs 0 makes any earlier turn idle.
+  const idle = await move();
+  expect(idle.body.changes).toEqual([{ threadId: "eng-usage", from: "spare", to: "default" }]);
+}, 15_000);

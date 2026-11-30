@@ -10,7 +10,7 @@ import { closeIdleWorkers } from "./claude";
 import { healthInfo, isDraining, runningCommit, setDraining } from "./handoff";
 import { drainPerpetual, perpetualBusy } from "./perpetual";
 import { startUsageProbe } from "./usage-probe";
-import { flushUsage } from "./usage";
+import { drainUsage } from "./usage";
 import { startZoneCheck } from "./zone-check";
 
 const hostname = process.env.HOST ?? "127.0.0.1";
@@ -103,8 +103,9 @@ async function drain(signal: string): Promise<void> {
   await phoneWakesDone;
   // Requests are done, so no new recording starts; finish the ones (and pages) in flight.
   await drainBlockedTasks();
-  // Usage records are written on their own thread; let the last ones land.
-  if (!(await flushUsage(30_000))) console.log("Drained with usage records still unwritten");
+  // Usage records are written on their own thread. Never exit with one
+  // unwritten: past 30 s the rest are written inline.
+  await drainUsage(30_000);
   console.log("Drained: every request finished");
   own?.stop(true);
   process.exit(0);

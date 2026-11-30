@@ -24,8 +24,7 @@ export function inFlightPath(): string {
   return join(stateDir(), "in-flight.sqlite");
 }
 
-function open(): Database {
-  const path = inFlightPath();
+function open(path = inFlightPath()): Database {
   // Production keeps one stateDir for the process lifetime; tests can switch it.
   if (db && dbPath === path) return db;
   db?.close();
@@ -58,15 +57,14 @@ function selfStart(): string | null {
  * stay until a reader finds that process gone. Failed writes remain queued even
  * when this throws; callers must still balance every start with an end.
  */
-export function markThreadInFlight(threadId: string, delta: 1 | -1): void {
-  const path = inFlightPath();
+export function markThreadInFlight(threadId: string, delta: 1 | -1, path = inFlightPath()): void {
   let owed = marksOwed.get(path);
   if (!owed) marksOwed.set(path, owed = new Map());
   const pending = (owed.get(threadId) ?? 0) + delta;
   if (pending === 0) owed.delete(threadId);
   else owed.set(threadId, pending);
   if (owed.size === 0) marksOwed.delete(path);
-  flushMarks(open());
+  flushMarks(open(path));
 }
 
 /** Retain failed deltas until a later mark or idle check can commit them. */

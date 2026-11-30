@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { handleRequest } from "../src/app";
-import { flushUsage, openUsageDb, recordUsage, setUsageWriteDelayForTests } from "../src/usage";
+import { drainUsage, flushUsage, openUsageDb, recordUsage, setUsageWriteDelayForTests } from "../src/usage";
 
 // proxy-sync-io-stall (Nov 30, Forge): usage writes ran on the HTTP thread, so
 // a disk under I/O pressure stalled /health and every turn for 3-12 s.
@@ -93,3 +93,28 @@ test("records are written in order, to the state dir current when they were reco
 test("flushUsage resolves at once when nothing is queued", async () => {
   expect(await flushUsage(1)).toBe(true);
 });
+
+// M1: the handoff drain (server.ts) calls drainUsage before process.exit. A
+// writer backlog past its deadline must still land, not be dropped.
+test(
+  "drain writes every queued record even when the writer is stuck past the deadline",
+  async () => {
+    setUsageWriteDelayForTests(1000);
+    record("drain-1");
+    record("drain-2");
+    record("drain-3");
+    const started = performance.now();
+    await drainUsage(200);
+    // Returned only once everything was written (inline, past the deadline).
+    expect(performance.now() - started).toBeGreaterThanOrEqual(200);
+    expect(await flushUsage(1)).toBe(true);
+    const logged = readFileSync(join(process.env.PROXY_STATE_DIR!, "usage.jsonl"), "utf8");
+    for (const id of ["drain-1", "drain-2", "drain-3"]) expect(logged).toContain(id);
+    expect(openUsageDb().query("SELECT request_id FROM turns ORDER BY request_id").all()).toEqual([
+      { request_id: "drain-1" },
+      { request_id: "drain-2" },
+      { request_id: "drain-3" },
+    ]);
+  },
+  20_000,
+);

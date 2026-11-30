@@ -40,6 +40,61 @@ export function stateDir(): string {
 let db: Database | undefined;
 let dbPath = "";
 
+/** How often the checkpointer looks at the WAL (it skips an unchanged one). */
+const CHECKPOINT_EVERY_MS = 10_000;
+let checkpointer: Worker | undefined;
+let checkpointerFailed = false;
+let checkpointId = 0;
+const checkpointWaiters = new Map<number, (result: CheckpointResult) => void>();
+type CheckpointResult = { busy: number; log: number; checkpointed: number };
+
+/** Point the checkpointer at `path`, starting it once. False if it cannot run. */
+function startCheckpointer(path: string): boolean {
+  if (checkpointerFailed) return false;
+  try {
+    if (!checkpointer) {
+      const started = new Worker(new URL("./wal-checkpoint-worker.ts", import.meta.url).href);
+      started.onmessage = (event: MessageEvent<{ id: number; result: CheckpointResult | { error: string } }>) => {
+        const resolve = checkpointWaiters.get(event.data.id);
+        checkpointWaiters.delete(event.data.id);
+        if (!resolve) return;
+        if ("error" in event.data.result) resolve({ busy: 1, log: -1, checkpointed: -1 });
+        else resolve(event.data.result);
+      };
+      started.onerror = (event) => {
+        console.error("Sessions checkpointer failed; checkpointing on commit again:", (event as ErrorEvent).message);
+        checkpointerFailed = true;
+        checkpointer = undefined;
+        started.terminate();
+        try { db?.exec("PRAGMA wal_autocheckpoint = 1000"); } catch { /* the next open sets it */ }
+        for (const resolve of checkpointWaiters.values()) resolve({ busy: 1, log: -1, checkpointed: -1 });
+        checkpointWaiters.clear();
+      };
+      // Bun's Worker has unref(); the DOM Worker type does not declare it.
+      (started as Worker & { unref(): void }).unref();
+      checkpointer = started;
+    }
+    checkpointer.postMessage({ type: "open", path, everyMs: CHECKPOINT_EVERY_MS });
+    return true;
+  } catch (cause) {
+    console.error("Sessions checkpointer did not start; checkpointing on commit:", (cause as Error).message);
+    checkpointerFailed = true;
+    return false;
+  }
+}
+
+/** Checkpoint sessions.sqlite on the checkpointer now (tests and diagnostics). */
+export function checkpointSessionsNow(): Promise<CheckpointResult> {
+  open();
+  const target = checkpointer;
+  if (!target) return Promise.resolve({ busy: 1, log: -1, checkpointed: -1 });
+  const id = checkpointId++;
+  return new Promise((resolve) => {
+    checkpointWaiters.set(id, resolve);
+    target.postMessage({ type: "now", id });
+  });
+}
+
 /** The sessions database connection (diagnostics and tests). */
 export function sessionsDb(): Database {
   return open();
@@ -59,6 +114,12 @@ function open(): Database {
   // In WAL mode NORMAL stays consistent after a process crash; an OS crash
   // or power loss can drop the last commits (a resume or a pin change).
   db.exec("PRAGMA synchronous = NORMAL");
+  // A checkpoint fsyncs the WAL and the database, and auto-checkpoint runs it
+  // on the committing connection: this one, on the HTTP thread. A worker
+  // checkpoints instead (wal-checkpoint-worker.ts); if it cannot start, the
+  // default comes back so the WAL cannot grow without bound.
+  db.exec("PRAGMA wal_autocheckpoint = 0");
+  if (!startCheckpointer(path)) db.exec("PRAGMA wal_autocheckpoint = 1000");
   db.exec("PRAGMA busy_timeout = 2000");
   db.exec(`CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,

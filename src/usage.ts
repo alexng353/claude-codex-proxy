@@ -9,6 +9,7 @@ import {
   readSync,
 } from "node:fs";
 import { join } from "node:path";
+import { markThreadInFlight } from "./in-flight";
 import { stateDir } from "./sessions";
 import type { ClaudeResult } from "./types";
 
@@ -108,7 +109,7 @@ export function writeUsageRecord(directory: string, record: UsageRecord, delayMs
   }
 }
 
-type Queued = { directory: string; record: UsageRecord };
+type Queued = { directory: string; record: UsageRecord; held?: { threadId: string; path: string } };
 
 // Records sent to the writer and not yet confirmed, by id. Kept here so a
 // writer that dies can have them written inline instead of lost.
@@ -125,11 +126,53 @@ export function setUsageWriteDelayForTests(ms: number): void {
 }
 
 function settled(id: number): void {
+  const item = queued.get(id);
+  // A record written twice (a writer that dies mid-write) settles once.
+  if (!item) return;
   queued.delete(id);
+  if (item.held) release(item.held);
   if (queued.size > 0) return;
   const waiters = flushWaiters;
   flushWaiters = [];
   for (const resolve of waiters) resolve();
+}
+
+/**
+ * The turn's thread stays marked in flight until its usage row commits:
+ * /pins/move's idle guard reads the last turn from usage.sqlite, so a thread
+ * whose row is not written yet would look idle. The mark is the shared one
+ * (in-flight.sqlite), so the other handoff slot sees it too.
+ */
+function hold(directory: string, threadId: string | undefined): Queued["held"] {
+  if (!threadId) return undefined;
+  const held = { threadId, path: join(directory, "in-flight.sqlite") };
+  pendingThreads.set(threadId, (pendingThreads.get(threadId) ?? 0) + 1);
+  try {
+    markThreadInFlight(threadId, 1, held.path);
+  } catch (cause) {
+    // Queued in in-flight.ts and retried; this copy's own count still covers it.
+    console.error("Usage: unable to mark the thread in flight:", (cause as Error).message);
+  }
+  return held;
+}
+
+function release(held: NonNullable<Queued["held"]>): void {
+  const left = (pendingThreads.get(held.threadId) ?? 1) - 1;
+  if (left > 0) pendingThreads.set(held.threadId, left);
+  else pendingThreads.delete(held.threadId);
+  try {
+    markThreadInFlight(held.threadId, -1, held.path);
+  } catch (cause) {
+    console.error("Usage: unable to clear the thread's in-flight mark:", (cause as Error).message);
+  }
+}
+
+// threadId -> records of it queued in this copy and not written yet.
+const pendingThreads = new Map<string, number>();
+
+/** Threads with a usage record still being written in this copy. */
+export function usagePendingThreads(): ReadonlySet<string> {
+  return new Set(pendingThreads.keys());
 }
 
 function writeInline(id: number, item: Queued): void {
@@ -165,7 +208,7 @@ function startWriter(): Worker | undefined {
 
 function enqueue(directory: string, record: UsageRecord): void {
   const id = nextId++;
-  const item = { directory, record };
+  const item: Queued = { directory, record, held: hold(directory, record.threadId) };
   queued.set(id, item);
   const target = startWriter();
   if (!target) return writeInline(id, item);
@@ -185,6 +228,23 @@ export function flushUsage(timeoutMs = 30_000): Promise<boolean> {
       resolve(true);
     });
   });
+}
+
+/**
+ * For the handoff drain, after the last request: wait up to `timeoutMs` for
+ * the writer, then write whatever is still queued on this thread (nothing
+ * else runs now) and return only when every record is written. A record the
+ * stuck writer finishes later too is a duplicate jsonl line; usage.sqlite's
+ * unique keys drop it.
+ */
+export async function drainUsage(timeoutMs = 30_000): Promise<void> {
+  if (await flushUsage(timeoutMs)) return;
+  console.log(`Usage writer still busy after ${timeoutMs} ms; writing ${queued.size} records inline`);
+  writerFailed = true;
+  const stuck = writer;
+  writer = undefined;
+  stuck?.terminate();
+  for (const [id, item] of [...queued]) writeInline(id, item);
 }
 
 function jsonlPath(directory = stateDir()): string {
