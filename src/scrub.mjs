@@ -274,6 +274,9 @@ function parseEnvBlock(block) {
  * set. Sourcing (rather than parsing) resolves values assigned from other
  * variables. Tracing is forced off and output discarded so values never
  * reach a log. The values exist only in this process's memory.
+ *
+ * Throws when zsh does not finish cleanly (timeout, signal, a file that
+ * exits), so the caller retries instead of taking the file as empty.
  */
 function loadShellFile(file) {
   const script = [
@@ -289,9 +292,11 @@ function loadShellFile(file) {
     stdio: ["ignore", "pipe", "ignore"],
     timeout: 5000,
   });
-  if (result.status !== 0 || typeof result.stdout !== "string") return new Map();
+  // The message names the file only: stdout holds secret values.
+  if (result.status !== 0 || typeof result.stdout !== "string")
+    throw new Error(`zsh could not source ${file}`);
   const at = result.stdout.indexOf(SPLIT);
-  if (at < 0) return new Map();
+  if (at < 0) throw new Error(`zsh output for ${file} was incomplete`);
   const before = parseEnvBlock(result.stdout.slice(0, at));
   const after = parseEnvBlock(result.stdout.slice(at + SPLIT.length));
   const added = new Map();
@@ -414,27 +419,39 @@ export function credentialEntriesFromKeyFile(text) {
   return entries;
 }
 
-/** All `[name, value]` pairs a credential file holds. Names may repeat. */
+/**
+ * All `[name, value]` pairs a credential file holds. Names may repeat. A
+ * missing file (or a non-file) holds nothing; any other failure to read or
+ * parse it throws, so the scrubber can retry rather than treat it as empty.
+ */
+export function readSecretEntries(file) {
+  let stat;
+  try {
+    stat = statSync(file);
+  } catch (error) {
+    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return [];
+    throw error;
+  }
+  if (!stat.isFile()) return [];
+  if (file.endsWith("/oauth-token")) {
+    const value = readFileSync(file, "utf8").trim();
+    return value ? [[OAUTH_NAME, value]] : [];
+  }
+  if (/\.(zsh|sh|bash)$/.test(file)) return [...loadShellFile(file), ...commentedExports(file)];
+  if (/\.(json|toml|ya?ml|key|asc|pem)$/.test(file)) {
+    const text = readFileSync(file, "utf8");
+    if (file.endsWith(".json")) return credentialEntriesFromJson(text);
+    if (file.endsWith(".toml")) return credentialEntriesFromToml(text);
+    if (/\.ya?ml$/.test(file)) return credentialEntriesFromYaml(text);
+    return credentialEntriesFromKeyFile(text);
+  }
+  return [...loadDotenvFile(file)];
+}
+
+/** {@link readSecretEntries}, but a failed read holds nothing. */
 export function loadSecretEntries(file) {
   try {
-    if (!statSync(file).isFile()) return [];
-  } catch {
-    return [];
-  }
-  try {
-    if (file.endsWith("/oauth-token")) {
-      const value = readFileSync(file, "utf8").trim();
-      return value ? [[OAUTH_NAME, value]] : [];
-    }
-    if (/\.(zsh|sh|bash)$/.test(file)) return [...loadShellFile(file), ...commentedExports(file)];
-    if (/\.(json|toml|ya?ml|key|asc|pem)$/.test(file)) {
-      const text = readFileSync(file, "utf8");
-      if (file.endsWith(".json")) return credentialEntriesFromJson(text);
-      if (file.endsWith(".toml")) return credentialEntriesFromToml(text);
-      if (/\.ya?ml$/.test(file)) return credentialEntriesFromYaml(text);
-      return credentialEntriesFromKeyFile(text);
-    }
-    return [...loadDotenvFile(file)];
+    return readSecretEntries(file);
   } catch {
     return [];
   }
@@ -520,19 +537,30 @@ export function defaultSecretFiles(env = process.env) {
 }
 
 /**
- * @param {{ files?: string[], refreshMs?: number, load?: (file: string) => Iterable<[string, string]>, now?: () => number }} [options]
+ * @param {{ files?: string[], refreshMs?: number, load?: (file: string) => Iterable<[string, string]>, now?: () => number, onLoadFailure?: (file: string) => void }} [options]
  */
 export function createScrubber(options = {}) {
   const files = options.files ?? defaultSecretFiles();
   const refreshMs = options.refreshMs ?? 5000;
-  const load = options.load ?? loadSecretEntries;
+  const load = options.load ?? readSecretEntries;
   const now = options.now ?? Date.now;
+  // Path only: an error from a parser can quote the file's contents.
+  const onLoadFailure =
+    options.onLoadFailure ??
+    ((file) => console.warn(`[scrub] could not load ${file}; retrying on the next refresh`));
   // value -> names. Values are kept after rotation for the life of the
   // process, so a replayed transcript that still holds a retired token stays
   // redacted.
   const known = new Map();
   const labels = new Map();
   const stamps = new Map();
+  // Files whose latest load threw -> { streak, retryAt }. They stay unstamped
+  // so a later refresh reads them again: a stamp on a failed load would leave
+  // their values unredacted until the file next changed. The first retry is
+  // the next refresh; repeated failures back off (to a minute) because a
+  // shell load can block a request for its whole 5 s timeout.
+  const failing = new Map();
+  let failureCount = 0;
   let literal = null;
   let checkedAt = -Infinity;
 
@@ -552,10 +580,26 @@ export function createScrubber(options = {}) {
     let changed = false;
     // Globs are re-expanded each refresh so a new account dir or key is seen.
     for (const file of expandSecretPaths(files)) {
+      // Stat before reading: a change during the load is seen next refresh.
       const current = stamp(file);
       if (stamps.get(file) === current) continue;
+      const failed = failing.get(file);
+      // A file that changed since it failed is read at once.
+      if (failed && failed.stamp === current && at < failed.retryAt) continue;
+      let entries;
+      try {
+        entries = [...load(file)];
+      } catch {
+        failureCount++;
+        const streak = (failed?.streak ?? 0) + 1;
+        const delay = Math.min(refreshMs * 2 ** (streak - 1), 60_000);
+        failing.set(file, { streak, stamp: current, retryAt: at + delay });
+        if (!failed) onLoadFailure(file);
+        continue;
+      }
       stamps.set(file, current);
-      for (const [name, value] of load(file)) {
+      failing.delete(file);
+      for (const [name, value] of entries) {
         if (!isSecretValue(name, value)) continue;
         const names = known.get(value) ?? new Set();
         if (names.has(name)) continue;
@@ -628,6 +672,8 @@ export function createScrubber(options = {}) {
       refresh();
       return [...new Set([...known.values()].flatMap((names) => [...names]))].sort();
     },
+    /** Failed loads so far, and the files whose latest load failed. Paths only. */
+    loadFailures: () => ({ count: failureCount, files: [...failing.keys()].sort() }),
   };
 }
 

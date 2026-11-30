@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -13,6 +13,7 @@ import {
   isSecretValue,
   loadSecretEntries,
   loadSecretFile,
+  readSecretEntries,
 } from "../src/scrub.mjs";
 
 // Fakes are assembled at runtime so the source never holds a token-shaped
@@ -371,5 +372,113 @@ describe("scrubbing", () => {
     expect(out).toBe(request);
     // About 1 MB of history.
     expect(elapsed).toBeLessThan(100);
+  });
+});
+
+describe("load failures", () => {
+  const FAKE_FLAKY = "flaky-" + repeat("Qw7eRt", 8);
+
+  test("a load that fails once is retried, not stamped as read", () => {
+    const file = join(directory, "flaky.env");
+    writeFileSync(file, "# placeholder\n");
+    let clock = 0;
+    let loads = 0;
+    const failed: string[] = [];
+    const s = createScrubber({
+      files: [file],
+      refreshMs: 1000,
+      now: () => clock,
+      onLoadFailure: (path) => failed.push(path),
+      load: () => {
+        loads++;
+        if (loads === 1) throw new Error("transient");
+        return [["FLAKY_API_TOKEN", FAKE_FLAKY]];
+      },
+    });
+    expect(s.scrub(`x ${FAKE_FLAKY}`)).toContain(FAKE_FLAKY);
+    expect(s.loadFailures()).toEqual({ count: 1, files: [file] });
+    expect(failed).toEqual([file]);
+    // The file has not changed, but its last load failed, so it is read again.
+    clock = 1000;
+    expect(s.scrub(`x ${FAKE_FLAKY}`)).toBe("x [REDACTED:FLAKY_API_TOKEN]");
+    expect(loads).toBe(2);
+    expect(s.loadFailures()).toEqual({ count: 1, files: [] });
+    // Once loaded, an unchanged file is not read again.
+    clock = 2000;
+    s.scrub("nothing to see here");
+    expect(loads).toBe(2);
+  });
+
+  test("an unreadable file is retried after it becomes readable", () => {
+    const file = join(directory, "locked.env");
+    writeFileSync(file, `LOCKED_API_TOKEN=${FAKE_FLAKY}\n`);
+    chmodSync(file, 0o000);
+    let clock = 0;
+    const s = createScrubber({ files: [file], refreshMs: 1000, now: () => clock, onLoadFailure: () => {} });
+    try {
+      expect(s.scrub(`x ${FAKE_FLAKY}`)).toContain(FAKE_FLAKY);
+      expect(s.loadFailures()).toEqual({ count: 1, files: [file] });
+    } finally {
+      // chmod changes ctime only: mtime and size, the refresh stamp, stay put.
+      chmodSync(file, 0o600);
+    }
+    clock = 1000;
+    expect(s.scrub(`x ${FAKE_FLAKY}`)).toBe("x [REDACTED:LOCKED_API_TOKEN]");
+    expect(s.loadFailures()).toEqual({ count: 1, files: [] });
+  });
+
+  test("the strict loader throws on a failed read; the lenient one stays empty", () => {
+    const file = join(directory, "locked2.env");
+    writeFileSync(file, `LOCKED_API_TOKEN=${FAKE_FLAKY}\n`);
+    chmodSync(file, 0o000);
+    try {
+      expect(() => readSecretEntries(file)).toThrow();
+      expect(loadSecretEntries(file)).toEqual([]);
+    } finally {
+      chmodSync(file, 0o600);
+    }
+    expect(readSecretEntries(file)).toEqual([["LOCKED_API_TOKEN", FAKE_FLAKY]]);
+  });
+
+  test("a shell file that kills its zsh is a failure, not an empty file", () => {
+    const file = join(directory, "exits.zsh");
+    writeFileSync(file, `export EXITS_API_TOKEN=${FAKE_FLAKY}\nexit 3\n`);
+    expect(() => readSecretEntries(file)).toThrow();
+  });
+
+  test("a missing file is not a load failure", () => {
+    const absent = join(directory, "absent.env");
+    const s = createScrubber({ files: [absent], onLoadFailure: () => {} });
+    s.scrub("some text long enough");
+    expect(s.loadFailures()).toEqual({ count: 0, files: [] });
+    expect(readSecretEntries(absent)).toEqual([]);
+  });
+
+  test("a file that keeps failing backs off, and is read at once when it changes", () => {
+    const file = join(directory, "broken.env");
+    writeFileSync(file, "# one\n");
+    let clock = 0;
+    const loadsAt: number[] = [];
+    let reported = 0;
+    const s = createScrubber({
+      files: [file],
+      refreshMs: 1000,
+      now: () => clock,
+      onLoadFailure: () => reported++,
+      load: () => {
+        loadsAt.push(clock);
+        throw new Error("still broken");
+      },
+    });
+    for (clock = 0; clock <= 8000; clock += 1000) s.scrub("some text long enough");
+    // Retries at the next refresh, then after 2 s, then after 4 s.
+    expect(loadsAt).toEqual([0, 1000, 3000, 7000]);
+    expect(s.loadFailures()).toEqual({ count: 4, files: [file] });
+    // Reported once per failing spell, not once per retry.
+    expect(reported).toBe(1);
+    writeFileSync(file, "# two, longer\n");
+    clock = 9000;
+    s.scrub("some text long enough");
+    expect(loadsAt).toEqual([0, 1000, 3000, 7000, 9000]);
   });
 });
