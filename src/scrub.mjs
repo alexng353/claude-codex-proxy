@@ -14,6 +14,8 @@ import { join } from "node:path";
 
 const SPLIT = "\0__SCRUB_SPLIT__\0";
 const MIN_VALUE_LENGTH = 8;
+/** At most one retry of an unchanged failed secret file per this long. */
+const RETRY_EVERY_MS = 60_000;
 const SECRET_NAME =
   /(TOKEN|SECRET|PASSW(OR)?D|PASSPHRASE|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|SIGNING_?KEY|_PAT$|^PAT$|^KEY$|AUTH|CREDENTIAL|CLIENT_ID|ENDPOINT|DSN)/i;
 
@@ -277,6 +279,9 @@ function parseEnvBlock(block) {
  *
  * Throws when zsh does not finish cleanly (timeout, signal, a file that
  * exits), so the caller retries instead of taking the file as empty.
+ * A nonzero `source` status alone is not a failure: it is the status of the
+ * file's last command, and a healthy file can end in a false
+ * `[[ ... ]] && export ...`.
  */
 function loadShellFile(file) {
   const script = [
@@ -356,6 +361,11 @@ export function credentialEntriesFromJson(text) {
   } catch {
     return [];
   }
+  return credentialEntriesFromJsonValue(root);
+}
+
+/** Credential entries of an already parsed JSON value. */
+function credentialEntriesFromJsonValue(root) {
   const entries = [];
   const walk = (value, key) => {
     if (typeof value === "string") {
@@ -437,10 +447,21 @@ export function readSecretEntries(file) {
     const value = readFileSync(file, "utf8").trim();
     return value ? [[OAUTH_NAME, value]] : [];
   }
-  if (/\.(zsh|sh|bash)$/.test(file)) return [...loadShellFile(file), ...commentedExports(file)];
+  if (/\.(zsh|sh|bash)$/.test(file)) {
+    const commented = commentedExports(file);
+    let sourced;
+    try {
+      sourced = loadShellFile(file);
+    } catch {
+      // The commented exports were read without zsh, so they still count.
+      throw new SecretLoadError(file, commented);
+    }
+    return [...sourced, ...commented];
+  }
   if (/\.(json|toml|ya?ml|key|asc|pem)$/.test(file)) {
     const text = readFileSync(file, "utf8");
-    if (file.endsWith(".json")) return credentialEntriesFromJson(text);
+    // JSON.parse throws on a malformed file: a failed load, not an empty one.
+    if (file.endsWith(".json")) return credentialEntriesFromJsonValue(JSON.parse(text));
     if (file.endsWith(".toml")) return credentialEntriesFromToml(text);
     if (/\.ya?ml$/.test(file)) return credentialEntriesFromYaml(text);
     return credentialEntriesFromKeyFile(text);
@@ -448,12 +469,25 @@ export function readSecretEntries(file) {
   return [...loadDotenvFile(file)];
 }
 
-/** {@link readSecretEntries}, but a failed read holds nothing. */
+/**
+ * A load that failed part-way. `entries` holds what was read anyway (the
+ * commented exports of a shell file whose zsh failed). The message names the
+ * file only.
+ */
+export class SecretLoadError extends Error {
+  constructor(file, entries) {
+    super(`could not load ${file}`);
+    this.name = "SecretLoadError";
+    this.entries = entries;
+  }
+}
+
+/** {@link readSecretEntries}, but a failed read holds only what it got. */
 export function loadSecretEntries(file) {
   try {
     return readSecretEntries(file);
-  } catch {
-    return [];
+  } catch (error) {
+    return error instanceof SecretLoadError ? error.entries : [];
   }
 }
 
@@ -554,13 +588,17 @@ export function createScrubber(options = {}) {
   const known = new Map();
   const labels = new Map();
   const stamps = new Map();
-  // Files whose latest load threw -> { streak, retryAt }. They stay unstamped
-  // so a later refresh reads them again: a stamp on a failed load would leave
-  // their values unredacted until the file next changed. The first retry is
-  // the next refresh; repeated failures back off (to a minute) because a
-  // shell load can block a request for its whole 5 s timeout.
+  // Files whose latest load threw -> { stamp, attemptAt }. They stay
+  // unstamped so a later refresh reads them again: a stamp on a failed load
+  // would leave their values unredacted until the file next changed. A load
+  // runs on the request path and a shell load can block for its whole 5 s
+  // timeout, so retries of unchanged failed files share one budget: one
+  // retry per RETRY_EVERY_MS across all files, oldest attempt first. A file
+  // that changed since it failed is read at once. Times are taken when a
+  // load ends, not when it starts.
   const failing = new Map();
   let failureCount = 0;
+  let retriedAt = -Infinity;
   let literal = null;
   let checkedAt = -Infinity;
 
@@ -573,52 +611,78 @@ export function createScrubber(options = {}) {
     }
   }
 
+  /** Load one file and learn its values. Returns whether any were new. */
+  function loadFile(file, current) {
+    let entries;
+    let ok = true;
+    try {
+      entries = [...load(file)];
+    } catch (error) {
+      ok = false;
+      // A partial load still teaches what it read; the file stays unstamped.
+      entries = error instanceof SecretLoadError ? error.entries : [];
+    }
+    if (ok) {
+      stamps.set(file, current);
+      failing.delete(file);
+    } else {
+      failureCount++;
+      const wasFailing = failing.has(file);
+      failing.set(file, { stamp: current, attemptAt: now() });
+      if (!wasFailing) onLoadFailure(file);
+    }
+    let added = false;
+    for (const [name, value] of entries) {
+      if (!isSecretValue(name, value)) continue;
+      const names = known.get(value) ?? new Set();
+      if (names.has(name)) continue;
+      names.add(name);
+      known.set(value, names);
+      labels.set(value, [...names].sort().join("|"));
+      added = true;
+    }
+    return added;
+  }
+
   function refresh() {
-    const at = now();
-    if (at - checkedAt < refreshMs) return;
-    checkedAt = at;
+    if (now() - checkedAt < refreshMs) return;
     let changed = false;
+    let retry = null;
     // Globs are re-expanded each refresh so a new account dir or key is seen.
     for (const file of expandSecretPaths(files)) {
       // Stat before reading: a change during the load is seen next refresh.
       const current = stamp(file);
       if (stamps.get(file) === current) continue;
       const failed = failing.get(file);
-      // A file that changed since it failed is read at once.
-      if (failed && failed.stamp === current && at < failed.retryAt) continue;
-      let entries;
-      try {
-        entries = [...load(file)];
-      } catch {
-        failureCount++;
-        const streak = (failed?.streak ?? 0) + 1;
-        const delay = Math.min(refreshMs * 2 ** (streak - 1), 60_000);
-        failing.set(file, { streak, stamp: current, retryAt: at + delay });
-        if (!failed) onLoadFailure(file);
+      if (failed && failed.stamp === current) {
+        if (!retry || failed.attemptAt < retry.attemptAt) retry = { file, current, attemptAt: failed.attemptAt };
         continue;
       }
-      stamps.set(file, current);
-      failing.delete(file);
-      for (const [name, value] of entries) {
-        if (!isSecretValue(name, value)) continue;
-        const names = known.get(value) ?? new Set();
-        if (names.has(name)) continue;
-        names.add(name);
-        known.set(value, names);
-        labels.set(value, [...names].sort().join("|"));
-        changed = true;
-      }
+      if (loadFile(file, current)) changed = true;
+    }
+    if (retry && now() - retriedAt >= RETRY_EVERY_MS) {
+      if (loadFile(retry.file, retry.current)) changed = true;
+      retriedAt = now();
     }
     if (changed) {
       // Longest first so a value containing another is replaced whole.
       const values = [...known.keys()].sort((a, b) => b.length - a.length);
       literal = new RegExp(values.map(escapeRegExp).join("|"), "g");
     }
+    // From the end of the refresh: a slow load must not make the next call
+    // refresh (and maybe block) again straight away.
+    checkedAt = now();
   }
 
   function scrub(text) {
     if (typeof text !== "string" || text.length < MIN_VALUE_LENGTH) return text;
     refresh();
+    return scrubLoaded(text);
+  }
+
+  /** Scrub with the values already loaded; never refreshes. */
+  function scrubLoaded(text) {
+    if (typeof text !== "string" || text.length < MIN_VALUE_LENGTH) return text;
     let out = scrubOAuthAssignments(text);
     if (literal) out = out.replace(literal, (value) => `[REDACTED:${labels.get(value)}]`);
     out = redactTruncatedArmor(redactArmoredKeys(out));
@@ -635,7 +699,7 @@ export function createScrubber(options = {}) {
     if (typeof value === "string") {
       if (key === OAUTH_NAME && isOAuthToken(value)) return OAUTH_MARKER;
       if (key === "encrypted_content" || value.startsWith("data:")) return value;
-      return scrub(value);
+      return scrubLoaded(value);
     }
     if (Array.isArray(value)) {
       let copy = null;
@@ -666,7 +730,12 @@ export function createScrubber(options = {}) {
 
   return {
     scrub,
-    scrubRequest: (request) => scrubValue(request, ""),
+    // One refresh per request: a refresh per string could block on a slow
+    // load several times in one request.
+    scrubRequest: (request) => {
+      refresh();
+      return scrubValue(request, "");
+    },
     /** Names only, for diagnostics. Never expose values. */
     names: () => {
       refresh();

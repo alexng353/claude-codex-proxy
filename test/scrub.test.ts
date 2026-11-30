@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -454,31 +454,175 @@ describe("load failures", () => {
     expect(readSecretEntries(absent)).toEqual([]);
   });
 
-  test("a file that keeps failing backs off, and is read at once when it changes", () => {
-    const file = join(directory, "broken.env");
-    writeFileSync(file, "# one\n");
+  // M3: a hanging shell load blocks the event loop for its 5 s timeout, so
+  // retries are timed from when a load ends and capped across all files.
+  test("retry: two hanging files are not reloaded by the very next call", () => {
+    const a = join(directory, "hang-a.env");
+    const b = join(directory, "hang-b.env");
+    writeFileSync(a, "# a\n");
+    writeFileSync(b, "# b\n");
     let clock = 0;
-    const loadsAt: number[] = [];
-    let reported = 0;
+    let loads = 0;
+    const s = createScrubber({
+      files: [a, b],
+      refreshMs: 5000,
+      now: () => clock,
+      onLoadFailure: () => {},
+      load: () => {
+        loads++;
+        clock += 5000; // a load that hits the 5 s timeout
+        throw new Error("timed out");
+      },
+    });
+    s.scrub("some text long enough");
+    expect(loads).toBe(2);
+    s.scrub("some text long enough");
+    expect(loads).toBe(2);
+  });
+
+  test("retry: many strings in one scrubRequest cause at most one refresh", () => {
+    const file = join(directory, "hang-c.env");
+    writeFileSync(file, "# c\n");
+    let clock = 0;
+    let loads = 0;
     const s = createScrubber({
       files: [file],
+      refreshMs: 5000,
+      now: () => clock,
+      onLoadFailure: () => {},
+      load: () => {
+        loads++;
+        clock += 6000;
+        throw new Error("timed out");
+      },
+    });
+    const input = Array.from({ length: 50 }, (_, index) => ({
+      type: "function_call_output",
+      call_id: `call_${index}`,
+      output: `ordinary output number ${index} long enough`,
+    }));
+    s.scrubRequest({ model: "m", input });
+    expect(loads).toBe(1);
+  });
+
+  test("retry: at most one unchanged failed file is retried per 60 s, oldest first", () => {
+    const paths = [0, 1, 2, 3, 4].map((index) => join(directory, `budget-${index}.env`));
+    for (const path of paths) writeFileSync(path, "# x\n");
+    let clock = 0;
+    const loads: Array<[number, string]> = [];
+    let reported = 0;
+    const s = createScrubber({
+      files: paths,
       refreshMs: 1000,
       now: () => clock,
       onLoadFailure: () => reported++,
-      load: () => {
-        loadsAt.push(clock);
-        throw new Error("still broken");
+      load: (path) => {
+        loads.push([clock, path]);
+        throw new Error("broken");
       },
     });
-    for (clock = 0; clock <= 8000; clock += 1000) s.scrub("some text long enough");
-    // Retries at the next refresh, then after 2 s, then after 4 s.
-    expect(loadsAt).toEqual([0, 1000, 3000, 7000]);
-    expect(s.loadFailures()).toEqual({ count: 4, files: [file] });
+    for (clock = 0; clock <= 120_000; clock += 1000) s.scrub("some text long enough");
+    // Five first loads, then one retry at the next refresh and one a minute later.
+    expect(loads.map(([at]) => at)).toEqual([0, 0, 0, 0, 0, 1000, 61_000]);
+    expect(loads[5][1]).toBe(paths[0]);
+    expect(loads[6][1]).toBe(paths[1]);
+    expect(s.loadFailures()).toEqual({ count: 7, files: [...paths].sort() });
     // Reported once per failing spell, not once per retry.
-    expect(reported).toBe(1);
-    writeFileSync(file, "# two, longer\n");
-    clock = 9000;
+    expect(reported).toBe(5);
+  });
+
+  test("retry: a failed file that changes is read at once, outside the budget", () => {
+    const paths = [join(directory, "budget-x.env"), join(directory, "budget-y.env")];
+    for (const path of paths) writeFileSync(path, "# x\n");
+    let clock = 0;
+    const loads: Array<[number, string]> = [];
+    const s = createScrubber({
+      files: paths,
+      refreshMs: 1000,
+      now: () => clock,
+      onLoadFailure: () => {},
+      load: (path) => {
+        loads.push([clock, path]);
+        throw new Error("broken");
+      },
+    });
     s.scrub("some text long enough");
-    expect(loadsAt).toEqual([0, 1000, 3000, 7000, 9000]);
+    clock = 1000;
+    s.scrub("some text long enough"); // the one budgeted retry
+    writeFileSync(paths[1], "# changed, longer\n");
+    clock = 2000;
+    s.scrub("some text long enough");
+    expect(loads).toEqual([
+      [0, paths[0]],
+      [0, paths[1]],
+      [1000, paths[0]],
+      [2000, paths[1]],
+    ]);
+  });
+
+  // M1: a shell file whose zsh fails still yields its commented exports.
+  const FAKE_COMMENTED = "commented-" + repeat("Zx4cVb", 8);
+
+  test("shell failure: commented exports still load, and the failure is counted", () => {
+    const file = join(directory, "commented-exit.zsh");
+    writeFileSync(file, `# export COMMENTED_API_TOKEN=${FAKE_COMMENTED}\nexit 3\n`);
+    let error: unknown;
+    try {
+      readSecretEntries(file);
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeInstanceOf(Error);
+    expect((error as { entries?: unknown }).entries).toEqual([["COMMENTED_API_TOKEN", FAKE_COMMENTED]]);
+    expect(loadSecretEntries(file)).toEqual([["COMMENTED_API_TOKEN", FAKE_COMMENTED]]);
+    let clock = 0;
+    const s = createScrubber({ files: [file], refreshMs: 1000, now: () => clock, onLoadFailure: () => {} });
+    expect(s.scrub(`x ${FAKE_COMMENTED}`)).toBe("x [REDACTED:COMMENTED_API_TOKEN]");
+    expect(s.loadFailures()).toEqual({ count: 1, files: [file] });
+    // Unstamped: the next refresh tries it again.
+    clock = 1000;
+    s.scrub("some text long enough");
+    expect(s.loadFailures()).toEqual({ count: 2, files: [file] });
+  });
+
+  test(
+    "shell failure: a zsh timeout still yields commented exports",
+    () => {
+      const file = join(directory, "commented-sleep.zsh");
+      writeFileSync(file, `# export COMMENTED_API_TOKEN=${FAKE_COMMENTED}\nsleep 6\n`);
+      let error: unknown;
+      try {
+        readSecretEntries(file);
+      } catch (caught) {
+        error = caught;
+      }
+      expect((error as { entries?: unknown }).entries).toEqual([["COMMENTED_API_TOKEN", FAKE_COMMENTED]]);
+    },
+    15_000,
+  );
+
+  // M2: malformed JSON is a failed load, not an empty file.
+  test("malformed JSON: counted, unstamped, and read again once it parses", () => {
+    const file = join(directory, "broken.json");
+    const valid = JSON.stringify({ api_token: FAKE_FLAKY });
+    const broken = valid.slice(0, -1) + "]";
+    expect(broken.length).toBe(valid.length);
+    writeFileSync(file, broken);
+    const pinned = new Date(1_700_000_000_000);
+    utimesSync(file, pinned, pinned);
+    expect(() => readSecretEntries(file)).toThrow();
+    expect(loadSecretEntries(file)).toEqual([]);
+    expect(credentialEntriesFromJson(broken)).toEqual([]);
+    let clock = 0;
+    const s = createScrubber({ files: [file], refreshMs: 1000, now: () => clock, onLoadFailure: () => {} });
+    expect(s.scrub(`x ${FAKE_FLAKY}`)).toContain(FAKE_FLAKY);
+    expect(s.loadFailures()).toEqual({ count: 1, files: [file] });
+    // Same size and mtime: only an unstamped file is read again.
+    writeFileSync(file, valid);
+    utimesSync(file, pinned, pinned);
+    expect(statSync(file).mtimeMs).toBe(pinned.getTime());
+    clock = 1000;
+    expect(s.scrub(`x ${FAKE_FLAKY}`)).toBe("x [REDACTED:api_token]");
+    expect(s.loadFailures()).toEqual({ count: 1, files: [] });
   });
 });

@@ -14,6 +14,10 @@ export function createScrubber(options?: {
 export function loadSecretFile(file: string): Map<string, string>;
 export function loadSecretEntries(file: string): Array<[string, string]>;
 export function readSecretEntries(file: string): Array<[string, string]>;
+export class SecretLoadError extends Error {
+  constructor(file: string, entries: Array<[string, string]>);
+  entries: Array<[string, string]>;
+}
 export function credentialEntriesFromJson(text: string): Array<[string, string]>;
 export function credentialEntriesFromYaml(text: string): Array<[string, string]>;
 export function credentialEntriesFromToml(text: string): Array<[string, string]>;
