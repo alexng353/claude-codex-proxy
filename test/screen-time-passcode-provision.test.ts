@@ -32,7 +32,7 @@ printf '%s\\n' "$@" >> "$FAKE_LOG/ssh-argv"
 [ -n "$FAKE_SSH_FAIL" ] && { echo 'ssh: connect to host macbook port 22: Network is unreachable' >&2; exit 255; }
 [ -n "$FAKE_SSH_HANG" ] && { cat > /dev/null; exec sleep 5; }
 for last; do :; done
-prefix='export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; '
+prefix='export PATH=$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH; '
 case "$last" in
   "$prefix"*) line=\${last#"$prefix"} ;;
   'if [ -f '*) line=$last ;;
@@ -270,6 +270,6 @@ test("--preflight runs only op --version and op item create --help, reads no Mac
 test("the fake ssh is sealed: a line the script didn't build, or a PATH without the fake op, never runs", async () => {
   const ssh = (line: string, path: string) => Bun.spawnSync([join(dir, "bin", "ssh"), "-o", "BatchMode=yes", "macbook", line], { env: { ...env(), PATH: path } }).exitCode;
   expect(ssh("'op' '--version'", env().PATH)).toBe(97);
-  expect(ssh("export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; 'op' '--version'", "/usr/bin:/bin")).toBe(98);
-  expect(ssh("export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; 'op' '--version'", env().PATH)).toBe(0);
+  expect(ssh("export PATH=$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH; 'op' '--version'", "/usr/bin:/bin")).toBe(98);
+  expect(ssh("export PATH=$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH; 'op' '--version'", env().PATH)).toBe(0);
 });
