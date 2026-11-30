@@ -110,8 +110,9 @@ function template(code: string, title: string): string {
 /** `args` as local argv, or as one remote shell line for ssh. */
 function opCommand(o: Options, args: string[], marker = false): string[] {
   if (o.host === null) return args;
-  // Non-interactive ssh on a Mac doesn't load the profile; op lives in Homebrew there.
-  const line = `export PATH=/opt/homebrew/bin:/usr/local/bin:$PATH; ${marker ? `echo ${OP_START} >&2; ` : ""}${args.map(a => `'${a}'`).join(" ")}`;
+  // Non-interactive ssh on a Mac doesn't load the profile. op is in ~/.local/bin on Alex's
+  // MacBook (found 2026-11-30), elsewhere in Homebrew.
+  const line = `export PATH=$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH; ${marker ? `echo ${OP_START} >&2; ` : ""}${args.map(a => `'${a}'`).join(" ")}`;
   return ssh(o, line);
 }
 // -T: no terminal, so nothing on the far side can echo the code piped to op's stdin.
