@@ -42,11 +42,24 @@ let dbPath = "";
 
 /** How often the checkpointer looks at the WAL (it skips an unchanged one). */
 const CHECKPOINT_EVERY_MS = 10_000;
+/**
+ * How long a write on this (HTTP-thread) connection waits for another
+ * writer's lock before SQLITE_BUSY. Every sessions.sqlite writer holds the
+ * lock for one synchronous commit only (bun:sqlite transactions cannot span
+ * an await): the checkpointer's WAL-restart write (its header fsync), the
+ * other handoff slot's commits, a pin edit with its backup file. So a wait
+ * ends when that commit's I/O ends; this cap only decides whether a commit
+ * slower than it costs a stall or a lost session/pin write. 2 s lost writes
+ * under the I/O pressure the checkpointer exists for (proxy-wal-header-fsync
+ * r1); 30 s is above every stall seen on Forge (15 s) and well under a turn.
+ */
+const HTTP_BUSY_TIMEOUT_MS = 30_000;
 let checkpointer: Worker | undefined;
 let checkpointerFailed = false;
 let checkpointId = 0;
 const checkpointWaiters = new Map<number, (result: CheckpointResult) => void>();
-type CheckpointResult = { busy: number; log: number; checkpointed: number; keeper?: "written" | "skipped" | "failed" };
+const heldWaiters = new Map<number, () => void>();
+type CheckpointResult = { busy: number; log: number; checkpointed: number; keeper?: "written" | "skipped" | "failed"; ran?: boolean };
 
 /** Point the checkpointer at `path`, starting it once. False if it cannot run. */
 function startCheckpointer(path: string): boolean {
@@ -54,12 +67,18 @@ function startCheckpointer(path: string): boolean {
   try {
     if (!checkpointer) {
       const started = new Worker(new URL("./wal-checkpoint-worker.ts", import.meta.url).href);
-      started.onmessage = (event: MessageEvent<{ id: number; result: CheckpointResult | { error: string } }>) => {
+      started.onmessage = (event: MessageEvent<{ id: number; held?: true; result?: CheckpointResult | { error: string } }>) => {
+        if (event.data.held) {
+          heldWaiters.get(event.data.id)?.();
+          heldWaiters.delete(event.data.id);
+          return;
+        }
         const resolve = checkpointWaiters.get(event.data.id);
         checkpointWaiters.delete(event.data.id);
         if (!resolve) return;
-        if ("error" in event.data.result) resolve({ busy: 1, log: -1, checkpointed: -1 });
-        else resolve(event.data.result);
+        const result = event.data.result!;
+        if ("error" in result) resolve({ busy: 1, log: -1, checkpointed: -1 });
+        else resolve(result);
       };
       started.onerror = (event) => {
         console.error("Sessions checkpointer failed; checkpointing on commit again:", (event as ErrorEvent).message);
@@ -85,16 +104,21 @@ function startCheckpointer(path: string): boolean {
 
 /**
  * Checkpoint sessions.sqlite on the checkpointer now (tests and diagnostics).
- * `keeperHoldMs` (tests only) holds the WAL-restart write's lock that long.
+ * Tests only: `keeperHoldMs` holds the WAL-restart write's lock that long,
+ * and `onHeld` runs once the worker holds it. `tick` runs the timer's path
+ * instead (skipped when no other connection committed since the last cycle).
  */
-export function checkpointSessionsNow(options: { keeperHoldMs?: number } = {}): Promise<CheckpointResult> {
+export function checkpointSessionsNow(
+  options: { keeperHoldMs?: number; onHeld?: () => void; tick?: boolean } = {},
+): Promise<CheckpointResult> {
   open();
   const target = checkpointer;
   if (!target) return Promise.resolve({ busy: 1, log: -1, checkpointed: -1 });
   const id = checkpointId++;
   return new Promise((resolve) => {
     checkpointWaiters.set(id, resolve);
-    target.postMessage({ type: "now", id, keeperHoldMs: options.keeperHoldMs ?? 0 });
+    if (options.onHeld) heldWaiters.set(id, options.onHeld);
+    target.postMessage({ type: "now", id, keeperHoldMs: options.keeperHoldMs ?? 0, tick: options.tick ?? false });
   });
 }
 
@@ -123,7 +147,7 @@ function open(): Database {
   // default comes back so the WAL cannot grow without bound.
   db.exec("PRAGMA wal_autocheckpoint = 0");
   if (!startCheckpointer(path)) db.exec("PRAGMA wal_autocheckpoint = 1000");
-  db.exec("PRAGMA busy_timeout = 2000");
+  db.exec(`PRAGMA busy_timeout = ${HTTP_BUSY_TIMEOUT_MS}`);
   db.exec(`CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,
     model TEXT NOT NULL,

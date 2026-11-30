@@ -3,7 +3,15 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { checkpointSessionsNow, recordThreadPark, sessionsDb, stateDir, threadParkSession } from "../src/sessions";
+import {
+  checkpointSessionsNow,
+  pinThreadAccount,
+  recordThreadPark,
+  sessionsDb,
+  stateDir,
+  threadAccount,
+  threadParkSession,
+} from "../src/sessions";
 
 // proxy-wal-header-fsync (Nov 30, Forge): with synchronous=NORMAL, SQLite syncs
 // the WAL header when a checkpointed WAL is reused, on the connection whose
@@ -71,21 +79,69 @@ test.skipIf(!strace)(
 // The keeper write holds the WAL write lock through its header fsync. An HTTP
 // commit that arrives then waits in the busy handler (busy_timeout 2000) for
 // that one fsync: it must wait, not throw, and its row must land.
-test("an HTTP commit during the keeper's write waits for it and is not lost", async () => {
-  recordThreadPark("collide-seed", "seed");
-  const pending = checkpointSessionsNow({ keeperHoldMs: 800 });
-  // The worker checkpoints, then holds the keeper's write lock for 800 ms.
-  await Bun.sleep(150);
+/**
+ * Run `write` on this (HTTP) thread while the checkpointer holds the keeper's
+ * write lock for `holdMs`. The worker says when it holds the lock, so no sleep
+ * guesses how long it takes to get there.
+ */
+async function duringKeeperHold(holdMs: number, write: () => void, tick = false) {
+  let held!: () => void;
+  const holding = new Promise<void>((resolve) => (held = resolve));
+  const pending = checkpointSessionsNow({ keeperHoldMs: holdMs, onHeld: held, tick });
+  // A cycle that never takes the keeper's lock answers instead; its result
+  // (keeper not "written") fails the caller's assertion at once.
+  await Promise.race([holding, pending]);
   const started = performance.now();
-  expect(() => recordThreadPark("collide", "session-during-keeper")).not.toThrow();
-  const waited = performance.now() - started;
-  const result = await pending;
+  let error: unknown;
+  try {
+    write();
+  } catch (caught) {
+    error = caught;
+  }
+  return { error, waited: performance.now() - started, result: await pending };
+}
+
+// r1 M1: under I/O pressure the keeper's header fsync can outlast the old 2 s
+// busy_timeout. A colliding session or pin write must wait, not throw.
+test("a session write during a 3 s keeper hold waits, does not throw, and lands", async () => {
+  recordThreadPark("collide-seed", "seed");
+  const { error, waited, result } = await duringKeeperHold(3000, () =>
+    recordThreadPark("collide", "session-during-keeper"),
+  );
   expect(result.keeper).toBe("written");
-  // It waited for the rest of the hold, and well under busy_timeout.
-  expect(waited).toBeGreaterThan(300);
-  expect(waited).toBeLessThan(1500);
+  expect(error).toBeUndefined();
+  // It waited out the hold: longer than the old busy_timeout.
+  expect(waited).toBeGreaterThan(2000);
   expect(threadParkSession("collide")).toBe("session-during-keeper");
-}, 10_000);
+}, 15_000);
+
+test("a pin write during a 3 s keeper hold waits, does not throw, and lands", async () => {
+  recordThreadPark("collide-pin-seed", "seed");
+  const { error, waited, result } = await duringKeeperHold(3000, () => pinThreadAccount("collide-pin", "spare"));
+  expect(result.keeper).toBe("written");
+  expect(error).toBeUndefined();
+  expect(waited).toBeGreaterThan(2000);
+  expect(threadAccount("collide-pin")).toBe("spare");
+}, 15_000);
+
+// r1 L1: the timer cycles only when another connection committed since the
+// last cycle (PRAGMA data_version, read before the cycle). A commit that lands
+// while the keeper runs must still get its own cycle.
+test("the timer skips an idle WAL and catches a commit made during the keeper", async () => {
+  recordThreadPark("version-seed", "seed");
+  expect((await checkpointSessionsNow({ tick: true })).ran).toBe(true);
+  expect((await checkpointSessionsNow({ tick: true })).ran).toBe(false);
+  recordThreadPark("version", "one");
+  const during = await duringKeeperHold(300, () => recordThreadPark("version", "during-keeper"), true);
+  expect(during.result.ran).toBe(true);
+  expect(during.error).toBeUndefined();
+  // That commit came after this cycle's version read: the next tick runs and copies it.
+  const next = await checkpointSessionsNow({ tick: true });
+  expect(next.ran).toBe(true);
+  expect(next.busy).toBe(0);
+  expect(next.checkpointed).toBe(next.log);
+  expect((await checkpointSessionsNow({ tick: true })).ran).toBe(false);
+}, 15_000);
 
 test("a keeper write that cannot run never stops checkpoints or changes the HTTP connection", async () => {
   recordThreadPark("keeper-busy", "one");
