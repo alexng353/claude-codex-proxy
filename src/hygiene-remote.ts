@@ -256,7 +256,7 @@ export function wasDelivered(url: string): boolean {
 }
 
 /** Unknown photos pass through unchanged; known authority verdicts still apply. */
-export function deliverForOutage(request: ResponsesRequest, now = Date.now()): ResponsesRequest {
+export function deliverForOutage(request: ResponsesRequest, now = Date.now(), delivered = true): ResponsesRequest {
   if (!Array.isArray(request.input)) return request;
   const input = request.input as ResponseInputItem[];
   let freshStart = input.length;
@@ -268,7 +268,7 @@ export function deliverForOutage(request: ResponsesRequest, now = Date.now()): R
         if (part.type !== "input_image" || typeof part.image_url !== "string") continue;
         const key = imageKey(part.image_url);
         if (store.withheld[key] && !store.keys.has(key)) continue;
-        if (!store.keys.has(key)) store.keys.add(key);
+        if (delivered) store.keys.add(key);
         if (index >= freshStart && !store.checked.has(key) && !store.dropped.has(key) && !store.pending[key])
           store.pending[key] = { url: part.image_url, at: now };
       }
@@ -285,6 +285,21 @@ export function deliverForOutage(request: ResponsesRequest, now = Date.now()): R
     });
     return { ...item, content };
   }) as ResponseInputItem[] };
+}
+
+/** Delivery is acknowledged separately from preparing a native CLI launch. */
+export function acknowledgeOutageDelivery(request: ResponsesRequest): void {
+  if (!Array.isArray(request.input)) return;
+  const keys: string[] = [];
+  for (const item of request.input) {
+    if (item?.role !== "user") continue;
+    const parts = partsOf(item);
+    parts.forEach((part, index) => {
+      if (part.type === "input_image" && typeof part.image_url === "string" && parts[index + 1]?.text === UNCHECKED_MARKER)
+        keys.push(imageKey(part.image_url));
+    });
+  }
+  if (keys.length) updateStore(uncheckedPath(), store => { for (const key of keys) store.keys.add(key); });
 }
 
 /** Cache actual verdicts for outages; restore only photos already delivered here. */

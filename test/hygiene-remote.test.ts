@@ -3,7 +3,9 @@ import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deliverForOutage, retryUnchecked, wasDelivered } from "../src/hygiene-remote";
-import { gateRequest } from "../src/hygiene-gate";
+import { emptyState } from "../src/hygiene";
+import { sha256 } from "../src/hygiene-proof";
+import { gateRequest, reapply } from "../src/hygiene-gate";
 import type { ResponsesRequest } from "../src/types";
 
 let dir: string;
@@ -148,4 +150,22 @@ test("an unchanged corrupt store is not reparsed for every image", () => {
     for (let i = 0; i < 10; i++) expect(wasDelivered(url("unknown"))).toBe(false);
     expect(reads.mock.calls.length).toBe(1);
   } finally { reads.mockRestore(); }
+});
+
+test("a native preparation during a follower outage queues the image without marking it delivered", async () => {
+  server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response(null,{status:503}) });
+  process.env.HYGIENE_GATE_REMOTE = String(server.url);
+  const photo = url("native-awaits-dispatch");
+  await gateRequest(request(photo), {deferOutageDelivery:true});
+  const store = JSON.parse(fs.readFileSync(path(),"utf8"));
+  expect(Object.values(store.pending).some((p:any) => p.url === photo)).toBe(true);
+  expect(store.keys).toEqual([]);
+  expect(wasDelivered(photo)).toBe(false);
+  const at = new Date().toISOString();
+  const state = emptyState(at);
+  state.images.push({sha256: sha256(Buffer.from("native-awaits-dispatch")), dhash:null,
+    at,source:{thread:"fixture",key:"fixture"},kind:"teeth",verdict:"duplicate"});
+  const replay = reapply(request(photo),state);
+  expect(JSON.stringify(replay)).not.toContain(photo);
+  expect(JSON.stringify(replay)).toContain("withheld");
 });

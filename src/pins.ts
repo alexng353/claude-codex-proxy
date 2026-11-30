@@ -119,6 +119,21 @@ function refuse(request: Request, url: URL, peer: string | undefined): Response 
 
 /** The pins access rules, shared by other local APIs (/agent-names); `label` prefixes refusals. */
 export function refuseLocal(request: Request, url: URL, peer: string | undefined, label: string): Response | undefined {
+  const refusal = refuseNonlocal(request, url, peer, label);
+  if (refusal) return refusal;
+  const write = request.method !== "GET";
+  const fail = (message: string, status: number) =>
+    Response.json({ error: { message, type: "invalid_request_error" } }, { status });
+  const apiKey = process.env.PROXY_API_KEY;
+  if (!write && !apiKey) return undefined;
+  const header = request.headers.get("authorization") ?? "";
+  const bearer = header.startsWith("Bearer ") ? header.slice("Bearer ".length).trim() : "";
+  if (bearer && (same(bearer, pinsToken()) || (apiKey !== undefined && same(bearer, apiKey)))) return undefined;
+  return fail(`${label}: ${write ? "writes need" : "PROXY_API_KEY is set, so reads need"} a bearer token from ${pinsTokenPath()}`, 401);
+}
+
+/** Check the socket and HTTP envelope before applying a route's own authentication. */
+export function refuseNonlocal(request: Request, url: URL, peer: string | undefined, label: string): Response | undefined {
   const fail = (message: string, status: number) =>
     Response.json({ error: { message, type: "invalid_request_error" } }, { status });
   // Fails closed: a caller that cannot name the socket peer gets nothing.
@@ -136,12 +151,7 @@ export function refuseLocal(request: Request, url: URL, peer: string | undefined
     const type = (request.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
     if (type !== "application/json") return fail(`${label}: content-type must be application/json`, 415);
   }
-  const apiKey = process.env.PROXY_API_KEY;
-  if (!write && !apiKey) return undefined;
-  const header = request.headers.get("authorization") ?? "";
-  const bearer = header.startsWith("Bearer ") ? header.slice("Bearer ".length).trim() : "";
-  if (bearer && (same(bearer, pinsToken()) || (apiKey !== undefined && same(bearer, apiKey)))) return undefined;
-  return fail(`${label}: ${write ? "writes need" : "PROXY_API_KEY is set, so reads need"} a bearer token from ${pinsTokenPath()}`, 401);
+  return undefined;
 }
 
 // --- Reading ----------------------------------------------------------------

@@ -1334,18 +1334,18 @@ export async function chargeMoves(): Promise<void> {
  * not take down inference, so failures forward the request untouched.
  */
 /** Who asked: a follower proxy names its machine so a held chat is woken there. */
-export type GateOrigin = { machine?: string };
+export type GateOrigin = { machine?: string; deferOutageDelivery?: boolean };
 
 export async function gateRequest(request: ResponsesRequest, origin: GateOrigin = {}): Promise<GateDecision> {
   if (gateDisabled()) return forward(request);
   const remote = remoteGate();
   if (remote) {
     try {
-      return await followRemote(remote, request);
+      return await followRemote(remote, request, origin);
     } catch (error) {
       // Unknown photos must not block delivery.
       console.error("hygiene-gate: follower failed open:", (error as Error).message);
-      return forward(deliverForOutage(request, deps.now()), true);
+      return forward(deliverForOutage(request, deps.now(), !origin.deferOutageDelivery), true);
     }
   }
   try {
@@ -1360,25 +1360,25 @@ export async function gateRequest(request: ResponsesRequest, origin: GateOrigin 
     return await serialized(() => decideHumanTurn(request, turn, origin));
   } catch (error) {
     console.error("hygiene-gate: failed open:", (error as Error).message);
-    return forward(deliverForOutage(request, deps.now()), true);
+    return forward(deliverForOutage(request, deps.now(), !origin.deferOutageDelivery), true);
   }
 }
 
 /** This proxy follows another machine's gate (hygiene-remote.ts). */
-async function followRemote(remote: string, request: ResponsesRequest): Promise<GateDecision> {
+async function followRemote(remote: string, request: ResponsesRequest, origin: GateOrigin): Promise<GateDecision> {
   const decision = await remoteGateRequest(remote, request);
   if (decision) {
     if (decision.action === "forward") {
       // The authority itself may have failed to read its gate state.
       if (decision.gateUnavailable)
-        return forward(deliverForOutage(request, deps.now()), true);
+        return forward(deliverForOutage(request, deps.now(), !origin.deferOutageDelivery), true);
       return forward(preserveDelivered(request, decision.request));
     }
     const state = await fetchRemoteState(remote, 2000);
     if (state) rememberVerdicts(state);
     return decision;
   }
-  return forward(deliverForOutage(request, deps.now()), true);
+  return forward(deliverForOutage(request, deps.now(), !origin.deferOutageDelivery), true);
 }
 
 /**

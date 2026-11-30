@@ -1,3 +1,4 @@
+import { handleNativeRoute } from "./native-route";
 import { handlePredictionRoute } from "./prediction-route";
 import { accountStatus, usageHeaders } from "./accounts";
 import { withAgentInstructions } from "./agent-identity";
@@ -121,6 +122,7 @@ export async function handleRequest(request: Request, peer?: string): Promise<Re
   if (forwarded) return error(`Only ${API_PREFIX} is reachable from outside this machine`, 403);
   // Local only (forwarded requests were refused above). It checks Origin, Host and
   // its own token, accepting PROXY_API_KEY too, so it runs before the shared key check.
+  if (url.pathname.startsWith("/native/v1/")) return handleNativeRoute(request, url, peer);
   const pins = await handlePinsRoute(request, url, peer);
   if (pins) return pins;
   const agentNames = await handleAgentNamesRoute(request, url, peer);
