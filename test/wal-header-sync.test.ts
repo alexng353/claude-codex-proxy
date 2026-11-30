@@ -10,6 +10,9 @@ import {
   recordThreadPark,
   saveSession,
   sessionsDb,
+  setCheckpointIntervalForTests,
+  setThreadAgentName,
+  threadAgentName,
   stateDir,
   threadAccount,
   threadParkSession,
@@ -126,6 +129,23 @@ test("a pin write during a 3 s keeper hold waits, does not throw, and lands", as
   expect(threadAccount("collide-pin")).toBe("spare");
 }, 15_000);
 
+// r2 M1: a DEFERRED transaction that reads, then writes, gets SQLITE_BUSY on
+// the lock upgrade without consulting the busy handler. Agent names (read the
+// previous one, then write) must take the write lock up front and wait.
+test("an agent-name write during a 3 s keeper hold waits, does not throw, and lands", async () => {
+  recordThreadPark("collide-name-seed", "seed");
+  setThreadAgentName("collide-name", "Before");
+  let previous: string | undefined;
+  const { error, waited, result } = await duringKeeperHold(3000, () => {
+    previous = setThreadAgentName("collide-name", "During");
+  });
+  expect(result.keeper).toBe("written");
+  expect(error).toBeUndefined();
+  expect(waited).toBeGreaterThan(2000);
+  expect(previous).toBe("Before");
+  expect(threadAgentName("collide-name")).toBe("During");
+}, 15_000);
+
 // A new chat's first turn: its account claim (claude.ts runClaudeTurn, uncaught)
 // and its session save must survive a slow keeper, not fail the turn.
 test("a new chat's account claim and session save during a 3 s keeper hold wait and land", async () => {
@@ -163,20 +183,40 @@ test("a new chat's account claim and session save during a 3 s keeper hold wait 
 // last cycle (PRAGMA data_version, read before the cycle). A commit that lands
 // while the keeper runs must still get its own cycle.
 test("the timer skips an idle WAL and catches a commit made during the keeper", async () => {
-  recordThreadPark("version-seed", "seed");
-  expect((await checkpointSessionsNow({ tick: true })).ran).toBe(true);
-  expect((await checkpointSessionsNow({ tick: true })).ran).toBe(false);
-  recordThreadPark("version", "one");
-  const during = await duringKeeperHold(300, () => recordThreadPark("version", "during-keeper"), true);
-  expect(during.result.ran).toBe(true);
-  expect(during.error).toBeUndefined();
-  // That commit came after this cycle's version read: the next tick runs and copies it.
-  const next = await checkpointSessionsNow({ tick: true });
-  expect(next.ran).toBe(true);
-  expect(next.busy).toBe(0);
-  expect(next.checkpointed).toBe(next.log);
-  expect((await checkpointSessionsNow({ tick: true })).ran).toBe(false);
+  // The real 10 s timer shares the worker's data_version state: an hour keeps
+  // it from running between these ticks (r2 L3).
+  setCheckpointIntervalForTests(3_600_000);
+  try {
+    recordThreadPark("version-seed", "seed");
+    expect((await checkpointSessionsNow({ tick: true })).ran).toBe(true);
+    expect((await checkpointSessionsNow({ tick: true })).ran).toBe(false);
+    recordThreadPark("version", "one");
+    const during = await duringKeeperHold(300, () => recordThreadPark("version", "during-keeper"), true);
+    expect(during.result.ran).toBe(true);
+    expect(during.error).toBeUndefined();
+    // That commit came after this cycle's version read: the next tick runs and copies it.
+    const next = await checkpointSessionsNow({ tick: true });
+    expect(next.ran).toBe(true);
+    expect(next.busy).toBe(0);
+    expect(next.checkpointed).toBe(next.log);
+    expect((await checkpointSessionsNow({ tick: true })).ran).toBe(false);
+  } finally {
+    setCheckpointIntervalForTests();
+  }
 }, 15_000);
+
+// The override must reach the worker's timer, or the test above still races it.
+test("the checkpointer's timer interval can be set for tests", async () => {
+  setCheckpointIntervalForTests(50);
+  try {
+    recordThreadPark("interval", "one");
+    // The 50 ms timer runs the cycle for this commit; the default 10 s one would not have yet.
+    await Bun.sleep(500);
+    expect((await checkpointSessionsNow({ tick: true })).ran).toBe(false);
+  } finally {
+    setCheckpointIntervalForTests();
+  }
+});
 
 test("a keeper write that cannot run never stops checkpoints or changes the HTTP connection", async () => {
   recordThreadPark("keeper-busy", "one");

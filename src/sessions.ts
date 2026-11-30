@@ -52,8 +52,17 @@ const CHECKPOINT_EVERY_MS = 10_000;
  * slower than it costs a stall or a lost session/pin write. 2 s lost writes
  * under the I/O pressure the checkpointer exists for (proxy-wal-header-fsync
  * r1); 30 s is above every stall seen on Forge (15 s) and well under a turn.
+ *
+ * The busy handler only covers taking the write lock up front. A DEFERRED
+ * transaction that reads and then writes gets SQLITE_BUSY on the upgrade at
+ * once, without waiting. So every multi-statement transaction on this
+ * connection must be IMMEDIATE (`.immediate()`): setThreadAgentName and
+ * writeThreadAccounts are; single statements take the lock up front anyway.
  */
 const HTTP_BUSY_TIMEOUT_MS = 30_000;
+// How often the checkpointer's timer runs; tests can stretch it so the timer
+// never races their own ticks (setCheckpointIntervalForTests).
+let checkpointEveryMs = CHECKPOINT_EVERY_MS;
 let checkpointer: Worker | undefined;
 let checkpointerFailed = false;
 let checkpointId = 0;
@@ -93,7 +102,7 @@ function startCheckpointer(path: string): boolean {
       (started as Worker & { unref(): void }).unref();
       checkpointer = started;
     }
-    checkpointer.postMessage({ type: "open", path, everyMs: CHECKPOINT_EVERY_MS });
+    checkpointer.postMessage({ type: "open", path, everyMs: checkpointEveryMs });
     return true;
   } catch (cause) {
     console.error("Sessions checkpointer did not start; checkpointing on commit:", (cause as Error).message);
@@ -120,6 +129,19 @@ export function checkpointSessionsNow(
     if (options.onHeld) heldWaiters.set(id, options.onHeld);
     target.postMessage({ type: "now", id, keeperHoldMs: options.keeperHoldMs ?? 0, tick: options.tick ?? false });
   });
+}
+
+/**
+ * Tests only: run the checkpointer's timer every `ms` (default
+ * CHECKPOINT_EVERY_MS when omitted). The timer shares the worker's
+ * data_version state with `tick` requests, so a test of that state stretches
+ * it out of the way. Messages to the worker run in order, so this takes
+ * effect before any request sent after it.
+ */
+export function setCheckpointIntervalForTests(ms?: number): void {
+  checkpointEveryMs = ms ?? CHECKPOINT_EVERY_MS;
+  open();
+  checkpointer?.postMessage({ type: "open", path: dbPath, everyMs: checkpointEveryMs });
 }
 
 /** The sessions database connection (diagnostics and tests). */
@@ -224,6 +246,7 @@ export function threadAgentName(threadId: string): string | undefined {
 /** Set or (with undefined) clear a chat's agent name; returns the one it replaced. */
 export function setThreadAgentName(threadId: string, name: string | undefined): string | undefined {
   const database = open();
+  // IMMEDIATE: it reads, then writes; see HTTP_BUSY_TIMEOUT_MS.
   return database.transaction(() => {
     const previous = threadAgentName(threadId);
     if (name === undefined)
@@ -233,7 +256,7 @@ export function setThreadAgentName(threadId: string, name: string | undefined): 
         ON CONFLICT(thread_id) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at`)
         .run(threadId, name, Date.now());
     return previous;
-  })();
+  }).immediate();
 }
 
 export function listThreadAgentNames(): Array<{ threadId: string; name: string; updatedAt: string }> {
