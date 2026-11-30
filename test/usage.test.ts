@@ -3,7 +3,7 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openUsageDb, recordUsage, syncUsage } from "../src/usage";
+import { flushUsage, openUsageDb, recordUsage, syncUsage } from "../src/usage";
 
 let root = "";
 let run = 0;
@@ -147,7 +147,7 @@ test("sync is incremental, idempotent, and waits for a complete last line", () =
   expect(costs()).toHaveLength(2);
 });
 
-test("records thread, session, durations, and token breakdown", () => {
+test("records thread, session, durations, and token breakdown", async () => {
   recordUsage(
     {
       type: "result",
@@ -180,6 +180,7 @@ test("records thread, session, durations, and token breakdown", () => {
       sessionId: "session-1",
     },
   );
+  expect(await flushUsage()).toBe(true);
   const logged = JSON.parse(readFileSync(join(process.env.PROXY_STATE_DIR!, "usage.jsonl"), "utf8"));
   expect(logged.threadId).toBe("thread-1");
   expect(openUsageDb().query("SELECT * FROM turns").get()).toMatchObject({

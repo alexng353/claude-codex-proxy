@@ -6,7 +6,7 @@ import { handleRequest } from "../src/app";
 import { closeIdleWorkers, prefixHash } from "../src/claude";
 import { saveSession } from "../src/sessions";
 import type { ResponseInputItem } from "../src/types";
-import { openUsageDb } from "../src/usage";
+import { flushUsage, openUsageDb } from "../src/usage";
 
 let directory = "";
 let oldClaudeBin: string | undefined;
@@ -268,6 +268,7 @@ test("attributes usage to the Codex thread from prompt_cache_key", async () => {
     }),
   );
   expect(response.status).toBe(200);
+  expect(await flushUsage()).toBe(true);
   const row = openUsageDb()
     .query("SELECT thread_id, session_id, input_tokens FROM turns WHERE thread_id = ?")
     .get("thread-under-test") as { thread_id: string; session_id: string; input_tokens: number };

@@ -8,6 +8,7 @@ import {
   renameSync,
   statSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -198,12 +199,23 @@ const systemPromptDir = () => join(stateDir(), "system-prompts");
  * Linux's 128 KiB limit on one argv entry. Content addressing lets concurrent
  * workers share it; rewriting through a rename refreshes its age for pruning
  * without exposing a partial file to a starting worker.
+ *
+ * A file that already exists has the same content, so only its age is
+ * refreshed: rewriting a large prompt on every launch put a write on the
+ * HTTP thread that a busy disk could stall (proxy-sync-io-stall).
  */
 export function systemPromptFile(request: ResponsesRequest): string {
   const prompt = systemPrompt(request);
   const directory = systemPromptDir();
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const path = join(directory, `${sha256(prompt)}.txt`);
+  try {
+    const now = new Date();
+    utimesSync(path, now, now);
+    return path;
+  } catch {
+    // Missing (or pruned just now): write it.
+  }
   const temporary = `${path}.${crypto.randomUUID()}.tmp`;
   writeFileSync(temporary, prompt, { mode: 0o600 });
   renameSync(temporary, path);

@@ -40,6 +40,11 @@ export function stateDir(): string {
 let db: Database | undefined;
 let dbPath = "";
 
+/** The sessions database connection (diagnostics and tests). */
+export function sessionsDb(): Database {
+  return open();
+}
+
 function open(): Database {
   const directory = stateDir();
   const path = join(directory, "sessions.sqlite");
@@ -49,6 +54,11 @@ function open(): Database {
   db = new Database(path, { create: true });
   dbPath = path;
   db.exec("PRAGMA journal_mode = WAL");
+  // No fsync per commit: these commits run on the HTTP thread, several per
+  // turn, and each fsync waited seconds under I/O pressure (proxy-sync-io-stall).
+  // In WAL mode NORMAL stays consistent after a process crash; an OS crash
+  // or power loss can drop the last commits (a resume or a pin change).
+  db.exec("PRAGMA synchronous = NORMAL");
   db.exec("PRAGMA busy_timeout = 2000");
   db.exec(`CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,

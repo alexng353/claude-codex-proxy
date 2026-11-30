@@ -43,7 +43,7 @@ export type UsageMetadata = {
   account?: string;
 };
 
-type UsageRecord = UsageMetadata & {
+export type UsageRecord = UsageMetadata & {
   timestamp: string;
   isError: boolean;
   subtype: string;
@@ -61,6 +61,12 @@ type Totals = {
   cost: number;
 };
 
+/**
+ * Record a finished turn. The record is written by the usage writer thread:
+ * the append and the SQLite commit can wait seconds on a busy disk, and on
+ * the HTTP thread that wait stalled /health and every turn (Nov 30, Forge,
+ * I/O pressure 52%). Await {@link flushUsage} to read the record back.
+ */
 export function recordUsage(result: ClaudeResult, metadata: UsageMetadata): void {
   const record: UsageRecord = {
     timestamp: new Date().toISOString(),
@@ -72,10 +78,20 @@ export function recordUsage(result: ClaudeResult, metadata: UsageMetadata): void
     durationMs: result.duration_ms,
     durationApiMs: result.duration_api_ms,
   };
+  enqueue(stateDir(), record);
+}
+
+/**
+ * Append one record to `usage.jsonl` in `directory` and import it into
+ * `usage.sqlite`. Blocking; runs on the writer thread (or inline when that
+ * thread is unavailable). `delayMs` simulates a slow disk in tests.
+ */
+export function writeUsageRecord(directory: string, record: UsageRecord, delayMs = 0): void {
+  if (delayMs > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs);
   let appended = false;
   try {
-    mkdirSync(stateDir(), { recursive: true, mode: 0o700 });
-    appendFileSync(jsonlPath(), JSON.stringify(record) + "\n", { mode: 0o600 });
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    appendFileSync(jsonlPath(directory), JSON.stringify(record) + "\n", { mode: 0o600 });
     appended = true;
   } catch (error) {
     // Telemetry must not drop a completed model response. Do not log prompt content.
@@ -85,22 +101,100 @@ export function recordUsage(result: ClaudeResult, metadata: UsageMetadata): void
     );
   }
   try {
-    if (appended) syncUsage();
-    else insertRecord(openUsageDb(), record);
+    if (appended) syncUsage(directory);
+    else insertRecord(openUsageDb(directory), record);
   } catch (error) {
     console.error("Unable to update usage database:", (error as Error).message);
   }
 }
 
-function jsonlPath(): string {
-  return join(stateDir(), "usage.jsonl");
+type Queued = { directory: string; record: UsageRecord };
+
+// Records sent to the writer and not yet confirmed, by id. Kept here so a
+// writer that dies can have them written inline instead of lost.
+const queued = new Map<number, Queued>();
+let nextId = 0;
+let writer: Worker | undefined;
+let writerFailed = false;
+let testDelayMs = 0;
+let flushWaiters: Array<() => void> = [];
+
+/** Tests only: make every usage write block this long, wherever it runs. */
+export function setUsageWriteDelayForTests(ms: number): void {
+  testDelayMs = ms;
+}
+
+function settled(id: number): void {
+  queued.delete(id);
+  if (queued.size > 0) return;
+  const waiters = flushWaiters;
+  flushWaiters = [];
+  for (const resolve of waiters) resolve();
+}
+
+function writeInline(id: number, item: Queued): void {
+  try {
+    writeUsageRecord(item.directory, item.record, testDelayMs);
+  } finally {
+    settled(id);
+  }
+}
+
+function startWriter(): Worker | undefined {
+  if (writer || writerFailed) return writer;
+  try {
+    const started = new Worker(new URL("./usage-writer.ts", import.meta.url).href);
+    started.onmessage = (event: MessageEvent<{ id: number }>) => settled(event.data.id);
+    started.onerror = (event) => {
+      console.error("Usage writer failed; writing usage inline:", (event as ErrorEvent).message);
+      writerFailed = true;
+      writer = undefined;
+      started.terminate();
+      for (const [id, item] of [...queued]) writeInline(id, item);
+    };
+    // An idle writer must not keep a finished process (or a test run) alive.
+    // Bun's Worker has unref(); the DOM Worker type does not declare it.
+    (started as Worker & { unref(): void }).unref();
+    writer = started;
+  } catch (error) {
+    console.error("Usage writer did not start; writing usage inline:", (error as Error).message);
+    writerFailed = true;
+  }
+  return writer;
+}
+
+function enqueue(directory: string, record: UsageRecord): void {
+  const id = nextId++;
+  const item = { directory, record };
+  queued.set(id, item);
+  const target = startWriter();
+  if (!target) return writeInline(id, item);
+  target.postMessage({ id, directory, record, delayMs: testDelayMs });
+}
+
+/**
+ * Resolves when every record so far is written (or `timeoutMs` passed).
+ * Returns whether all were written.
+ */
+export function flushUsage(timeoutMs = 30_000): Promise<boolean> {
+  if (queued.size === 0) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), timeoutMs);
+    flushWaiters.push(() => {
+      clearTimeout(timer);
+      resolve(true);
+    });
+  });
+}
+
+function jsonlPath(directory = stateDir()): string {
+  return join(directory, "usage.jsonl");
 }
 
 let db: Database | undefined;
 let dbPath = "";
 
-export function openUsageDb(): Database {
-  const directory = stateDir();
+export function openUsageDb(directory = stateDir()): Database {
   const path = join(directory, "usage.sqlite");
   if (db && dbPath === path) return db;
   db?.close();
@@ -199,9 +293,9 @@ export function openUsageDb(): Database {
 }
 
 /** Import JSONL rows appended since the last sync. Safe to call repeatedly. */
-export function syncUsage(): number {
-  const database = openUsageDb();
-  const path = jsonlPath();
+export function syncUsage(directory = stateDir()): number {
+  const database = openUsageDb(directory);
+  const path = jsonlPath(directory);
   if (!existsSync(path)) return 0;
   const row = database
     .query("SELECT value FROM meta WHERE key = 'jsonl_offset'")

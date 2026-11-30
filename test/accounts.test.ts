@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { markLimited, listAccounts, resetAccountState } from "../src/accounts";
 import { handleRequest } from "../src/app";
 import { closeIdleWorkers } from "../src/claude";
-import { openUsageDb, syncUsage } from "../src/usage";
+import { flushUsage, openUsageDb, syncUsage } from "../src/usage";
 
 let directory = "";
 const saved: Record<string, string | undefined> = {};
@@ -108,7 +108,8 @@ test("reports the answering account's usage in Codex rate-limit headers", async 
   expect(response.headers.get("x-codex-secondary-window-minutes")).toBe("10080");
 });
 
-test("records which account produced each turn", () => {
+test("records which account produced each turn", async () => {
+  expect(await flushUsage()).toBe(true);
   syncUsage();
   const rows = openUsageDb()
     .query("SELECT account, is_error FROM turns ORDER BY id")
