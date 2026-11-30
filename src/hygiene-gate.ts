@@ -514,7 +514,7 @@ export function reapply(request: ResponsesRequest, state: GateState): ResponsesR
 // ---- Decisions ----
 
 export type GateDecision =
-  | { action: "forward"; request: ResponsesRequest; gateUnavailable?: boolean }
+  | { action: "forward"; request: ResponsesRequest; gateUnavailable?: boolean; deliveryTicket?:string }
   | { action: "respond"; text: string };
 
 export const CHECKING_TEXT =
@@ -1366,12 +1366,17 @@ export async function gateRequest(request: ResponsesRequest, origin: GateOrigin 
 
 /** This proxy follows another machine's gate (hygiene-remote.ts). */
 async function followRemote(remote: string, request: ResponsesRequest, origin: GateOrigin): Promise<GateDecision> {
-  const decision = await remoteGateRequest(remote, request);
+  const decision = await remoteGateRequest(remote, request, origin.deferOutageDelivery);
   if (decision) {
     if (decision.action === "forward") {
       // The authority itself may have failed to read its gate state.
       if (decision.gateUnavailable)
-        return forward(deliverForOutage(request, deps.now(), !origin.deferOutageDelivery), true);
+        return {
+          action: "forward",
+          request: deliverForOutage(origin.deferOutageDelivery ? decision.request : request, deps.now(), !origin.deferOutageDelivery),
+          gateUnavailable: true,
+          deliveryTicket: decision.deliveryTicket,
+        };
       return forward(preserveDelivered(request, decision.request));
     }
     const state = await fetchRemoteState(remote, 2000);

@@ -7,10 +7,19 @@ import { runClaude } from "./claude";
 import { noteBlockedTasks } from "./blocked-tasks";
 import { API_PREFIX, handleHygieneApi } from "./hygiene-api";
 import { gateRequest, handleHygieneRoute } from "./hygiene-gate";
-import { GATE_ONLY_HEADER, HOP_HEADER, MACHINE_HEADER, loopResponse, remoteGate } from "./hygiene-remote";
+import {
+  DEFER_HEADER,
+  issueOutageTicket,
+  receiveOutageTicket,
+  GATE_ONLY_HEADER,
+  HOP_HEADER,
+  MACHINE_HEADER,
+  loopResponse,
+  remoteGate,
+} from "./hygiene-remote";
 import { PerpetualWaitAborted, perpetualStatus, preparePerpetualWaiting } from "./perpetual";
 import { healthInfo } from "./handoff";
-import { handlePinsRoute } from "./pins";
+import { refuseNonlocal, handlePinsRoute } from "./pins";
 import { preparePlateActivity } from "./plate-activity";
 import { validateRequest } from "./request";
 import { responseObject, streamResponse } from "./responses";
@@ -72,7 +81,7 @@ const syntheticOutput = (text: string): ProxyOutput => ({
  * The router's question for GPT turns: forward (possibly rewritten) or answer
  * with this response object. Claude turns are gated inside /v1/responses.
  */
-async function hygieneGateEndpoint(request: Request): Promise<Response> {
+async function hygieneGateEndpoint(request: Request, deferred = false): Promise<Response> {
   // A follower asking a follower: the remotes point at each other.
   if (request.headers.has(HOP_HEADER) && remoteGate()) return loopResponse();
   let body: ResponsesRequest;
@@ -83,7 +92,16 @@ async function hygieneGateEndpoint(request: Request): Promise<Response> {
   }
   // A follower proxy names its machine (validated where the hold is stored).
   const machine = request.headers.has(HOP_HEADER) ? request.headers.get(MACHINE_HEADER) ?? undefined : undefined;
-  const decision = await gateRequest(body, { machine });
+
+  if (
+    deferred &&
+    (!process.env.PROXY_API_KEY ||
+      !request.headers.has(HOP_HEADER) ||
+      !request.headers.has(GATE_ONLY_HEADER) ||
+      !authorized(request))
+  )
+    return error("Authenticated gate-only hop required", 403);
+  const decision = await gateRequest(body, { machine, deferOutageDelivery: deferred });
   // Another proxy following this gate asks for the decision alone; it preloads its own skills
   // and keeps its own copy of the request when nothing changed.
   if (request.headers.has(GATE_ONLY_HEADER))
@@ -94,6 +112,7 @@ async function hygieneGateEndpoint(request: Request): Promise<Response> {
             action: "forward",
             ...(decision.request === body ? {} : { request: decision.request }),
             ...(decision.gateUnavailable ? { gateUnavailable: true } : {}),
+            ...(decision.gateUnavailable && deferred ? { deliveryTicket: issueOutageTicket(decision.request) } : {}),
           },
     );
   if (decision.action === "respond")
@@ -120,9 +139,8 @@ export async function handleRequest(request: Request, peer?: string): Promise<Re
   const hygieneApi = await handleHygieneApi(request, url);
   if (hygieneApi) return hygieneApi;
   if (forwarded) return error(`Only ${API_PREFIX} is reachable from outside this machine`, 403);
-  // Local only (forwarded requests were refused above). It checks Origin, Host and
-  // its own token, accepting PROXY_API_KEY too, so it runs before the shared key check.
   if (url.pathname.startsWith("/native/v1/")) return handleNativeRoute(request, url, peer);
+  // Pins also accept their private token and validate the local HTTP envelope.
   const pins = await handlePinsRoute(request, url, peer);
   if (pins) return pins;
   const agentNames = await handleAgentNamesRoute(request, url, peer);
@@ -130,6 +148,30 @@ export async function handleRequest(request: Request, peer?: string): Promise<Re
   const prediction = await handlePredictionRoute(request, url, peer);
   if (prediction) return prediction;
   if (!authorized(request)) return error("Invalid API key", 401);
+  if (["/hygiene/native-delivery", "/hygiene/native-gate"].includes(url.pathname)) {
+    if (process.env.PROXY_NATIVE_ENGINE !== "1") return error("Not found", 404);
+    const refusal = refuseNonlocal(request, url, peer, "Native hygiene authority");
+    if (refusal) return refusal;
+    if (!process.env.PROXY_API_KEY || !request.headers.has(HOP_HEADER) || remoteGate())
+      return error("Authenticated authority hop required", 403);
+
+    if (request.method !== "POST") return error("Method not allowed", 405);
+    if (url.pathname === "/hygiene/native-gate") {
+      if (request.headers.get(DEFER_HEADER) !== "1") return error("Delivery mode required", 400);
+      return hygieneGateEndpoint(request, true);
+    }
+    const body = await request.json().catch(() => null);
+    if (
+      typeof body?.ticket !== "string" ||
+      body.ticket.length !== 36 ||
+      !Array.isArray(body.keys) ||
+      !body.keys.every((k: unknown) => typeof k === "string")
+    )
+      return error("Invalid delivery ticket", 400);
+    return receiveOutageTicket(body.ticket, body.keys)
+      ? json({ ok: true })
+      : error("Unknown delivery ticket", 404);
+  }
   if (url.pathname === "/accounts" && request.method === "GET")
     return json({ accounts: accountStatus() });
   if (url.pathname.startsWith("/perpetual/") && request.method === "GET") {

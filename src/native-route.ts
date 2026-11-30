@@ -81,7 +81,7 @@ export async function handleNativeRoute(request: Request, url: URL, peer?: strin
     try {
       return url.pathname.endsWith("/prepare")
         ? await prepare(body.thread, body.dispatch, body.request)
-        : finish(body.thread, body.dispatch, body.lease, body.outcome);
+        : await finish(body.thread, body.dispatch, body.lease, body.outcome);
     } catch {
       return reply({ error: "Native turn could not be processed" }, 503);
     }

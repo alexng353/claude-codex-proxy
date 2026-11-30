@@ -17,11 +17,13 @@ import { imageMarker, isWithheld, partsOf, type GateState } from "./hygiene";
 import type { GateDecision } from "./hygiene-gate";
 import { decodeDataUrl, sha256 } from "./hygiene-proof";
 import { tryLock, unlock, withLock } from "./filelock";
+import { issueTicket, acknowledgeTicket } from "./native-delivery";
 import { localMachine } from "./hygiene-wake";
 import { stateDir } from "./sessions";
 import type { ResponseInputItem, ResponsesRequest } from "./types";
 
 /** Asks /hygiene/gate for the decision only, without the skill preload. */
+export const DEFER_HEADER = "x-hygiene-defer-delivery";
 export const GATE_ONLY_HEADER = "x-hygiene-gate-only";
 /** Marks a request one proxy sent another, so a proxy pointed at a follower fails instead of looping. */
 export const HOP_HEADER = "x-hygiene-gate-hop";
@@ -58,27 +60,62 @@ function authorityHeaders(): Record<string, string> {
  * The authority's decision for one Responses request, or null when it can't be
  * reached, including a timeout: an unknown decision must not block delivery.
  */
-export async function remoteGateRequest(base: string, request: ResponsesRequest): Promise<GateDecision | null> {
+export async function remoteGateRequest(
+  base: string,
+  request: ResponsesRequest,
+  deferDelivery = false,
+): Promise<GateDecision | null> {
   try {
-    const reply = await fetch(`${base}/hygiene/gate`, {
+    if (deferDelivery && !process.env.PROXY_API_KEY)
+      return {
+        action: "respond",
+        text: "Native photo delivery requires an authenticated hygiene authority.",
+      };
+    // A separate route prevents an older authority from silently ignoring deferral.
+    const reply = await fetch(base + (deferDelivery ? "/hygiene/native-gate" : "/hygiene/gate"), {
+      redirect: "error",
       method: "POST",
-      headers: { "content-type": "application/json", [GATE_ONLY_HEADER]: "1", [MACHINE_HEADER]: localMachine(), ...authorityHeaders() },
+      headers: {
+        "content-type": "application/json",
+        [GATE_ONLY_HEADER]: "1",
+        ...(deferDelivery ? { [DEFER_HEADER]: "1" } : {}),
+        [MACHINE_HEADER]: localMachine(),
+        ...authorityHeaders(),
+      },
       body: JSON.stringify(request),
       signal: AbortSignal.timeout(DECISION_TIMEOUT_MS),
     });
+    if (deferDelivery && [401, 403, 404, 405].includes(reply.status))
+      return {
+        action: "respond",
+        text: "Hygiene authority does not support authenticated deferred delivery.",
+      };
     if (!reply.ok) throw new Error(`answered ${reply.status}`);
-    const body = (await reply.json()) as { action?: string; text?: unknown; request?: unknown; gateUnavailable?: unknown };
-    if (body.action === "respond" && typeof body.text === "string") return { action: "respond", text: body.text };
+    const body = (await reply.json()) as {
+      action?: string;
+      text?: unknown;
+      request?: unknown;
+      gateUnavailable?: unknown;
+      deliveryTicket?: unknown;
+    };
+    if (body.action === "respond" && typeof body.text === "string")
+      return { action: "respond", text: body.text };
     // No request back means the authority left it unchanged.
     if (body.action === "forward")
-      return { action: "forward", request: (body.request as ResponsesRequest | undefined) ?? request, ...(body.gateUnavailable === true ? { gateUnavailable: true } : {}) };
+      return {
+        action: "forward",
+        request: (body.request as ResponsesRequest | undefined) ?? request,
+        ...(body.gateUnavailable === true ? { gateUnavailable: true } : {}),
+        ...(deferDelivery && typeof body.deliveryTicket === "string"
+          ? { deliveryTicket: body.deliveryTicket }
+          : {}),
+      };
     throw new Error("unexpected answer");
   } catch (error) {
     console.error("hygiene-gate: remote gate unavailable:", (error as Error).message);
     return null;
   }
 }
-
 /**
  * The same request, sent to the authority: method, path, query, body and the
  * caller's bearer token (Cairn's API checks it there). Never proxy-hop headers:
@@ -276,11 +313,12 @@ export function deliverForOutage(request: ResponsesRequest, now = Date.now(), de
   });
   return { ...request, input: request.input.map((item) => {
     if (item?.role !== "user" || !Array.isArray(item?.content)) return item;
-    const content = partsOf(item).flatMap((part) => {
+    const content = partsOf(item).flatMap((part, index, parts) => {
       if (part.type !== "input_image" || typeof part.image_url !== "string") return [part];
       const key = imageKey(part.image_url);
       if (store.withheld[key] && !store.keys.has(key))
         return [{ type: "input_text", text: store.withheld[key] }];
+      if (!delivered && parts[index + 1]?.text === UNCHECKED_MARKER) return [part];
       return [part, { type: "input_text", text: UNCHECKED_MARKER }];
     });
     return { ...item, content };
@@ -288,20 +326,51 @@ export function deliverForOutage(request: ResponsesRequest, now = Date.now(), de
 }
 
 /** Delivery is acknowledged separately from preparing a native CLI launch. */
-export function acknowledgeOutageDelivery(request: ResponsesRequest): void {
-  if (!Array.isArray(request.input)) return;
+export function outageKeys(request: ResponsesRequest): string[] {
+  if (!Array.isArray(request.input)) return [];
   const keys: string[] = [];
   for (const item of request.input) {
     if (item?.role !== "user") continue;
     const parts = partsOf(item);
     parts.forEach((part, index) => {
-      if (part.type === "input_image" && typeof part.image_url === "string" && parts[index + 1]?.text === UNCHECKED_MARKER)
+      if (
+        part.type === "input_image" &&
+        typeof part.image_url === "string" &&
+        parts[index + 1]?.text === UNCHECKED_MARKER
+      )
         keys.push(imageKey(part.image_url));
     });
   }
-  if (keys.length) updateStore(uncheckedPath(), store => { for (const key of keys) store.keys.add(key); });
+  return keys;
 }
-
+export function markOutageKeys(keys: string[]) {
+  if (keys.length)
+    updateStore(uncheckedPath(), (store) => {
+      for (const key of keys) store.keys.add(key);
+    });
+}
+export function issueOutageTicket(request: ResponsesRequest) {
+  return issueTicket(outageKeys(request));
+}
+export function receiveOutageTicket(ticket: string, keys: string[]) {
+  return acknowledgeTicket(ticket, new Set(keys), markOutageKeys);
+}
+export async function sendOutageTicket(base: string, ticket: string, keys: string[]): Promise<boolean> {
+  if (base !== remoteGate() || !process.env.PROXY_API_KEY) return false;
+  try {
+    const response = await fetch(`${base}/hygiene/native-delivery`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...authorityHeaders() },
+      body: JSON.stringify({ ticket, keys }),
+      redirect: "error",
+      signal: AbortSignal.timeout(3000),
+    });
+    await response.body?.cancel();
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
 /** Cache actual verdicts for outages; restore only photos already delivered here. */
 export function preserveDelivered(original: ResponsesRequest, rewritten: ResponsesRequest): ResponsesRequest {
   if (!Array.isArray(original.input) || !Array.isArray(rewritten.input)) return rewritten;
@@ -401,9 +470,23 @@ export function retryUnchecked(base: string, path = uncheckedPath(), now = Date.
 /** Retry even when no new chat arrives; restart reloads the durable queue. */
 export function startPhotoRetries(base: string): () => Promise<void> {
   const path = uncheckedPath();
-  const tick = () => { void retryUnchecked(base, path); };
+  let receipts: Promise<void> | undefined;
+  const tick = () => {
+    void retryUnchecked(base, path);
+    if (process.env.PROXY_NATIVE_ENGINE === "1" && !receipts)
+      receipts = import("./native-turns")
+        .then((m) => m.retryNativeReceipts(base))
+        .catch(() => console.error("Native delivery acknowledgement pending"))
+        .finally(() => {
+          receipts = undefined;
+        });
+  };
   tick();
   const timer = setInterval(tick, 30_000);
   timer.unref();
-  return async () => { clearInterval(timer); await retries.get(path); };
+  return async () => {
+    clearInterval(timer);
+    await retries.get(path);
+    await receipts;
+  };
 }
