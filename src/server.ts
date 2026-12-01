@@ -3,6 +3,7 @@ import { startWeightWorker } from "./weight-worker";
 import { startAuthWarnings } from "./auth-health";
 import { handleRequest } from "./app";
 import { drainBlockedTasks } from "./blocked-tasks";
+import { startCodexCapHeartbeat } from "./codex-cap";
 import { remoteGate, startPhotoRetries } from "./hygiene-remote";
 import { startGymPolling, startPhoneWakes, startWakeRetries } from "./hygiene-gate";
 import { pinsToken } from "./pins";
@@ -59,6 +60,8 @@ const stopPhoneWakes = startPhoneWakes();
 const stopWeights = startWeightWorker();
 // Runtime Intl vs the system zone database for Vancouver: logs, pages once (zone-check.ts).
 const stopZoneCheck = startZoneCheck();
+// Codex weekly %, agent Codex spawns and their refusals, one line per 10 min (codex-cap.ts).
+const stopCodexCapHeartbeat = startCodexCapHeartbeat();
 
 /**
  * Hand over (alex-0230): stop accepting, start no new work (the usage probe, idle
@@ -78,6 +81,7 @@ async function drain(signal: string): Promise<void> {
   const gymDone = stopGym();
   const phoneWakesDone = stopPhoneWakes();
   stopZoneCheck();
+  stopCodexCapHeartbeat();
   let weightsDone = false;
   void stopWeights().finally(() => (weightsDone = true));
   closeIdleWorkers();

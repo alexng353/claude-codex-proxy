@@ -54,6 +54,7 @@ import {
   type SessionKey,
 } from "./sessions";
 import { markThreadInFlight } from "./in-flight";
+import { codexSpawnCorrection, noteAgentCodexStarts } from "./codex-cap";
 import { NativeToolGuard, newNudgeState, noteThirdPerson, type NudgeState } from "./native-tools";
 import { recordForkSource, retireForkSourcesOf } from "./prediction-fork";
 import {
@@ -1106,12 +1107,16 @@ async function runClaudeTurn(
     const unknown = output.tool_calls
       .map((call) => call.name)
       .filter((name) => !allowedTools.has(name));
-    if (unknown.length === 0) return undefined;
-    return {
-      message: `<tool_error>\nNo tool calls were executed. Unknown tool name(s): ${unknown.join(", ")}. Use only exact names from <available_tools> or tools loaded by tool search, formatted namespace.name for namespaced tools. Reply again with the corrected text and tool_calls.\n</tool_error>`,
-      failure: `Claude CLI requested unavailable tool: ${unknown[0]}`,
-    };
+    if (unknown.length > 0)
+      return {
+        message: `<tool_error>\nNo tool calls were executed. Unknown tool name(s): ${unknown.join(", ")}. Use only exact names from <available_tools> or tools loaded by tool search, formatted namespace.name for namespaced tools. Reply again with the corrected text and tool_calls.\n</tool_error>`,
+        failure: `Claude CLI requested unavailable tool: ${unknown[0]}`,
+      };
+    // A gpt/codex spawn_agent while Codex weekly is at or over its cap is answered
+    // here, never sent to Codex (codex-cap.ts).
+    return codexSpawnCorrection(request, output.tool_calls, turn.threadId);
   }, native);
+  noteAgentCodexStarts(request, structured.tool_calls, turn.threadId);
   // Measured only (a blocking check is a follow-up): the text goes out unchanged.
   noteThirdPerson(structured.text, worker.sessionId);
 
@@ -1150,14 +1155,14 @@ async function corrected(
   worker: ClaudeWorker,
   turn: TurnContext,
   structured: StructuredOutput,
-  check: (output: StructuredOutput) => Correction | undefined,
+  check: (output: StructuredOutput) => Correction | undefined | Promise<Correction | undefined>,
   native?: NativeToolGuard,
 ): Promise<StructuredOutput> {
   try {
     let retries = 0;
     for (let attempt = 2; ; attempt++) {
       const nudge = native?.check(worker.nativeToolUses, structured.tool_calls);
-      const correction = nudge === undefined ? check(structured) : undefined;
+      const correction = nudge === undefined ? await check(structured) : undefined;
       if (nudge === undefined && !correction) return structured;
       if (correction && retries++ >= MAX_CORRECTIONS) throw new Error(correction.failure);
       const result = await worker.run(
