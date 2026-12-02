@@ -36,10 +36,10 @@ for (const items of [undefined, ["shower", "night-teeth", "gym/fixture", "penanc
   });
   test(`shield note names the current locking slot and skip endpoint (${label})`, () => {
     const note = noteText(shield, "http://gate");
-    expect(note).toContain("GET /hygiene/status");
-    expect(note).toContain("POST /hygiene/skip");
+    expect(note).toContain("GET http://gate/hygiene/status");
+    expect(note).toContain("POST http://gate/hygiene/skip");
     expect(note).toContain('"target":"<that slot>"');
-    expect(note).toContain("each item still locking");
+    expect(note).toContain("If you judge an item still locking excused");
   });
   test(`shield note gives no ineffective skip advice (${label})`, () => {
     const note = noteText(shield, "http://gate");
@@ -50,3 +50,17 @@ for (const items of [undefined, ["shower", "night-teeth", "gym/fixture", "penanc
     expect(note).not.toContain("retires that penance");
   });
 }
+
+test("shield note routes penance slots to their own ruling revision, never skip", () => {
+  const note = noteText(debt({
+    id: "2026-11-09-shield-1",
+    itemsComplete: false,
+    items: ["shower", "penance/2026-11-08-1"],
+  }), "http://gate");
+  expect(note).toContain('A penance slot (penance/<debt id>) cannot be skipped');
+  expect(note).toContain('POST http://gate/hygiene/debt/<debt id>/revise {"verdict":"justified","reason":"<why>"}');
+  expect(note).toContain("when Alex sends its accepted penance photo");
+  expect(note).toContain("still unpaid and in penance status");
+  expect(note).toContain("within 12 h of that penance's ruling");
+  expect(note).toContain("for a non-penance slot only, POST http://gate/hygiene/skip");
+});
