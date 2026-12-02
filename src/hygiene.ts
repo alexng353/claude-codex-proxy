@@ -688,17 +688,11 @@ function slotDone(state: GateState, target: string, now: number): boolean {
   return !!state.filled[target];
 }
 
-function slotAlreadySkipped(state: GateState, target: string): boolean {
-  if (target.startsWith("gym/")) return !!state.gym?.plans.find((p) => `gym/${p.id}` === target)?.skipped;
-  return !!state.skips?.some((s) => `${s.day}/${s.item}` === target);
-}
-
 function shieldWhy(state: GateState, debt: Debt, item: string, now: number): NotSkippedWhy {
   const rule = `debt ${debt.id} is an Emergency-tap (shield) debt: its items were inferred when the tap was reported, so a ruling skips none of them`;
   const target = coveredSlot(debt, item);
   const lookUp = `if ${item} still locks, GET /hygiene/status names its slot; POST /hygiene/skip {"target":"<that slot>","by":"<who>","reason":"<why>"} excuses it`;
   if (!target) return { reason: "shield-debt", detail: `${rule}. It couldn't name a slot for ${item}; ${lookUp}.` };
-  if (slotAlreadySkipped(state, target)) return { reason: "shield-debt", detail: `${rule}. ${target} is already skipped.` };
   // The item key has no day, and it may come from the report rather than the tap (a report after
   // local midnight), so the tap-day slot is offered only when it is the one locking now. Never
   // another outstanding slot with the same key: a later ruling would point at a day the tap never touched.

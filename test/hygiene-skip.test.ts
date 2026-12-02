@@ -280,6 +280,26 @@ describe("notSkippedWhy", () => {
     }
   });
 
+  // Round 2 review: an earlier day's skip of the tap-day slot must not hide the slot that locks
+  // now. Tap 23:30 Nov 9 with 2026-11-08/shower skipped, report after midnight, 2026-11-09/shower locks.
+  test("a shield tap-day slot skipped earlier doesn't hide the slot locking now", async () => {
+    const state = read();
+    delete state.filled["2026-11-09/shower"];
+    delete state.filled["2026-11-08/shower"];
+    state.skips = [{ day: "2026-11-08", item: "shower", at: iso(zonedTime("2026-11-08", 12 * 60)), by: "Bubble", reason: "travel" }];
+    state.debts.push({ id: "2026-11-09-shield-1", at: iso(zonedTime("2026-11-09", 23 * 60 + 30)), skipped: ["at report: shower photo"], items: ["shower"], itemsComplete: false, status: "open" } as any);
+    writeFileSync(path(), JSON.stringify(state));
+    resetGateCache();
+    const r = await call("debt/2026-11-09-shield-1/resolve", { verdict: "justified", reason: "flight", skip: ["shower"] });
+    expect(r.status).toBe(200);
+    const why = r.body.notSkippedWhy.shower;
+    expect(why.reason).toBe("shield-debt");
+    expect(why.skipTarget).toBeUndefined();
+    expect(why.detail).not.toContain("already skipped");
+    expect(why.detail).toContain("/hygiene/status");
+    expect(due()).toContain("2026-11-09/shower");
+  });
+
   test("a skip that fails says skip-failed with the error", async () => {
     const state = read();
     state.debts[0].items = ["gym/no-such-plan"];
