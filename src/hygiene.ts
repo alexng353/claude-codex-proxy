@@ -1858,6 +1858,7 @@ export function noteText(debt: Debt, baseUrl: string): string {
   const at = Date.parse(debt.at);
   const endpoint = `${baseUrl}/hygiene/debt/${debt.id}/resolve`;
   const phoneBypass = debt.bedtime || debt.kind === "adult-filter";
+  const shield = !phoneBypass && debt.source !== "move" && debt.itemsComplete === false;
   const penances = penanceChoice(debt, true);
   const what =
     debt.kind === "adult-filter"
@@ -1866,6 +1867,8 @@ export function noteText(debt: Debt, baseUrl: string): string {
       ? `At ${clockLabel(at)} on ${dayLabel(localTime(at).day)} Alex unlocked his phone at bedtime.`
       : debt.source === "move"
       ? `Alex had moved a photo with MOVE/LATER and did not send it by ${clockLabel(at)} on ${dayLabel(localTime(at).day)}, which counts as a skip: ${debt.skipped.join(", ")}.`
+      : shield
+      ? `At ${clockLabel(at)} on ${dayLabel(localTime(at).day)} Alex used an Emergency tap on his phone shield.`
       : `At ${clockLabel(at)} on ${dayLabel(localTime(at).day)} Alex replied BYPASS to skip: ${debt.skipped.join(", ")}.`;
   return [
     `<${NOTE_TAG}>`,
@@ -1877,7 +1880,7 @@ export function noteText(debt: Debt, baseUrl: string): string {
     `- unjustified: curl -s -X POST ${endpoint} -H 'content-type: application/json' -d '{"verdict":"unjustified","reason":"<one line>","penance":"<a short, safe, doable photo task, e.g. photo of you on a walk outside>"}'`,
     phoneBypass ? `Use reasonClass:"other" for this phone bypass. This debt covers no hygiene item, so do not supply item, fixRef or gate_fault. Report a phone shield fault separately.` : `Use reasonClass:"gate_fault" for a broken gate, or "other" otherwise. A justified gate_fault requires item (one of the bypassed item keys: ${(debt.items ?? []).join(", ") || "legacy debt: identify the faulty item"}) and fixRef: {"kind":"q","id":"<existing open queue item>"} or {"kind":"chat","id":"<chat UUID with an open task-ledger record>","eta":"<future ISO time with offset>","task":<ledger record number if the chat has multiple open tasks>}. Create or identify the repair first; do not merely repeat a gate-fault justification. A second fault for the same item within 24 h suspends it until the repair closes.`,
     "An unjustified ruling locks the gate until Alex sends the penance photo.",
-    phoneBypass ? "A justified phone bypass ruling excuses no hygiene requirement." : `A justified ruling also excuses the gym plans the bypass covered: they never lock again, so judge the session too. Excuse it for a sound reason not to train (sick, injured, an emergency); if the bypass was needed but the session should still be made up, add "skip":false. Bypassed photos stay due later today unless you add "skip":true (every bypassed item) or a list of item keys. A gate_fault ruling excuses only its faulty item by default.`,
+    phoneBypass ? "A justified phone bypass ruling excuses no hygiene requirement." : shield ? `A ruling skips nothing for this Emergency-tap debt: its items were inferred when the tap was reported. To excuse each item still locking, GET /hygiene/status names its slot; POST /hygiene/skip {"target":"<that slot>","by":"<who>","reason":"<why>"} excuses it.` : `A justified ruling also excuses the gym plans the bypass covered: they never lock again, so judge the session too. Excuse it for a sound reason not to train (sick, injured, an emergency); if the bypass was needed but the session should still be made up, add "skip":false. Bypassed photos stay due later today unless you add "skip":true (every bypassed item) or a list of item keys. A gate_fault ruling excuses only its faulty item by default.`,
     ...(penances.length
       ? [
           `This bypass covered ${penances.join(", ")}: each is the unpaid penance of debt ${penances.map((p) => p.slice("penance/".length)).join(", ")}. A justified ruling with "skip":true (or a list naming it) retires that penance too; without skip it stays due and locks again when the bypass ends.`,

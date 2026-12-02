@@ -1,0 +1,72 @@
+// Bun Snapshot v1, https://bun.sh/docs/test/snapshots
+
+exports[`BYPASS note stays byte-identical 1`] = `
+"<hygiene-gate-note>
+Supplied automatically by Alex's hygiene gate; Alex did not type this.
+At 06:00 on Nov 9 Alex replied BYPASS to skip: morning teeth photo.
+Ask him briefly why the bypass was necessary and judge the answer honestly. Keep helping with his request meanwhile.
+Once he answers, record your ruling with exactly one call:
+- justified: curl -s -X POST http://gate/hygiene/debt/2026-11-09-1/resolve -H 'content-type: application/json' -d '{"verdict":"justified","reason":"<one line>"}'
+- unjustified: curl -s -X POST http://gate/hygiene/debt/2026-11-09-1/resolve -H 'content-type: application/json' -d '{"verdict":"unjustified","reason":"<one line>","penance":"<a short, safe, doable photo task, e.g. photo of you on a walk outside>"}'
+Use reasonClass:"gate_fault" for a broken gate, or "other" otherwise. A justified gate_fault requires item (one of the bypassed item keys: morning-teeth) and fixRef: {"kind":"q","id":"<existing open queue item>"} or {"kind":"chat","id":"<chat UUID with an open task-ledger record>","eta":"<future ISO time with offset>","task":<ledger record number if the chat has multiple open tasks>}. Create or identify the repair first; do not merely repeat a gate-fault justification. A second fault for the same item within 24 h suspends it until the repair closes.
+An unjustified ruling locks the gate until Alex sends the penance photo.
+A justified ruling also excuses the gym plans the bypass covered: they never lock again, so judge the session too. Excuse it for a sound reason not to train (sick, injured, an emergency); if the bypass was needed but the session should still be made up, add "skip":false. Bypassed photos stay due later today unless you add "skip":true (every bypassed item) or a list of item keys. A gate_fault ruling excuses only its faulty item by default.
+</hygiene-gate-note>"
+`;
+
+exports[`move note stays byte-identical 1`] = `
+"<hygiene-gate-note>
+Supplied automatically by Alex's hygiene gate; Alex did not type this.
+Alex had moved a photo with MOVE/LATER and did not send it by 06:00 on Nov 9, which counts as a skip: morning teeth photo.
+Ask him briefly why the skip was necessary and judge the answer honestly. Keep helping with his request meanwhile.
+Once he answers, record your ruling with exactly one call:
+- justified: curl -s -X POST http://gate/hygiene/debt/2026-11-09-1/resolve -H 'content-type: application/json' -d '{"verdict":"justified","reason":"<one line>"}'
+- unjustified: curl -s -X POST http://gate/hygiene/debt/2026-11-09-1/resolve -H 'content-type: application/json' -d '{"verdict":"unjustified","reason":"<one line>","penance":"<a short, safe, doable photo task, e.g. photo of you on a walk outside>"}'
+Use reasonClass:"gate_fault" for a broken gate, or "other" otherwise. A justified gate_fault requires item (one of the bypassed item keys: morning-teeth) and fixRef: {"kind":"q","id":"<existing open queue item>"} or {"kind":"chat","id":"<chat UUID with an open task-ledger record>","eta":"<future ISO time with offset>","task":<ledger record number if the chat has multiple open tasks>}. Create or identify the repair first; do not merely repeat a gate-fault justification. A second fault for the same item within 24 h suspends it until the repair closes.
+An unjustified ruling locks the gate until Alex sends the penance photo.
+A justified ruling also excuses the gym plans the bypass covered: they never lock again, so judge the session too. Excuse it for a sound reason not to train (sick, injured, an emergency); if the bypass was needed but the session should still be made up, add "skip":false. Bypassed photos stay due later today unless you add "skip":true (every bypassed item) or a list of item keys. A gate_fault ruling excuses only its faulty item by default.
+</hygiene-gate-note>"
+`;
+
+exports[`bedtime note stays byte-identical 1`] = `
+"<hygiene-gate-note>
+Supplied automatically by Alex's hygiene gate; Alex did not type this.
+At 06:00 on Nov 9 Alex unlocked his phone at bedtime.
+Ask him briefly why the bypass was necessary and judge the answer honestly. Keep helping with his request meanwhile.
+Once he answers, record your ruling with exactly one call:
+- justified: curl -s -X POST http://gate/hygiene/debt/2026-11-09-1/resolve -H 'content-type: application/json' -d '{"verdict":"justified","reason":"<one line>"}'
+- unjustified: curl -s -X POST http://gate/hygiene/debt/2026-11-09-1/resolve -H 'content-type: application/json' -d '{"verdict":"unjustified","reason":"<one line>","penance":"<a short, safe, doable photo task, e.g. photo of you on a walk outside>"}'
+Use reasonClass:"other" for this phone bypass. This debt covers no hygiene item, so do not supply item, fixRef or gate_fault. Report a phone shield fault separately.
+An unjustified ruling locks the gate until Alex sends the penance photo.
+A justified phone bypass ruling excuses no hygiene requirement.
+</hygiene-gate-note>"
+`;
+
+exports[`phone filter note stays byte-identical 1`] = `
+"<hygiene-gate-note>
+Supplied automatically by Alex's hygiene gate; Alex did not type this.
+At 06:00 on Nov 9 Alex used a 15-minute phone filter bypass.
+Ask him briefly why the bypass was necessary and judge the answer honestly. Keep helping with his request meanwhile.
+Once he answers, record your ruling with exactly one call:
+- justified: curl -s -X POST http://gate/hygiene/debt/2026-11-09-1/resolve -H 'content-type: application/json' -d '{"verdict":"justified","reason":"<one line>"}'
+- unjustified: curl -s -X POST http://gate/hygiene/debt/2026-11-09-1/resolve -H 'content-type: application/json' -d '{"verdict":"unjustified","reason":"<one line>","penance":"<a short, safe, doable photo task, e.g. photo of you on a walk outside>"}'
+Use reasonClass:"other" for this phone bypass. This debt covers no hygiene item, so do not supply item, fixRef or gate_fault. Report a phone shield fault separately.
+An unjustified ruling locks the gate until Alex sends the penance photo.
+A justified phone bypass ruling excuses no hygiene requirement.
+</hygiene-gate-note>"
+`;
+
+exports[`BYPASS over penance note stays byte-identical 1`] = `
+"<hygiene-gate-note>
+Supplied automatically by Alex's hygiene gate; Alex did not type this.
+At 06:00 on Nov 9 Alex replied BYPASS to skip: penance photo.
+Ask him briefly why the bypass was necessary and judge the answer honestly. Keep helping with his request meanwhile.
+Once he answers, record your ruling with exactly one call:
+- justified: curl -s -X POST http://gate/hygiene/debt/2026-11-09-1/resolve -H 'content-type: application/json' -d '{"verdict":"justified","reason":"<one line>"}'
+- unjustified: curl -s -X POST http://gate/hygiene/debt/2026-11-09-1/resolve -H 'content-type: application/json' -d '{"verdict":"unjustified","reason":"<one line>","penance":"<a short, safe, doable photo task, e.g. photo of you on a walk outside>"}'
+Use reasonClass:"gate_fault" for a broken gate, or "other" otherwise. A justified gate_fault requires item (one of the bypassed item keys: penance/2026-11-08-1) and fixRef: {"kind":"q","id":"<existing open queue item>"} or {"kind":"chat","id":"<chat UUID with an open task-ledger record>","eta":"<future ISO time with offset>","task":<ledger record number if the chat has multiple open tasks>}. Create or identify the repair first; do not merely repeat a gate-fault justification. A second fault for the same item within 24 h suspends it until the repair closes.
+An unjustified ruling locks the gate until Alex sends the penance photo.
+A justified ruling also excuses the gym plans the bypass covered: they never lock again, so judge the session too. Excuse it for a sound reason not to train (sick, injured, an emergency); if the bypass was needed but the session should still be made up, add "skip":false. Bypassed photos stay due later today unless you add "skip":true (every bypassed item) or a list of item keys. A gate_fault ruling excuses only its faulty item by default.
+This bypass covered penance/2026-11-08-1: each is the unpaid penance of debt 2026-11-08-1. A justified ruling with "skip":true (or a list naming it) retires that penance too; without skip it stays due and locks again when the bypass ends.
+</hygiene-gate-note>"
+`;
