@@ -696,12 +696,17 @@ function slotAlreadySkipped(state: GateState, target: string): boolean {
 function shieldWhy(state: GateState, debt: Debt, item: string, now: number): NotSkippedWhy {
   const rule = `debt ${debt.id} is an Emergency-tap (shield) debt: its items were inferred when the tap was reported, so a ruling skips none of them`;
   const target = coveredSlot(debt, item);
-  if (!target) return { reason: "shield-debt", detail: `${rule}. To excuse ${item}, POST /hygiene/skip {target, by, reason} with the slot you mean.` };
-  if (slotDone(state, target, now)) return { reason: "shield-debt", detail: `${rule}. ${target} is already done; nothing to skip.` };
+  const lookUp = `if ${item} still locks, GET /hygiene/status names its slot; POST /hygiene/skip {"target":"<that slot>","by":"<who>","reason":"<why>"} excuses it`;
+  if (!target) return { reason: "shield-debt", detail: `${rule}. It couldn't name a slot for ${item}; ${lookUp}.` };
   if (slotAlreadySkipped(state, target)) return { reason: "shield-debt", detail: `${rule}. ${target} is already skipped.` };
+  // The item key has no day, and it may come from the report rather than the tap (a report after
+  // local midnight), so the tap-day slot is offered only when it is the one locking now. Never
+  // another outstanding slot with the same key: a later ruling would point at a day the tap never touched.
+  if (!outstanding(state, now).some((r) => r.slot === target))
+    return { reason: "shield-debt", detail: `${rule}. ${target} (the slot this item names at the tap) doesn't lock now; ${lookUp}.` };
   return {
     reason: "shield-debt",
-    detail: `${rule}. To excuse it, POST /hygiene/skip {"target":"${target}","by","reason"}.`,
+    detail: `${rule}. ${target} locks now; to excuse it, POST /hygiene/skip {"target":"${target}","by":"<who>","reason":"<why>"}.`,
     skipTarget: target,
   };
 }
@@ -732,7 +737,11 @@ export function skipRuledItems(
           ? shieldWhy(state, debt, item, now)
           : {
               reason: "not-covered",
-              detail: `debt ${debt.id} did not capture ${item} as locking${debt.source === "move" ? ` (a move debt covers only its moveSlot ${debt.moveSlot ?? "(none)"})` : ""}, so a ruling can't skip it. To excuse it, POST /hygiene/skip {target, by, reason} with the slot you mean.`,
+              detail: `${
+                debt.source !== "move" && debt.items?.includes(item)
+                  ? `couldn't name a slot for ${item} from debt ${debt.id}`
+                  : `debt ${debt.id} did not capture ${item} as locking${debt.source === "move" ? ` (a move debt covers only its moveSlot ${debt.moveSlot ?? "(none)"})` : ""}`
+              }, so a ruling can't skip it. To excuse it, POST /hygiene/skip {"target":"<YYYY-MM-DD/${item}>","by":"<who>","reason":"<why>"} with the slot you mean.`,
             };
       continue;
     }
@@ -742,7 +751,7 @@ export function skipRuledItems(
       notSkipped.push(item);
       notSkippedWhy[item] = slotDone(state, target, now)
         ? { reason: "already-done", detail: `${target} is already done; nothing to skip.` }
-        : { reason: "skip-failed", detail: `skipping ${target} failed: ${r.error}`, skipTarget: target };
+        : { reason: "skip-failed", detail: `skipping ${target} failed: ${r.error}` };
       console.error(`hygiene-gate: ruling ${debt.id} could not skip ${target}: ${r.error}`);
     }
   }

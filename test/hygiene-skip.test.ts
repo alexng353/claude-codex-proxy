@@ -193,6 +193,9 @@ describe("notSkippedWhy", () => {
     for (const item of ["shower", "night-teeth"]) {
       expect(r.body.notSkippedWhy[item]).toMatchObject({ reason: "shield-debt", skipTarget: `2026-11-09/${item}` });
       expect(r.body.notSkippedWhy[item].detail).toContain("/hygiene/skip");
+      // The detail's example body is valid JSON an agent can send as-is (after filling in by/reason).
+      const example = JSON.parse(/(\{"target".*?\})/.exec(r.body.notSkippedWhy[item].detail)![1]);
+      expect(example).toMatchObject({ target: `2026-11-09/${item}` });
     }
     // The ruling still skips nothing (a deliberate rule) ...
     expect(read().skips ?? []).toEqual([]);
@@ -239,6 +242,44 @@ describe("notSkippedWhy", () => {
     expect(out.notSkippedWhy?.shower).toMatchObject({ reason: "not-covered" });
   });
 
+  test("an item in a complete debt with no nameable slot says it couldn't name one", async () => {
+    const st = read();
+    const debt = { ...st.debts[1], at: "garbage" };
+    const out = skipRuledItems(st, debt, ["night-teeth"], "t", "r", now);
+    expect(out.notSkippedWhy["night-teeth"]).toMatchObject({ reason: "not-covered" });
+    expect(out.notSkippedWhy["night-teeth"].detail).toContain("couldn't name a slot for night-teeth");
+    expect(out.notSkippedWhy["night-teeth"].detail).not.toContain("did not capture");
+  });
+
+  // Round 1 review M1: a shield debt's items lose their day (itemKey) and some come from the
+  // report, while the slot is rebuilt from the tap day. An offline tap at 23:30 on Nov 9 reported
+  // at 00:20 on Nov 10 carries "shower" from the overdue 2026-11-09/shower, yet the tap-day rule
+  // names 2026-11-08/shower, which was done. The advice must not say "nothing to skip" or hand
+  // out a target that doesn't lock, and must not guess another day's slot.
+  test("a shield tap before midnight reported after it: no 'nothing to skip', no wrong target", async () => {
+    for (const doneBefore of [true, false]) {
+      const state = read();
+      state.debts = state.debts.filter((d) => d.id !== "2026-11-09-shield-1");
+      delete state.filled["2026-11-09/shower"];
+      if (doneBefore) state.filled["2026-11-08/shower"] = iso(zonedTime("2026-11-08", 20 * 60));
+      else delete state.filled["2026-11-08/shower"];
+      state.debts.push({ id: "2026-11-09-shield-1", at: iso(zonedTime("2026-11-09", 23 * 60 + 30)), skipped: ["at report: shower photo"], items: ["shower"], itemsComplete: false, status: "open" } as any);
+      writeFileSync(path(), JSON.stringify(state));
+      resetGateCache();
+      expect(due()).toContain("2026-11-09/shower");
+      const r = await call("debt/2026-11-09-shield-1/resolve", { verdict: "justified", reason: "flight", skip: ["shower"] });
+      expect(r.status).toBe(200);
+      const why = r.body.notSkippedWhy.shower;
+      expect(why.reason).toBe("shield-debt");
+      expect(why.skipTarget).toBeUndefined();
+      expect(why.detail).not.toContain("nothing to skip");
+      expect(why.detail).toContain("2026-11-08/shower");
+      expect(why.detail).toContain("doesn't lock now");
+      expect(why.detail).toContain("/hygiene/status");
+      expect(read().skips ?? []).toEqual([]);
+    }
+  });
+
   test("a skip that fails says skip-failed with the error", async () => {
     const state = read();
     state.debts[0].items = ["gym/no-such-plan"];
@@ -246,7 +287,9 @@ describe("notSkippedWhy", () => {
     resetGateCache();
     const r = await call(`debt/${DAY}-30/resolve`, { verdict: "justified", reason: "sick" });
     expect(r.status).toBe(200);
-    expect(r.body.notSkippedWhy["gym/no-such-plan"]).toMatchObject({ reason: "skip-failed", skipTarget: "gym/no-such-plan" });
+    expect(r.body.notSkippedWhy["gym/no-such-plan"]).toMatchObject({ reason: "skip-failed" });
+    // /hygiene/skip runs the same skipItem and would fail the same way: no target to retry.
+    expect(r.body.notSkippedWhy["gym/no-such-plan"].skipTarget).toBeUndefined();
     expect(r.body.notSkippedWhy["gym/no-such-plan"].detail).toContain("no plan no-such-plan");
   });
 

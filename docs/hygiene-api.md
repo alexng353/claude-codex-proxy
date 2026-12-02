@@ -236,9 +236,12 @@ judgement, never from a keyword Alex types to the gate.
   (use `/hygiene/skip`). The debt records `skippedItems`; the response lists `notSkipped`
   and, since Dec 1, `notSkippedWhy`: for each item it left,
   `{reason, detail, skipTarget?}`. `reason` is `shield-debt` (an Emergency-tap debt;
-  `skipTarget` is the slot to pass to `/hygiene/skip`, absent when that slot is already
-  done or skipped), `not-covered` (the debt did not capture the item as locking),
-  `already-done` (the slot is already done), or `skip-failed` (`detail` has the error).
+  `skipTarget` is the slot the item names at the tap, to pass to `/hygiene/skip`, and is
+  absent unless that slot locks now: a shield debt's items have no day and may come from
+  the report, so otherwise read the locking slot from `/hygiene/status`), `not-covered`
+  (the debt did not capture the item as locking, or no slot could be named for it),
+  `already-done` (the slot is already done), or `skip-failed` (`detail` has the error; no
+  `skipTarget`, since `/hygiene/skip` would fail the same way).
   `notSkipped` alone does not mean the skip list was ignored: read `notSkippedWhy`.
 - A penance slot `penance/<debt id>` names its debt: the id is everything after
   `penance/` (`penance/bedtime-1795801383756-52` is debt `bedtime-1795801383756-52`,
