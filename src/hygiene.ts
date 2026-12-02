@@ -35,7 +35,7 @@ import type { SettingsLockState } from "./hygiene-settings-lock";
 import type { FixRef, FixStatus } from "./hygiene-fix";
 import { createHash } from "node:crypto";
 import type { BypassPhraseState } from "./bypass-phrase";
-import { gymDueToday, gymOutstanding, skipPlan, unskipPlan, type GymState } from "./gym";
+import { evaluateGym, gymDueToday, gymOutstanding, skipPlan, unskipPlan, type GymState } from "./gym";
 import type { ResponseContentPart, ResponseInputItem, ResponsesRequest } from "./types";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -654,8 +654,14 @@ export function retirePenances(state: GateState, items: string[], by: string, re
  * skips none of them; an agent who judges one excused uses POST /hygiene/skip.
  */
 function ruledSlot(debt: Debt, item: string): string | undefined {
+  if (debt.source !== "move" && debt.itemsComplete === false) return undefined;
+  return coveredSlot(debt, item);
+}
+
+/** ruledSlot without the shield rule: the slot the debt's item would name if its items were complete. */
+function coveredSlot(debt: Debt, item: string): string | undefined {
   if (debt.source === "move") return debt.moveSlot && itemKey(debt.moveSlot) === item ? debt.moveSlot : undefined;
-  if (debt.itemsComplete === false || !debt.items?.includes(item)) return undefined;
+  if (!debt.items?.includes(item)) return undefined;
   if (item.startsWith("gym/")) return item;
   const at = Date.parse(debt.at);
   if (!Number.isFinite(at) || !RECURRING_ITEMS.some((key) => key === item)) return undefined;
@@ -664,8 +670,46 @@ function ruledSlot(debt: Debt, item: string): string | undefined {
 }
 
 /**
+ * Why a ruling left an item it was asked to skip. Dec 1: a bare notSkipped on four shield debts
+ * read as "the skip list was ignored", and Alex hit BYPASS four more times at an airport.
+ * skipTarget is the target POST /hygiene/skip takes to excuse the item by hand.
+ */
+export type NotSkippedWhy = {
+  reason: "shield-debt" | "not-covered" | "already-done" | "skip-failed";
+  detail: string;
+  skipTarget?: string;
+};
+
+function slotDone(state: GateState, target: string, now: number): boolean {
+  if (target.startsWith("gym/")) {
+    const status = evaluateGym(state.gym, now).find((r) => `gym/${r.plan.id}` === target)?.status;
+    return status === "kept" || status === "made-up";
+  }
+  return !!state.filled[target];
+}
+
+function slotAlreadySkipped(state: GateState, target: string): boolean {
+  if (target.startsWith("gym/")) return !!state.gym?.plans.find((p) => `gym/${p.id}` === target)?.skipped;
+  return !!state.skips?.some((s) => `${s.day}/${s.item}` === target);
+}
+
+function shieldWhy(state: GateState, debt: Debt, item: string, now: number): NotSkippedWhy {
+  const rule = `debt ${debt.id} is an Emergency-tap (shield) debt: its items were inferred when the tap was reported, so a ruling skips none of them`;
+  const target = coveredSlot(debt, item);
+  if (!target) return { reason: "shield-debt", detail: `${rule}. To excuse ${item}, POST /hygiene/skip {target, by, reason} with the slot you mean.` };
+  if (slotDone(state, target, now)) return { reason: "shield-debt", detail: `${rule}. ${target} is already done; nothing to skip.` };
+  if (slotAlreadySkipped(state, target)) return { reason: "shield-debt", detail: `${rule}. ${target} is already skipped.` };
+  return {
+    reason: "shield-debt",
+    detail: `${rule}. To excuse it, POST /hygiene/skip {"target":"${target}","by","reason"}.`,
+    skipTarget: target,
+  };
+}
+
+/**
  * Applies a justified ruling's skips to the slots its debt covered (ruledSlot). Returns
- * what it skipped and what it left (not covered, already done, or a shield debt).
+ * what it skipped and what it left (not covered, already done, or a shield debt), with why
+ * for each item it left.
  */
 export function skipRuledItems(
   state: GateState,
@@ -674,24 +718,35 @@ export function skipRuledItems(
   by: string,
   reason: string,
   now: number,
-): { skipped: string[]; notSkipped: string[] } {
+): { skipped: string[]; notSkipped: string[]; notSkippedWhy: Record<string, NotSkippedWhy> } {
   const skipped: string[] = [];
   const notSkipped: string[] = [];
-  if (!items.length) return { skipped, notSkipped };
+  const notSkippedWhy: Record<string, NotSkippedWhy> = {};
+  if (!items.length) return { skipped, notSkipped, notSkippedWhy };
   for (const item of items) {
     const target = ruledSlot(debt, item);
     if (!target) {
       notSkipped.push(item);
+      notSkippedWhy[item] =
+        debt.source !== "move" && debt.itemsComplete === false && debt.items?.includes(item)
+          ? shieldWhy(state, debt, item, now)
+          : {
+              reason: "not-covered",
+              detail: `debt ${debt.id} did not capture ${item} as locking${debt.source === "move" ? ` (a move debt covers only its moveSlot ${debt.moveSlot ?? "(none)"})` : ""}, so a ruling can't skip it. To excuse it, POST /hygiene/skip {target, by, reason} with the slot you mean.`,
+            };
       continue;
     }
     const r = skipItem(state, target, { by, reason: reason || `justified ruling on ${debt.id}`, debtId: debt.id }, now);
     if (r.ok) skipped.push(r.target);
     else {
       notSkipped.push(item);
+      notSkippedWhy[item] = slotDone(state, target, now)
+        ? { reason: "already-done", detail: `${target} is already done; nothing to skip.` }
+        : { reason: "skip-failed", detail: `skipping ${target} failed: ${r.error}`, skipTarget: target };
       console.error(`hygiene-gate: ruling ${debt.id} could not skip ${target}: ${r.error}`);
     }
   }
-  return { skipped, notSkipped };
+  return { skipped, notSkipped, notSkippedWhy };
 }
 
 function enforced(state: GateState, slotName: string, now: number): boolean {

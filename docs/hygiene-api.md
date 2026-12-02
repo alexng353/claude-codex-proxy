@@ -233,7 +233,13 @@ judgement, never from a keyword Alex types to the gate.
   the ruling adds `"skip":true` (every covered item) or a list of item keys; `"skip":false`
   skips nothing. Only what the BYPASS captured as locking is skipped (a move debt: its
   `moveSlot`); an Emergency-tap debt, whose items are inferred, skips nothing by ruling
-  (use `/hygiene/skip`). The debt records `skippedItems`; the response lists `notSkipped`.
+  (use `/hygiene/skip`). The debt records `skippedItems`; the response lists `notSkipped`
+  and, since Dec 1, `notSkippedWhy`: for each item it left,
+  `{reason, detail, skipTarget?}`. `reason` is `shield-debt` (an Emergency-tap debt;
+  `skipTarget` is the slot to pass to `/hygiene/skip`, absent when that slot is already
+  done or skipped), `not-covered` (the debt did not capture the item as locking),
+  `already-done` (the slot is already done), or `skip-failed` (`detail` has the error).
+  `notSkipped` alone does not mean the skip list was ignored: read `notSkippedWhy`.
 - A penance slot `penance/<debt id>` names its debt: the id is everything after
   `penance/` (`penance/bedtime-1795801383756-52` is debt `bedtime-1795801383756-52`,
   not the bypass number). To lift a penance, revise that debt

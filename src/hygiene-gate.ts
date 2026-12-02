@@ -32,6 +32,7 @@ import {
   skipChoice,
   skipItem,
   skipRuledItems,
+  type NotSkippedWhy,
   skipsView,
   unskipItem,
   BYPASS_MS,
@@ -1991,6 +1992,7 @@ export async function resolveDebt(
     const skipItems = body.verdict === "justified" ? skipChoice(debt, body.skip, body.reasonClass === "gate_fault" ? item : undefined) : [];
     if (!Array.isArray(skipItems)) return { status: 422, body: skipItems };
     let notSkipped: string[] = [];
+    let notSkippedWhy: Record<string, NotSkippedWhy> = {};
     const reason = typeof body.reason === "string" ? body.reason.slice(0, 300) : undefined;
     const now = new Date(deps.now()).toISOString();
     if (body.verdict === "justified") {
@@ -2006,6 +2008,7 @@ export async function resolveDebt(
       const settled = skipRuledItems(state, debt, skipItems, `ruling on ${id}`, reason ?? "", deps.now());
       if (settled.skipped.length) debt.skippedItems = settled.skipped;
       notSkipped = settled.notSkipped;
+      notSkippedWhy = settled.notSkippedWhy;
       const retired = retirePenances(state, penanceChoice(debt, body.skip), `justified ruling on ${id}`, reason ?? "", deps.now());
       if (retired.length) {
         debt.retiredPenances = retired;
@@ -2043,8 +2046,9 @@ export async function resolveDebt(
     release(state, deps.now(), "gate fault ruling");
     queueFaults(state);
     kickWakes();
-    // notSkipped: items the ruling asked to skip that the bypass didn't cover (or were done).
-    return { status: 200, body: { ok: true, debt, ...(notSkipped.length ? { notSkipped } : {}) } };
+    // notSkipped: items the ruling asked to skip that the bypass didn't cover (or were done);
+    // notSkippedWhy says why for each, and the /hygiene/skip target that excuses it by hand.
+    return { status: 200, body: { ok: true, debt, ...(notSkipped.length ? { notSkipped, notSkippedWhy } : {}) } };
   });
 }
 
@@ -2153,7 +2157,10 @@ export async function reviseDebt(
     saveState(state);
     console.error(`hygiene-gate: debt ${id} revised to justified: ${reason.slice(0, 120)}`);
     release(state, now, "ruling revised");
-    return { status: 200, body: { ok: true, debt, ...(settled.notSkipped.length ? { notSkipped: settled.notSkipped } : {}) } };
+    return {
+      status: 200,
+      body: { ok: true, debt, ...(settled.notSkipped.length ? { notSkipped: settled.notSkipped, notSkippedWhy: settled.notSkippedWhy } : {}) },
+    };
   });
 }
 

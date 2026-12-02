@@ -1,8 +1,8 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { emptyState, zonedTime, type GateState } from "../src/hygiene";
+import { emptyState, skipRuledItems, zonedTime, type GateState } from "../src/hygiene";
 import { flushWakes, gateStatus, gymReport, handleHygieneRoute, resetGateCache, setGateDeps, shieldBypass } from "../src/hygiene-gate";
 
 // Nov 10: gym plan 09:00 missed (Alex sick), bypass #30 at 14:41 ruled justified, and at
@@ -172,6 +172,89 @@ test("a skip after an Emergency tap still charges the tap", async () => {
   advance(at(7 * 60));
   const r = await shieldBypass({ minutes: 10, source: "cairn-test", at: iso(at(6 * 60)) });
   expect(r.ok && r.debt_id).toBeTruthy();
+});
+
+// Dec 1: Bubble ruled shield debts 2026-12-02-shield-1..4 justified with skip:["shower","night-teeth"]
+// and got back only notSkipped:["shower","night-teeth"]. It read that as the skip list being
+// ignored, and Alex hit BYPASS four more times at an airport. Every notSkipped item must say
+// why, and name the slot POST /hygiene/skip would take when one exists.
+describe("notSkippedWhy", () => {
+  const shieldDebt = (extra: Record<string, unknown> = {}) => {
+    const state = read();
+    for (const s of ["shower", "night-teeth"]) delete state.filled[`2026-11-09/${s}`];
+    state.debts.push({ id: `${DAY}-shield-1`, at: iso(now), skipped: ["Emergency tap"], items: ["shower", "night-teeth"], itemsComplete: false, status: "open", ...extra } as any);
+    writeFileSync(path(), JSON.stringify(state));
+    resetGateCache();
+  };
+  const expectShieldWhy = async (r: { status: number; body: any }) => {
+    expect(r.status).toBe(200);
+    expect(r.body.notSkipped).toEqual(["shower", "night-teeth"]);
+    expect(r.body.debt.skippedItems).toBeUndefined();
+    for (const item of ["shower", "night-teeth"]) {
+      expect(r.body.notSkippedWhy[item]).toMatchObject({ reason: "shield-debt", skipTarget: `2026-11-09/${item}` });
+      expect(r.body.notSkippedWhy[item].detail).toContain("/hygiene/skip");
+    }
+    // The ruling still skips nothing (a deliberate rule) ...
+    expect(read().skips ?? []).toEqual([]);
+    // ... and the named target is one POST /hygiene/skip takes.
+    const s = await call("skip", { target: r.body.notSkippedWhy.shower.skipTarget, by: "Bubble", reason: "travelling" });
+    expect(s.status).toBe(200);
+    expect(read().skips!.map((k) => `${k.day}/${k.item}`)).toEqual(["2026-11-09/shower"]);
+  };
+
+  test("resolve on a shield debt with a skip list names shield-debt and the exact skip target", async () => {
+    shieldDebt();
+    await expectShieldWhy(await call(`debt/${DAY}-shield-1/resolve`, { verdict: "justified", reason: "airport", skip: ["shower", "night-teeth"] }));
+  });
+
+  test("revise on a shield debt with a skip list names shield-debt and the exact skip target", async () => {
+    shieldDebt({ status: "penance", ruledAt: iso(now - 3_600_000), reason: "no excuse", penance: { description: "walk", setAt: iso(now - 3_600_000) } });
+    await expectShieldWhy(await call(`debt/${DAY}-shield-1/revise`, { verdict: "justified", reason: "airport", skip: ["shower", "night-teeth"] }));
+  });
+
+  test("a bypass debt whose item was already done says already-done", async () => {
+    const r = await call(`debt/${DAY}-29/resolve`, { verdict: "justified", reason: "late", skip: ["night-teeth"] });
+    expect(r.status).toBe(200);
+    expect(r.body.notSkipped).toEqual(["night-teeth"]);
+    expect(r.body.notSkippedWhy["night-teeth"]).toMatchObject({ reason: "already-done" });
+    expect(r.body.notSkippedWhy["night-teeth"].detail).toContain("2026-11-09/night-teeth");
+    expect(r.body.notSkippedWhy["night-teeth"].skipTarget).toBeUndefined();
+  });
+
+  test("an item the debt did not cover says not-covered", async () => {
+    const state = read();
+    delete state.filled[`${DAY}/morning-teeth`];
+    state.debts.push({ id: `${DAY}-m1`, at: iso(at(0)), skipped: ["morning teeth photo"], items: ["morning-teeth", "shower"], status: "open", source: "move", moveSlot: "2026-11-09/morning-teeth" } as any);
+    writeFileSync(path(), JSON.stringify(state));
+    advance(at(10 * 60));
+    const r = await call(`debt/${DAY}-m1/resolve`, { verdict: "justified", reason: "sick", skip: true });
+    expect(r.status).toBe(200);
+    expect(r.body.debt.skippedItems).toEqual(["2026-11-09/morning-teeth"]);
+    expect(r.body.notSkipped).toEqual(["shower"]);
+    expect(r.body.notSkippedWhy.shower).toMatchObject({ reason: "not-covered" });
+    expect(r.body.notSkippedWhy.shower.skipTarget).toBeUndefined();
+    // And straight through skipRuledItems: an item that isn't in the debt at all.
+    const st = read();
+    const out = skipRuledItems(st, st.debts.find((d) => d.id === `${DAY}-30`)!, ["shower"], "t", "r", now);
+    expect(out.notSkippedWhy?.shower).toMatchObject({ reason: "not-covered" });
+  });
+
+  test("a skip that fails says skip-failed with the error", async () => {
+    const state = read();
+    state.debts[0].items = ["gym/no-such-plan"];
+    writeFileSync(path(), JSON.stringify(state));
+    resetGateCache();
+    const r = await call(`debt/${DAY}-30/resolve`, { verdict: "justified", reason: "sick" });
+    expect(r.status).toBe(200);
+    expect(r.body.notSkippedWhy["gym/no-such-plan"]).toMatchObject({ reason: "skip-failed", skipTarget: "gym/no-such-plan" });
+    expect(r.body.notSkippedWhy["gym/no-such-plan"].detail).toContain("no plan no-such-plan");
+  });
+
+  test("a ruling that skips everything it asked for has no notSkippedWhy", async () => {
+    const r = await call(`debt/${DAY}-30/resolve`, { verdict: "justified", reason: "sick" });
+    expect(r.body.notSkipped).toBeUndefined();
+    expect(r.body.notSkippedWhy).toBeUndefined();
+  });
 });
 
 test("photos stay due after a justified ruling unless it says skip", async () => {
