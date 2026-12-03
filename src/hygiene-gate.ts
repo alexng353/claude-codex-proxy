@@ -802,14 +802,16 @@ async function checkImage(
   const target = slotsFor(verdict.kind as ProofKind)[0];
   // An everyday outdoor or kitchen photo must not start a walk or count as creatine by accident:
   // only one sent to unlock the gate, during DELAY, for a requirement Alex moved (MOVE/LATER),
-  // for a slot only a travel day excuses (it would lock otherwise, so any photo then counted),
-  // or through Cairn's proof flow counts.
+  // or through Cairn's proof flow counts. One exception: creatine in a chat counts for a slot only
+  // a travel day excuses, so the morning after a flight it can be sent without Cairn (Dec 3). Never
+  // a walk: the gate is clear all travel day, and airport and street photos are common then
+  // (review M1); a wrong creatine fill is bounded to one a travel day and never locks.
   const meant =
     (verdict.kind !== "walk" && verdict.kind !== "creatine") ||
     record.locked ||
     source.thread === "cairn" ||
     delayActive(state, now) ||
-    (!!target && travelExcused(state, target.replace(/-start$/, ""), now)) ||
+    (verdict.kind === "creatine" && !!target && travelExcused(state, target, now)) ||
     (!!target && (state.moves ?? []).some((m) => m.slot === target || (target.endsWith("/morning-walk-start") && m.slot === target.replace(/-start$/, ""))));
   if (!target) {
     state.images.push({ ...record, verdict: "unneeded" });

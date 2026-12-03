@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:tes
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { candidateSlots, emptyState, inTransit, outstanding, setZoneHistory, wantedKinds, type ZoneChange } from "../src/hygiene";
+import { candidateSlots, emptyState, inTransit, outstanding, setZoneHistory, travelExcused, wantedKinds, type ZoneChange } from "../src/hygiene";
 import { gateRequest, gateStatus, resetGateCache, setGateDeps, submitProof } from "../src/hygiene-gate";
 import type { Verdict } from "../src/hygiene-proof";
 import type { ResponseInputItem, ResponsesRequest } from "../src/types";
@@ -73,6 +73,20 @@ describe("travel day: the morning slots it excuses still take their photos (pure
     ];
     expect(candidateSlots(s, "weight", NOW)).toEqual([]);
     expect(candidateSlots(s, "creatine", NOW)).toEqual([]);
+  });
+
+  // Skips are refused twice (slotOpen and enforcedBarTravel); each check here goes red if one guard alone goes.
+  test("each skip guard holds on its own", () => {
+    const s = liveState();
+    const at = new Date(NOW - 60_000).toISOString();
+    s.skips = [
+      { day: TODAY, item: "morning-weight", at, by: "Bubble", reason: "test" },
+      { day: TODAY, item: "morning-teeth", at, by: "Bubble", reason: "test" },
+    ];
+    // enforcedBarTravel's guard: a skipped slot is not travel-excused.
+    expect(travelExcused(s, `${TODAY}/morning-weight`, NOW)).toBe(false);
+    // slotOpen's guard: morning teeth's candidate check reads only slotOpen.
+    expect(candidateSlots(s, "teeth", NOW)).not.toContain(`${TODAY}/morning-teeth`);
   });
 
   test("the window ends with the local day: tomorrow's 05:00 slots are normal and lock", () => {
@@ -176,18 +190,19 @@ describe("travel day through the gate (fake classifier)", () => {
     expect(r.slot).toBe(`${TODAY}/morning-creatine`);
   });
 
+  const photo = (name: string) => `data:image/jpeg;base64,${Buffer.from(name).toString("base64")}`;
+  const user = (name: string): ResponseInputItem =>
+    ({ type: "message", role: "user", content: [{ type: "input_image", image_url: photo(name), detail: "auto" }] }) as ResponseInputItem;
+  const env = { type: "message", role: "user", content: [{ type: "input_text", text: "<environment_context>\n  <cwd>/tmp</cwd>\n</environment_context>" }] } as ResponseInputItem;
+  const request = (items: ResponseInputItem[]) =>
+    ({
+      model: "opus",
+      prompt_cache_key: THREAD,
+      client_metadata: { "x-codex-turn-metadata": JSON.stringify({ request_kind: "turn", thread_source: "user", turn_trigger: "composer" }) },
+      input: [env, ...items],
+    }) as unknown as ResponsesRequest;
+
   test("the 08:16 case: a scale and a creatine photo sent in a chat count too", async () => {
-    const photo = (name: string) => `data:image/jpeg;base64,${Buffer.from(name).toString("base64")}`;
-    const user = (name: string): ResponseInputItem =>
-      ({ type: "message", role: "user", content: [{ type: "input_image", image_url: photo(name), detail: "auto" }] }) as ResponseInputItem;
-    const env = { type: "message", role: "user", content: [{ type: "input_text", text: "<environment_context>\n  <cwd>/tmp</cwd>\n</environment_context>" }] } as ResponseInputItem;
-    const request = (items: ResponseInputItem[]) =>
-      ({
-        model: "opus",
-        prompt_cache_key: THREAD,
-        client_metadata: { "x-codex-turn-metadata": JSON.stringify({ request_kind: "turn", thread_source: "user", turn_trigger: "composer" }) },
-        input: [env, ...items],
-      }) as unknown as ResponsesRequest;
     verdicts.push(scale);
     await gateRequest(request([user("chat-scale")]));
     verdicts.push(creatine);
@@ -197,6 +212,23 @@ describe("travel day through the gate (fake classifier)", () => {
     expect(s.filled[`${TODAY}/morning-creatine`]).toBeTruthy();
     expect(s.debts).toEqual([]);
     expect(gateStatus().state).toBe("clear");
+  });
+
+  // Review M1 (Zeno, Dec 3): the gate is clear all travel day, so an outdoor photo in a chat must not
+  // start (or finish) a walk; only Cairn's flow, a lock, DELAY or a MOVE make it meant.
+  test("with the walk opted in, a chat outdoor photo on a travel day does not start the walk", async () => {
+    await writeFile(process.env.HYGIENE_GATE_STATE!, JSON.stringify({ ...liveState(), walkStartsAt: "2026-11-01T12:00:00.000Z" }));
+    resetGateCache();
+    expect(gateStatus().state).toBe("clear");
+    verdicts.push({ kind: "walk", confidence: 0.95, reason: "street outdoors" } as Verdict);
+    await gateRequest(request([user("airport-street")]));
+    const s = await stored();
+    expect(s.filled[`${TODAY}/morning-walk-start`]).toBeUndefined();
+    expect(s.filled[`${TODAY}/morning-walk`]).toBeUndefined();
+    // Through Cairn it is meant, so the walk starts.
+    verdicts.push({ kind: "walk", confidence: 0.95, reason: "street outdoors" } as Verdict);
+    const r = await submitProof({ mediaType: "image/jpeg", bytes: Buffer.from("cairn-street") }, { kind: "walk", slot: (x) => x.includes("/morning-walk") });
+    expect(r.slot).toBe(`${TODAY}/morning-walk-start`);
   });
 
   test("tomorrow at 05:01 the gate arms for the morning photos as usual", async () => {
