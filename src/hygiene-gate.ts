@@ -118,7 +118,7 @@ import {
   type Classifier,
   type DecodedImage,
 } from "./hygiene-proof";
-import { tryLock, unlock } from "./filelock";
+import { heldHere, tryLock, unlock } from "./filelock";
 import {
   checkSession,
   stampPlanSettings,
@@ -239,7 +239,8 @@ export function loadState(): GateState {
   try {
     mtimeMs = statSync(path).mtimeMs;
   } catch {}
-  if (cache && cache.path === path && cache.mtimeMs === mtimeMs) {
+  // A handoff peer can rename within the same mtime tick. Writers must see its bytes.
+  if (!heldHere(`${path}.lock`) && cache && cache.path === path && cache.mtimeMs === mtimeMs) {
     setZoneHistory(cache.state.zones);
     return repairView(cache.state);
   }
@@ -280,9 +281,27 @@ function repairView(state: GateState): GateState {
 
 const RETAIN_MS = 400 * 86_400_000;
 
+// Exhaustive so new schema fields stop being treated as opaque handoff data.
+const stateFields: Record<keyof GateState, true> = {
+  version: true, startsAt: true, weighInStartsAt: true, creatineStartsAt: true,
+  walkStartsAt: true, cancellations: true, skips: true, suspensions: true,
+  images: true, filled: true, bypass: true, delay: true, moves: true, debts: true,
+  notes: true, extraGatedTriggers: true, zones: true, gym: true, shieldBypasses: true,
+  screenTime: true, settingsLock: true, adultFilter: true, bedtime: true,
+};
+
 function saveState(state: GateState): void {
   const path = statePath();
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  // Older serving copies must carry fields introduced by a newer copy through saves.
+  // Known fields remain owned by this writer, including intentional deletion.
+  if (existsSync(path)) {
+    const disk = JSON.parse(readFileSync(path, "utf8"));
+    for (const [key, value] of Object.entries(disk)) {
+      if (!Object.hasOwn(stateFields, key))
+        Object.defineProperty(state, key, { value, enumerable: true, writable: true, configurable: true });
+    }
+  }
   const cutoff = deps.now() - RETAIN_MS;
   state.images = state.images.filter((image) => Date.parse(image.at) >= cutoff);
   state.bypass.history = state.bypass.history.filter((at) => Date.parse(at) >= cutoff);
