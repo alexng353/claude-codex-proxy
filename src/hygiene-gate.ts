@@ -81,7 +81,7 @@ import {
   TIME_ZONE,
   MAX_MOVES_PER_DAY,
   allMoves,
-  chargeOwed,
+  settleOwed,
   isOverdueItem,
   bedtimeFullFrom,
   bedtimeHold,
@@ -232,6 +232,8 @@ function defaultStartsAt(now: number): string {
 }
 
 let cache: { path: string; mtimeMs: number; state: GateState } | null = null;
+/** The travel-hold activation instant was set in memory and not yet written (loadState). */
+let activationUnsaved = false;
 
 /** Re-read when the file changes, so a hand edit (e.g. startsAt) applies without a restart. */
 export function loadState(): GateState {
@@ -261,6 +263,13 @@ export function loadState(): GateState {
     r.credited = { by: m[2], reason: m[3], at: m[1] };
     delete r.manual;
   }
+  // The first time this gate runs the travel-hold rule: travel days that ended before it are never
+  // charged (review: a fixed date would bill a trip a late deploy never governed). Written by the
+  // next save, which a status read forces (chargeMoves) so a restart can't move it.
+  if (!state.travelChargeFrom) {
+    state.travelChargeFrom = new Date(deps.now()).toISOString();
+    activationUnsaved = true;
+  }
   cache = { path, mtimeMs, state };
   setZoneHistory(state.zones);
   return repairView(state);
@@ -284,6 +293,7 @@ const RETAIN_MS = 400 * 86_400_000;
 function saveState(state: GateState): void {
   const path = statePath();
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  activationUnsaved = false;
   const cutoff = deps.now() - RETAIN_MS;
   state.images = state.images.filter((image) => Date.parse(image.at) >= cutoff);
   state.bypass.history = state.bypass.history.filter((at) => Date.parse(at) >= cutoff);
@@ -714,7 +724,7 @@ async function checkImage(
   );
   if (previous) return { line: null, record: previous };
   const slotsFor = (kind: ProofKind) =>
-    candidateSlots(state, kind, now).filter((name) => !only || (kind === only.kind && only.slot(name)));
+    candidateSlots(state, kind, now, sentAt).filter((name) => !only || (kind === only.kind && only.slot(name)));
   const kinds = only ? (slotsFor(only.kind).length ? [only.kind] : []) : wantedKinds(state, now);
   if (!kinds.length) return { line: only ? "❌ nothing of that kind is due right now." : null };
   const record: ImageRecord = {
@@ -1147,7 +1157,10 @@ export async function shieldBypass(input: { minutes: number; source: string; at:
       const clearedSlots = state.images.filter(r => r.verdict === "accepted" && r.slot && Date.parse(r.at) > anchor && Date.parse(r.at) <= now).map(r => r.slot!);
       const items = [...new Set([...tapRequirements.map(r => r.slot), ...reportRequirements.map(r => r.slot), ...clearedSlots].map(itemKey))];
       const skipped = atTap.length ? atTap : atReport.length ? atReport : ["a lock cleared after the tap"];
-      state.debts.push({ id: debtId, at: new Date(anchor).toISOString(), skipped, ...(items.length ? {items} : {}), itemsComplete: false, status: "open" });
+      // The dated slots too: a travel hold settles by exact slot, and the item keys alone name the
+      // wrong day when the tap and the report fall either side of midnight (review M, Helmholtz).
+      const slots = [...new Set([...tapRequirements.map(r => r.slot), ...reportRequirements.map(r => r.slot), ...clearedSlots])];
+      state.debts.push({ id: debtId, at: new Date(anchor).toISOString(), skipped, ...(items.length ? {items} : {}), ...(slots.length ? { slots } : {}), itemsComplete: false, status: "open" });
       supersedeMoveDebts(state, items, anchor, debtId, now);
       if (until > now) {
         applied = true;
@@ -1311,7 +1324,7 @@ export async function moveRequest(cmd: MoveCommand, by: string): Promise<MoveOut
   return serialized(async () => {
     const state = structuredClone(loadState());
     const now = deps.now();
-    const charged = chargeOwed(state, now).length > 0;
+    const charged = settleOwed(state, now) || activationUnsaved;
     const outcome = applyMove(state, now, cmd, by);
     if (!outcome.ok) {
       if (charged) saveState(state);
@@ -1333,10 +1346,10 @@ export async function moveRequest(cmd: MoveCommand, by: string): Promise<MoveOut
 export async function chargeMoves(): Promise<void> {
   // The kill switch stops the gate charging anything, like every other gate action.
   if (gateDisabled()) return;
-  if (!chargeOwed(structuredClone(loadState()), deps.now()).length) return;
+  if (!settleOwed(structuredClone(loadState()), deps.now()) && !activationUnsaved) return;
   await serialized(async () => {
     const state = structuredClone(loadState());
-    if (chargeOwed(state, deps.now()).length) saveState(state);
+    if (settleOwed(state, deps.now()) || activationUnsaved) saveState(state);
   });
 }
 
@@ -1452,7 +1465,7 @@ async function decideHumanTurn(
   let gymOpened = false;
   // A move whose day ended unkept, or a photo a travel day held past its end, is charged first,
   // so this turn carries its note.
-  if (chargeOwed(state, now).length) dirty = true;
+  if (settleOwed(state, now) || activationUnsaved) dirty = true;
 
   // A bare BYPASS or a full phrase is answered in every state, as a bare BYPASS was
   // before; looser shapes only while the gate is armed, so a clear or open gate never
@@ -2188,7 +2201,12 @@ export async function handleHygieneRoute(request: Request, url: URL): Promise<Re
     const gym = await gymRoute(request, url);
     if (gym) return gym;
   }
-  if (url.pathname === "/hygiene/status" && request.method === "GET") return Response.json(gateStatus());
+  if (url.pathname === "/hygiene/status" && request.method === "GET") {
+    // Settle what ended first, as the phone's status read does: this may be the only reader
+    // (the status MCP tool reads here), and a travel hold leaves the lists at its end (review M).
+    await chargeMoves();
+    return Response.json(gateStatus());
+  }
   const bedtimeDecision = /^\/hygiene\/bedtime\/(approve|deny)$/.exec(url.pathname);
   if (bedtimeDecision && request.method === "POST") {
     if (gateDisabled()) return Response.json({ error: "hygiene gate is disabled" }, { status: 503 });

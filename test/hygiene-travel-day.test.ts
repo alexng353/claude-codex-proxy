@@ -7,6 +7,7 @@ import {
   chargeTravelHolds,
   dueToday,
   emptyState,
+  heldSlots,
   inTransit,
   movableSlots,
   outstanding,
@@ -18,7 +19,7 @@ import {
   type Debt,
   type ZoneChange,
 } from "../src/hygiene";
-import { gateRequest, gateStatus, resetGateCache, setGateDeps, shieldBypass, submitProof } from "../src/hygiene-gate";
+import { gateRequest, gateStatus, handleHygieneRoute, resetGateCache, setGateDeps, shieldBypass, submitProof } from "../src/hygiene-gate";
 import { handleHygieneApi, setAuthenticator } from "../src/hygiene-api";
 import type { Verdict } from "../src/hygiene-proof";
 import type { ResponseInputItem, ResponsesRequest } from "../src/types";
@@ -49,6 +50,8 @@ function liveState() {
   s.weighInStartsAt = LIVE_OPT_INS.weighInStartsAt;
   s.creatineStartsAt = LIVE_OPT_INS.creatineStartsAt;
   s.zones = LIVE_ZONES;
+  // Activated (first loaded) before the landing's window ended, so it is chargeable.
+  s.travelChargeFrom = "2026-12-03T16:00:00.000Z";
   // Live: Dec 2's shower and morning teeth were proven before the landing.
   s.filled["2026-12-02/morning-teeth"] = "2026-12-02T00:39:50.250Z";
   s.filled["2026-12-02/shower"] = "2026-12-03T03:24:18.793Z";
@@ -295,8 +298,11 @@ describe("travel day: overdue photos and penances are owed but don't lock while 
   const flipState = () => {
     const s = emptyState("2026-10-01T00:00:00Z");
     s.filled["2026-12-14/morning-teeth"] = "2026-12-14T14:00:00.000Z";
+    s.travelChargeFrom = "2026-12-10T00:00:00.000Z";
     return s;
   };
+  const PAIR13 = ["2026-12-13/night-teeth", "2026-12-13/shower"];
+  const travelSlots = (debts: Debt[]) => debts.map((d) => d.travelSlot).sort();
 
   test("a manual zone flip while photos lock turns them into a debt, not a clean slate", () => {
     setZoneHistory(FLIP_ZONES.slice(0, 1));
@@ -307,25 +313,200 @@ describe("travel day: overdue photos and penances are owed but don't lock while 
     const s = flipState();
     expect(outstanding(s, Date.parse("2026-12-14T16:05:00Z"))).toEqual([]);
     expect(chargeTravelHolds(s, Date.parse("2026-12-15T15:59:00Z"))).toEqual([]);
-    expect(chargeTravelHolds(s, Date.parse("2026-12-15T16:01:00Z")).map((d) => d.travelSlot)).toEqual(
-      expect.arrayContaining(["2026-12-13/shower", "2026-12-13/night-teeth"]),
-    );
+    // Exactly the pair overdue on the departure clock (Vancouver 07:30 Dec 14): not Dec 14's, which
+    // was still morning there (review H1, Helmholtz).
+    expect(travelSlots(chargeTravelHolds(s, Date.parse("2026-12-15T16:01:00Z")))).toEqual(PAIR13);
+    // A restart, and a flip back home before reading again, change nothing.
+    const again = JSON.parse(JSON.stringify(s));
+    setZoneHistory([...FLIP_ZONES, { zone: "America/Vancouver", from: "2026-12-15T20:00:00Z", seenAt: "2026-12-15T20:00:00Z" }]);
+    expect(chargeTravelHolds(again, Date.parse("2026-12-15T21:00:00Z"))).toEqual([]);
+    expect(travelSlots(again.debts)).toEqual(PAIR13);
+  });
+
+  test("a flip back home inside the window doesn't change which photos are held", () => {
+    setZoneHistory([...FLIP_ZONES, { zone: "America/Vancouver", from: "2026-12-15T02:00:00Z", seenAt: "2026-12-15T02:00:00Z" }]);
+    const s = flipState();
+    expect(heldSlots(s, Date.parse("2026-12-15T03:00:00Z")).sort()).toEqual(PAIR13);
+    expect(travelSlots(chargeTravelHolds(s, Date.parse("2026-12-15T16:01:00Z")))).toEqual(PAIR13);
   });
 
   test("a held photo can't be moved: a move would promise a lock that never comes and then charge it (L1)", () => {
+    // Vancouver (UTC-7) -> Halifax (UTC-4) at 03:45 AST Dec 14: Dec 13's pair is held, last night's, before 04:00.
+    setZoneHistory([
+      { zone: "America/Vancouver", from: "2026-11-03T14:47:15.067Z", seenAt: "2026-12-14T07:30:00Z" },
+      { zone: "America/Halifax", from: "2026-12-14T07:45:00Z", seenAt: "2026-12-14T07:45:00Z" },
+    ]);
+    const ny = Date.parse("2026-12-14T07:50:00Z"); // 03:50 AST Dec 14
+    expect(inTransit(ny)).toBe(true);
+    expect(heldSlots(flipState(), ny).sort()).toEqual(PAIR13);
+    expect(movableSlots(flipState(), ny)).not.toContain("2026-12-13/shower");
+    expect(movableSlots(flipState(), ny)).not.toContain("2026-12-13/night-teeth");
+    // Nor one overdue only on the new clock (Tokyo 01:05 Dec 15): it doesn't lock while travelling.
     setZoneHistory(FLIP_ZONES);
-    // 01:05 JST Dec 15: Dec 14's photos are overdue and before 04:00, so movable on a normal night.
     const movable = movableSlots(flipState(), Date.parse("2026-12-14T16:05:00Z"));
+    expect(outstanding(flipState(), Date.parse("2026-12-14T16:05:00Z"))).toEqual([]);
     expect(movable).not.toContain("2026-12-14/shower");
     expect(movable).not.toContain("2026-12-14/night-teeth");
   });
 
-  test("travel days that ended before this release are never charged", () => {
+  test("travel days that ended before this gate first ran with the rule are never charged", () => {
     setZoneHistory([
       { zone: "America/Vancouver", from: "2026-10-01T00:00:00Z", seenAt: "2026-11-05T05:00:00Z" },
       { zone: "Asia/Jakarta", from: "2026-11-05T06:00:00Z", seenAt: "2026-11-05T06:00:00Z" },
     ]);
-    expect(chargeTravelHolds(emptyState("2026-10-01T00:00:00Z"), Date.parse("2026-11-07T00:00:00Z"))).toEqual([]);
+    const old = emptyState("2026-10-01T00:00:00Z");
+    old.travelChargeFrom = "2026-12-03T16:00:00.000Z";
+    expect(chargeTravelHolds(old, Date.parse("2026-11-07T00:00:00Z"))).toEqual([]);
+    // Review (Helmholtz M, Anscombe L2): the cutoff is when the gate first ran the rule, not a fixed
+    // date. The live window ends 2026-12-04T03:24Z, after the old constant (Dec 3 16:00Z); activated
+    // later (a slipped deploy) it is never charged.
+    setZoneHistory(LIVE_ZONES);
+    const late = owing();
+    late.travelChargeFrom = "2026-12-04T05:00:00.000Z";
+    expect(chargeTravelHolds(late, Date.parse("2026-12-04T06:00:00Z"))).toEqual([]);
+    // Never activated: nothing is charged.
+    const never = owing();
+    delete never.travelChargeFrom;
+    expect(chargeTravelHolds(never, AFTER)).toEqual([]);
+  });
+
+  // Review H2 (Helmholtz): what is owed is decided as of the window's end and settled once.
+  test("a suspension at the window's end keeps the photo exempt after the repair, a restart and a re-read", () => {
+    const s = owing();
+    s.suspensions = [{ item: "shower", at: new Date(FLYING).toISOString(), debtId: "2026-12-02-9", fixRef: { kind: "q", id: "x" } } as any];
+    expect(travelSlots(chargeTravelHolds(s, AFTER))).toEqual([NIGHT]);
+    s.suspensions![0].resolvedAt = new Date(AFTER + 3_600_000).toISOString();
+    const later = JSON.parse(JSON.stringify(s));
+    expect(chargeTravelHolds(later, AFTER + 86_400_000)).toEqual([]);
+    expect(travelSlots(later.debts.filter((d: Debt) => d.source === "travel"))).toEqual([NIGHT]);
+  });
+
+  test("the settlement is stored and final: an exempt photo stays exempt when what excused it is gone", () => {
+    const s = owing();
+    s.suspensions = [{ item: "shower", at: new Date(FLYING).toISOString(), debtId: "2026-12-02-9", fixRef: { kind: "q", id: "x" } } as any];
+    expect(travelSlots(chargeTravelHolds(s, AFTER))).toEqual([NIGHT]);
+    const windowEnd = "2026-12-04T03:24:18.508Z";
+    expect(s.travelSettled!.map(({ slot, windowEnd: w, outcome, why }) => ({ slot, w, outcome, why })).sort((a, b) => a.slot.localeCompare(b.slot))).toEqual([
+      { slot: NIGHT, w: windowEnd, outcome: "charged", why: undefined },
+      { slot: SHOWER, w: windowEnd, outcome: "exempt", why: "suspended" },
+    ]);
+    // A hand edit (or a cleanup) drops the suspension record; a restart and a read don't revisit it.
+    const later = JSON.parse(JSON.stringify(s));
+    later.suspensions = [];
+    expect(chargeTravelHolds(later, AFTER + 86_400_000)).toEqual([]);
+  });
+
+  test("a suspension resolved before the window ended, after the photo armed, doesn't exempt it; one it armed inside does", () => {
+    const s = owing();
+    // Suspended mid-flight and repaired before the end: the shower would have locked again (slotOpen).
+    s.suspensions = [
+      { item: "shower", at: new Date(FLYING).toISOString(), resolvedAt: new Date(FLYING + 3_600_000).toISOString(), debtId: "d", fixRef: { kind: "q", id: "x" } } as any,
+      // Night teeth suspended before Dec 1's night armed (00:00 HKT Dec 2, the departure clock) and
+      // resolved inside the window: it armed while suspended, so it was never owed.
+      { item: "night-teeth", at: "2026-12-01T10:00:00.000Z", resolvedAt: new Date(FLYING).toISOString(), debtId: "e", fixRef: { kind: "q", id: "y" } } as any,
+    ];
+    expect(travelSlots(chargeTravelHolds(s, AFTER))).toEqual([SHOWER]);
+  });
+
+  test("a cancellation made after the window ended doesn't exempt a photo owed at its end", () => {
+    const s = owing();
+    s.cancellations = { shower: { at: new Date(AFTER + 60_000).toISOString(), reason: "test" } };
+    expect(travelSlots(chargeTravelHolds(s, AFTER + 120_000))).toEqual([NIGHT, SHOWER].sort());
+  });
+
+  // Review M (Helmholtz) / L1 (Anscombe): a held slot older than yesterday can be skipped.
+  test("after local midnight a held photo can still be skipped, by hand or from a shield ruling", () => {
+    expect(inTransit(MIDNIGHT)).toBe(true);
+    const s = owing();
+    const debt = { id: "2026-12-02-shield-9", at: new Date(FLYING).toISOString(), skipped: ["x"], items: ["shower"], itemsComplete: false, status: "open" } as Debt;
+    const why = skipRuledItems(s, debt, ["shower"], "Bubble", "test", MIDNIGHT).notSkippedWhy.shower;
+    expect(why?.skipTarget).toBe(SHOWER);
+    expect(skipItem(s, SHOWER, { by: "Bubble", reason: "test" }, MIDNIGHT).ok).toBe(true);
+    // Only a held one: an older slot that isn't held is still refused.
+    expect(skipItem(s, "2026-11-29/shower", { by: "Bubble", reason: "test" }, MIDNIGHT).ok).toBe(false);
+    expect(travelSlots(chargeTravelHolds(s, AFTER))).toEqual([NIGHT]);
+  });
+
+  test("a justified ruling on a travel debt can skip its slot after the window", () => {
+    const s = owing();
+    const [d] = chargeTravelHolds(s, AFTER).filter((x) => x.travelSlot === SHOWER);
+    expect(skipItem(s, SHOWER, { by: "Bubble", reason: "justified", debtId: d.id }, AFTER + 3_600_000).ok).toBe(true);
+  });
+
+  // Review M2 (Anscombe): westward after the zonedTime seed. Tokyo -> Vancouver at 09:30 JST Dec 14.
+  // At the window's end it is 17:00 PST Dec 14, so the held Dec 13 pair is "yesterday" again.
+  test("westward: a held photo still last night's after the window neither locks again nor takes a late photo", () => {
+    setZoneHistory([
+      { zone: "Asia/Tokyo", from: "2026-12-05T00:00:00Z", seenAt: "2026-12-14T00:00:00Z" },
+      { zone: "America/Vancouver", from: "2026-12-14T00:30:00Z", seenAt: "2026-12-14T00:30:00Z" },
+    ]);
+    const s = emptyState("2026-10-01T00:00:00Z");
+    s.travelChargeFrom = "2026-12-10T00:00:00.000Z";
+    const during = Date.parse("2026-12-14T23:00:00Z");
+    expect(outstanding(s, during).map((r) => r.slot)).not.toContain("2026-12-13/shower");
+    expect(candidateSlots(s, "shower", during)).toContain("2026-12-13/shower");
+    expect(chargeTravelHolds(s, during)).toEqual([]);
+    const after = Date.parse("2026-12-15T01:00:00Z");
+    expect(inTransit(after)).toBe(false);
+    expect(outstanding(s, after).map((r) => r.slot)).not.toContain("2026-12-13/shower");
+    expect(outstanding(s, after).map((r) => r.slot)).not.toContain("2026-12-13/night-teeth");
+    expect(candidateSlots(s, "shower", after)).not.toContain("2026-12-13/shower");
+    expect(candidateSlots(s, "teeth", after)).not.toContain("2026-12-13/night-teeth");
+    expect(travelSlots(chargeTravelHolds(s, after))).toEqual(PAIR13);
+    expect(chargeTravelHolds(s, after + 60_000)).toEqual([]);
+  });
+
+  // Review H3 (Helmholtz): London -> Honolulu. During the window the held Dec 13 night is "today" in
+  // Honolulu before 17:00, and after it ends it is "yesterday" again.
+  test("London -> Honolulu: the held night is payable before 17:00 local, then charged, never relocked", () => {
+    setZoneHistory([
+      { zone: "Europe/London", from: "2026-11-01T00:00:00Z", seenAt: "2026-12-14T00:05:00Z" },
+      { zone: "Pacific/Honolulu", from: "2026-12-14T00:10:00Z", seenAt: "2026-12-14T00:10:00Z" },
+    ]);
+    const s = emptyState("2026-10-01T00:00:00Z");
+    s.travelChargeFrom = "2026-12-10T00:00:00.000Z";
+    const afternoon = Date.parse("2026-12-14T01:00:00Z"); // 15:00 HST Dec 13
+    expect(candidateSlots(s, "teeth", afternoon)[0]).toBe("2026-12-13/night-teeth");
+    const ended = Date.parse("2026-12-15T00:30:00Z"); // 14:30 HST Dec 14
+    expect(outstanding(s, ended).map((r) => r.slot)).not.toContain("2026-12-13/night-teeth");
+    expect(candidateSlots(s, "teeth", ended)).not.toContain("2026-12-13/night-teeth");
+    expect(travelSlots(chargeTravelHolds(s, ended))).toEqual(PAIR13);
+  });
+
+  test("London -> Honolulu: a held night that is also today's is listed once", () => {
+    setZoneHistory([
+      { zone: "Europe/London", from: "2026-11-01T00:00:00Z", seenAt: "2026-12-14T00:05:00Z" },
+      { zone: "Pacific/Honolulu", from: "2026-12-14T00:10:00Z", seenAt: "2026-12-14T00:10:00Z" },
+    ]);
+    const s = emptyState("2026-10-01T00:00:00Z");
+    s.travelChargeFrom = "2026-12-10T00:00:00.000Z";
+    const evening = Date.parse("2026-12-14T04:00:00Z"); // 18:00 HST Dec 13: tonight's night teeth are due
+    expect(heldSlots(s, evening)).toContain("2026-12-13/night-teeth");
+    expect(dueToday(s, evening).filter((r) => r.slot === "2026-12-13/night-teeth").length).toBe(1);
+  });
+
+  // The widest westward jump (UTC+14 -> UTC-12): the travel day ends while the held day is still
+  // today where Alex is. Its photos were settled at the end; tonight's slot of that date can't take one.
+  test("Kiritimati -> UTC-12: after the window the held day is today again, and takes no photo", () => {
+    setZoneHistory([
+      { zone: "Pacific/Kiritimati", from: "2026-11-01T00:00:00Z", seenAt: "2026-12-13T10:05:00Z" }, // 00:05 Dec 14 local
+      { zone: "Etc/GMT+12", from: "2026-12-13T10:10:00Z", seenAt: "2026-12-13T10:10:00Z" },
+    ]);
+    const s = emptyState("2026-10-01T00:00:00Z");
+    s.travelChargeFrom = "2026-12-10T00:00:00.000Z";
+    const late = Date.parse("2026-12-14T10:30:00Z"); // 22:30 Dec 13 at UTC-12, after the window
+    expect(inTransit(late)).toBe(false);
+    expect(travelSlots(chargeTravelHolds(s, late))).toEqual(PAIR13);
+    expect(candidateSlots(s, "shower", late)).not.toContain("2026-12-13/shower");
+    expect(candidateSlots(s, "teeth", late)).not.toContain("2026-12-13/night-teeth");
+  });
+
+  test("a photo sent before the window ended still pays a held slot when it is checked after (L3)", () => {
+    const s = owing();
+    const sent = Date.parse("2026-12-04T03:20:00Z");
+    const checked = Date.parse("2026-12-04T03:30:00Z");
+    expect(candidateSlots(s, "shower", checked, sent)[0]).toBe(SHOWER);
+    expect(candidateSlots(s, "shower", checked)).not.toContain(SHOWER);
   });
 });
 
@@ -544,9 +725,97 @@ describe("travel day through the gate (fake classifier)", () => {
       clock = Date.parse("2026-12-15T16:01:00Z");
       const ended = await v1("Asia/Tokyo");
       const slots = (await stored()).debts.filter((d: { source?: string }) => d.source === "travel").map((d: { travelSlot: string }) => d.travelSlot);
-      expect(slots).toEqual(expect.arrayContaining(["2026-12-13/shower", "2026-12-13/night-teeth"]));
+      // Exactly Dec 13's pair: Dec 14's was still morning on the departure clock.
+      expect(slots.sort()).toEqual(["2026-12-13/night-teeth", "2026-12-13/shower"]);
       expect(ended.open_debts.length).toBe(slots.length);
     });
+  });
+
+  // Review M1 (Anscombe) / H3 (Helmholtz): a long eastward trip. London, last report 00:30Z Dec 10;
+  // Tokyo reported 48 h later. Dec 9's night is held to 00:30Z Dec 13 = 09:30 JST Dec 13, well past
+  // the three days the old list looked back from Tokyo's date.
+  test("long eastward trip: a shower in the window's last hours pays the held one, not tonight's", async () => {
+    const s = emptyState("2026-10-01T00:00:00Z");
+    s.zones = [
+      { zone: "Europe/London", from: "2026-11-01T00:00:00Z", seenAt: "2026-12-10T00:30:00Z" },
+      { zone: "Asia/Tokyo", from: "2026-12-12T00:30:00Z", seenAt: "2026-12-12T00:30:00Z" },
+    ];
+    s.travelChargeFrom = "2026-12-01T00:00:00.000Z";
+    await writeFile(process.env.HYGIENE_GATE_STATE!, JSON.stringify(s));
+    resetGateCache();
+    clock = Date.parse("2026-12-12T23:30:00Z"); // 08:30 JST Dec 13, inside the window
+    expect(gateStatus().dueToday.map((r) => r.slot)).toContain("2026-12-09/shower");
+    verdicts.push({ kind: "shower", confidence: 0.95, reason: "wet hair, running shower" } as Verdict);
+    const r = await submitProof({ mediaType: "image/jpeg", bytes: Buffer.from("late-shower") }, { kind: "shower", slot: () => true });
+    expect(r.slot).toBe("2026-12-09/shower");
+    clock = Date.parse("2026-12-13T01:00:00Z");
+    await withPhone(async () => void (await v1()));
+    const charged = (await stored()).debts.filter((d: { source?: string }) => d.source === "travel").map((d: { travelSlot: string }) => d.travelSlot);
+    expect(charged).toEqual(["2026-12-09/night-teeth"]);
+  });
+
+  // Review M (Helmholtz): the local status (and the status MCP tool, which reads it) settles first.
+  test("the local GET /hygiene/status, as the first and only reader after the window, shows the travel debts", async () => {
+    clock = Date.parse("2026-12-04T04:00:00Z");
+    resetGateCache();
+    const reply = await handleHygieneRoute(new Request("http://127.0.0.1:3456/hygiene/status"), new URL("http://127.0.0.1:3456/hygiene/status"));
+    const body = (await reply!.json()) as { openDebts: Array<{ source: string }> };
+    expect(body.openDebts.filter((d) => d.source === "travel").length).toBe(2);
+  });
+
+  test("a read after the window writes the settlement even when nothing is charged", async () => {
+    const s = liveState();
+    // Live: Dec 1's shower and night teeth were excused during the flight. Here one is paid, one skipped.
+    s.filled["2026-12-01/shower"] = "2026-12-02T06:00:00.000Z";
+    s.skips = [{ day: "2026-12-01", item: "night-teeth", at: "2026-12-02T06:00:00.000Z", by: "Bubble", reason: "travel" }];
+    await writeFile(process.env.HYGIENE_GATE_STATE!, JSON.stringify(s));
+    resetGateCache();
+    clock = Date.parse("2026-12-04T04:00:00Z");
+    await handleHygieneRoute(new Request("http://127.0.0.1:3456/hygiene/status"), new URL("http://127.0.0.1:3456/hygiene/status"));
+    const settled = (await stored()).travelSettled as Array<{ slot: string; outcome: string; why: string }>;
+    expect(settled.map(({ slot, outcome, why }) => ({ slot, outcome, why })).sort((a, b) => a.slot.localeCompare(b.slot))).toEqual([
+      { slot: "2026-12-01/night-teeth", outcome: "exempt", why: "skipped" },
+      { slot: "2026-12-01/shower", outcome: "exempt", why: "sent" },
+    ]);
+    expect((await stored()).debts.filter((d: Debt) => d.source === "travel")).toEqual([]);
+  });
+
+  // Review M (Helmholtz) / L5 (Anscombe): an Emergency tap at 23:55 reported at 00:05 covers the
+  // shower that turned overdue at midnight; a travel day that then holds it must not bill it again.
+  test("a shield debt's dated slots cover a held photo even across the midnight between tap and report", async () => {
+    const s = emptyState("2026-10-01T00:00:00Z");
+    s.travelChargeFrom = "2026-12-01T00:00:00.000Z";
+    s.zones = [{ zone: "America/Vancouver", from: "2026-11-03T14:47:15.067Z", seenAt: "2026-12-21T06:00:00.000Z" }];
+    Object.assign(s.filled, {
+      "2026-12-19/shower": "2026-12-20T03:00:00.000Z",
+      "2026-12-19/night-teeth": "2026-12-20T05:00:00.000Z",
+      "2026-12-20/morning-teeth": "2026-12-20T14:00:00.000Z",
+    });
+    s.debts = [
+      { id: "2026-12-18-1", at: "2026-12-18T20:00:00.000Z", skipped: ["x"], status: "penance", penance: { description: "ten push-ups", setAt: "2026-12-18T21:00:00.000Z" } } as Debt,
+    ];
+    await writeFile(process.env.HYGIENE_GATE_STATE!, JSON.stringify(s));
+    resetGateCache();
+    // BC keeps UTC-7 all year.
+    clock = Date.parse("2026-12-21T07:05:00Z"); // 00:05 Dec 21
+    const r = await shieldBypass({ minutes: 15, source: "cairn-shield", at: "2026-12-21T06:55:00.000Z" }); // 23:55 Dec 20
+    expect(r.ok && r.debt_id).toBeTruthy();
+    const after = await stored();
+    const shield = after.debts.find((d: Debt) => d.id === (r.ok ? r.debt_id : ""));
+    expect(shield.slots).toEqual(expect.arrayContaining(["2026-12-20/shower", "2026-12-20/night-teeth"]));
+    // Then a flip to Tokyo, reported from 00:30, holds Dec 20's pair.
+    after.zones = [
+      { zone: "America/Vancouver", from: "2026-11-03T14:47:15.067Z", seenAt: "2026-12-21T07:10:00.000Z" },
+      { zone: "Asia/Tokyo", from: "2026-12-21T07:30:00.000Z", seenAt: "2026-12-21T07:30:00.000Z" },
+    ];
+    setZoneHistory(after.zones);
+    expect(heldSlots(after, Date.parse("2026-12-21T08:00:00Z")).sort()).toEqual(["2026-12-20/night-teeth", "2026-12-20/shower"]);
+    // After the travel day (ends 07:30Z Dec 22): covered by the tap, not charged again. The item keys
+    // alone, read at the tap's 23:55, would name Dec 19's pair instead.
+    const end = Date.parse("2026-12-22T07:31:00Z");
+    expect(inTransit(end)).toBe(false);
+    expect(chargeTravelHolds(after, end)).toEqual([]);
+    expect(after.travelSettled.map((x: { why: string }) => x.why)).toEqual([`covered by debt ${shield.id}`, `covered by debt ${shield.id}`]);
   });
 
   // Copernicus M (review, Dec 3): a landing report backdates its travel day over the flight. An

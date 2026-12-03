@@ -441,7 +441,14 @@ describe("photo notice tail", () => {
         { zone: "America/Vancouver", from: "2026-10-01T00:00:00Z", seenAt: "2026-10-01T00:00:00Z" },
         { zone: "Asia/Jakarta", from: "2026-11-05T06:00:00Z", seenAt: "2026-11-05T06:00:00Z" },
       ]);
-      const tail = noticeTail(emptyState("2026-10-01T00:00:00Z"), now);
+      // The landing backdates the travel day to Nov 2 23:00 on the departure clock, when Nov 1's
+      // pair was overdue: those are held (owed, not locking); the travel day's own are not listed.
+      const s = emptyState("2026-10-01T00:00:00Z");
+      expect(noticeTail(s, now)).toBe(
+        "later: night teeth photo (overdue from Nov 1, travel day: doesn't lock), shower photo (overdue from Nov 1, travel day: doesn't lock), morning teeth photo (travel day: doesn't lock)",
+      );
+      Object.assign(s.filled, { "2026-11-01/shower": "a", "2026-11-01/night-teeth": "b" });
+      const tail = noticeTail(s, now);
       expect(tail).not.toContain("shower photo");
       expect(tail).not.toContain("night teeth photo");
     } finally {
