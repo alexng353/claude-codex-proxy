@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:tes
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { candidateSlots, emptyState, inTransit, outstanding, setZoneHistory, wantedKinds, type ZoneChange } from "../src/hygiene";
+import { candidateSlots, dueToday, emptyState, inTransit, outstanding, setZoneHistory, wantedKinds, type ZoneChange } from "../src/hygiene";
 import { gateRequest, gateStatus, resetGateCache, setGateDeps, submitProof } from "../src/hygiene-gate";
 import type { Verdict } from "../src/hygiene-proof";
 import type { ResponseInputItem, ResponsesRequest } from "../src/types";
@@ -26,7 +26,7 @@ const LIVE_OPT_INS = {
 };
 const TODAY = "2026-12-03";
 const NOW = Date.parse("2026-12-03T15:12:00Z"); // 08:12 local, the screenshot
-const TOMORROW_0501 = Date.parse("2026-12-04T13:01:00Z"); // 05:01 local Dec 4
+const TOMORROW_0501 = Date.parse("2026-12-04T12:01:00Z"); // 05:01 local Dec 4 (BC is UTC-7 year-round)
 
 function liveState() {
   const s = emptyState(LIVE_OPT_INS.startsAt);
@@ -96,6 +96,33 @@ describe("travel day: the morning slots it excuses still take their photos (pure
     expect(outstanding(s, night)).toEqual([]);
     expect(outstanding(s, morning)).toEqual([]);
     expect(candidateSlots(s, "weight", morning)).toEqual(["2026-11-06/morning-weight"]);
+  });
+
+  test("at 08:12 dueToday lists the morning photos as travel-day items that don't lock", () => {
+    const due = dueToday(liveState(), NOW);
+    expect(due).toEqual(
+      expect.arrayContaining([
+        { slot: `${TODAY}/morning-teeth`, kind: "teeth", label: "morning teeth photo (travel day: doesn't lock)" },
+        { slot: `${TODAY}/morning-weight`, kind: "weight", label: "morning weigh-in photo (travel day: doesn't lock)" },
+        { slot: `${TODAY}/morning-creatine`, kind: "creatine", label: "morning creatine photo (travel day: doesn't lock)" },
+      ]),
+    );
+    // Walk isn't opted in; a skipped travel-day slot is not listed.
+    expect(due.map((r) => r.slot)).not.toContain(`${TODAY}/morning-walk`);
+    const s = liveState();
+    s.skips = [{ day: TODAY, item: "morning-weight", at: new Date(NOW).toISOString(), by: "Bubble", reason: "test" }];
+    expect(dueToday(s, NOW).map((r) => r.slot)).not.toContain(`${TODAY}/morning-weight`);
+    // A filled one drops off as usual.
+    s.filled[`${TODAY}/morning-teeth`] = new Date(NOW).toISOString();
+    expect(dueToday(s, NOW).map((r) => r.slot)).not.toContain(`${TODAY}/morning-teeth`);
+  });
+
+  test("tomorrow before 05:00 the morning photos read as normal again", () => {
+    const due = dueToday(liveState(), Date.parse("2026-12-04T11:30:00Z")); // 04:30 Dec 4
+    expect(due).toEqual(
+      expect.arrayContaining([{ slot: "2026-12-04/morning-weight", kind: "weight", label: "morning weigh-in photo (from 05:00)" }]),
+    );
+    expect(due.some((r) => r.label.includes("travel day"))).toBe(false);
   });
 });
 
@@ -167,6 +194,15 @@ describe("travel day through the gate (fake classifier)", () => {
     expect(status.outstanding).toEqual([]);
     expect(status.openDebts).toEqual([]);
     expect(s.debts).toEqual([]);
+  });
+
+  test("/hygiene/status says a travel day covers now, and stops saying it once it ends", async () => {
+    const status = gateStatus() as ReturnType<typeof gateStatus> & { travelDayUntil?: string };
+    expect(status.travelDayUntil).toBe("2026-12-04T03:24:18.508Z");
+    expect(status.dueToday.find((r) => r.slot === `${TODAY}/morning-weight`)?.label).toBe("morning weigh-in photo (travel day: doesn't lock)");
+    clock = Date.parse("2026-12-04T03:30:00Z"); // 20:30 Dec 3, after the window
+    resetGateCache();
+    expect("travelDayUntil" in gateStatus()).toBe(false);
   });
 
   test("a Cairn creatine proof is accepted", async () => {
