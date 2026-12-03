@@ -152,14 +152,18 @@ export type Debt = {
   reasonClass?: "gate_fault" | "other";
   item?: string;
   fixRef?: FixRef;
-  /** "move": charged because a MOVE/LATER passed midnight unkept (`moveSlot`), not a BYPASS. */
-  source?: "move";
+  /**
+   * "move": charged because a MOVE/LATER passed midnight unkept (`moveSlot`), not a BYPASS.
+   * "travel": an overdue photo a travel day held (it didn't lock) and still owed when the day ended (`travelSlot`).
+   */
+  source?: "move" | "travel";
+  travelSlot?: string;
   /** Phone bedtime exception; its ruling cannot excuse or suspend a hygiene requirement. */
   bedtime?: true;
   /** Separate phone filter bypass; never excuses a hygiene requirement. */
   kind?: "adult-filter";
   moveSlot?: string;
-  /** Move debts: when the gate charged it (after the midnight in `at`). */
+  /** Move and travel debts: when the gate charged it (after the midnight or window end in `at`). */
   chargedAt?: string;
   /** Move debts: the moved time the skip ran from (to `at`, the midnight that ended it). */
   moveTo?: string;
@@ -314,7 +318,10 @@ export const TRANSIT_MIN_SHIFT_MS = 3 * 3_600_000;
 
 type ZoneEntry = { zone: string; from: number; seenAt: number };
 let zoneHistory: ZoneEntry[] = [];
-let transitWindows: Array<[number, number]> = [];
+/** [start, end, knownAt]: knownAt is the report that granted it (a window starts before it is known). */
+let transitWindows: Array<[number, number, number]> = [];
+/** Grants reported after this instant are ignored (withGrantsKnownAt); otherwise every grant counts. */
+let grantsKnownAsOf = Number.POSITIVE_INFINITY;
 
 /** Whether `name` is a zone the system zone database has (never Intl's guess). */
 export function knownZone(name: string): boolean {
@@ -364,7 +371,7 @@ export function setZoneHistory(zones: ZoneChange[] | undefined): void {
     if (shift >= TRANSIT_MIN_SHIFT_MS && entry.from - granted >= TRANSIT_COOLDOWN_MS) {
       // From the last report of the old zone (the flight had no signal), at most 48 h back.
       const start = Math.max(Math.min(previous.seenAt, entry.from), entry.from - TRANSIT_GAP_MAX_MS);
-      transitWindows.push([start, entry.from + TRANSIT_MS]);
+      transitWindows.push([start, entry.from + TRANSIT_MS, entry.from]);
       granted = entry.from;
     }
     previous = entry;
@@ -381,14 +388,34 @@ export function zoneAt(ms: number): string {
   return zone;
 }
 
+/** The travel-day windows the gate knows of (see withGrantsKnownAt), as [start, end]. */
+function knownWindows(): Array<[number, number]> {
+  return transitWindows.filter(([, , known]) => known <= grantsKnownAsOf).map(([from, to]) => [from, to]);
+}
+
 /** A travel day: a slot armed now isn't enforced. */
 export function inTransit(ms: number): boolean {
-  return transitWindows.some(([from, to]) => from < ms && ms < to);
+  return knownWindows().some(([from, to]) => from < ms && ms < to);
+}
+
+/**
+ * Runs `fn` with only the travel days already reported at `at`. A landing report backdates its
+ * window over the flight, so an Emergency tap made before that report would otherwise be judged
+ * against a grant nobody knew of then, and go free (review, Dec 3: Copernicus M).
+ */
+export function withGrantsKnownAt<T>(at: number, fn: () => T): T {
+  const saved = grantsKnownAsOf;
+  grantsKnownAsOf = Math.min(saved, at);
+  try {
+    return fn();
+  } finally {
+    grantsKnownAsOf = saved;
+  }
 }
 
 /** When the travel day covering `ms` ends (ms epoch), or null outside one. */
 export function travelDayEnd(ms: number): number | null {
-  const ends = transitWindows.filter(([from, to]) => from < ms && ms < to).map(([, to]) => to);
+  const ends = knownWindows().filter(([from, to]) => from < ms && ms < to).map(([, to]) => to);
   return ends.length ? Math.max(...ends) : null;
 }
 
@@ -667,6 +694,7 @@ function ruledSlot(debt: Debt, item: string): string | undefined {
 /** ruledSlot without the shield rule: the slot the debt's item would name if its items were complete. */
 function coveredSlot(debt: Debt, item: string): string | undefined {
   if (debt.source === "move") return debt.moveSlot && itemKey(debt.moveSlot) === item ? debt.moveSlot : undefined;
+  if (debt.source === "travel") return debt.travelSlot && itemKey(debt.travelSlot) === item ? debt.travelSlot : undefined;
   if (!debt.items?.includes(item)) return undefined;
   if (item.startsWith("gym/")) return item;
   const at = Date.parse(debt.at);
@@ -702,11 +730,14 @@ function shieldWhy(state: GateState, debt: Debt, item: string, now: number): Not
   // The item key has no day, and it may come from the report rather than the tap (a report after
   // local midnight), so the tap-day slot is offered only when it is the one locking now. Never
   // another outstanding slot with the same key: a later ruling would point at a day the tap never touched.
-  if (!outstanding(state, now).some((r) => r.slot === target))
+  // A slot a travel day holds doesn't lock, but it is owed and would be charged when the day ends,
+  // so a ruling may excuse it too (review L2, Dec 3).
+  const held = heldNow(state, target, now);
+  if (!outstanding(state, now).some((r) => r.slot === target) && !held)
     return { reason: "shield-debt", detail: `${rule}. ${target} (the slot this item names at the tap) doesn't lock now; ${lookUp}.` };
   return {
     reason: "shield-debt",
-    detail: `${rule}. ${target} locks now; to excuse it, POST /hygiene/skip {"target":"${target}","by":"<who>","reason":"<why>"}.`,
+    detail: `${rule}. ${target} ${held ? "is owed (a travel day holds it, so it doesn't lock, but it is charged if still owed when the day ends)" : "locks now"}; to excuse it, POST /hygiene/skip {"target":"${target}","by":"<who>","reason":"<why>"}.`,
     skipTarget: target,
   };
 }
@@ -828,24 +859,36 @@ export function onlyMorningDue(state: GateState, due: Requirement[], now: number
   return due.length > 0 && due.every((r) => morning.includes(r.slot));
 }
 
-/** Requirements that lock the gate right now (ignoring any bypass). */
+/**
+ * Requirements that lock the gate right now (ignoring any bypass). While a travel day covers now,
+ * last night's overdue photos and penances don't lock (Alex, Dec 3 08:24: "Yes" to overdue photos
+ * not locking while travelling); they stay owed (dueToday, openDebts) and take their photo. A
+ * penance locks again once the travel day ends; an overdue photo it held never locks again, it is
+ * charged as a debt instead (chargeTravelHolds, Bubble's ruling (a), Dec 3 08:50).
+ */
 export function outstanding(state: GateState, now: number): Requirement[] {
   const { day, minutes } = localTime(now);
   const yesterday = addDays(day, -1);
   const overdue = ` (overdue from ${dayLabel(yesterday)})`;
+  const travelling = inTransit(now);
   const result: Requirement[] = [];
   const add = (name: string, kind: ProofKind, label: string) => {
     if (enforced(state, name, now) && !state.filled[name]) result.push({ slot: name, kind, label });
   };
-  add(slot.shower(yesterday), "shower", `shower photo${overdue}`);
-  add(slot.night(yesterday), "teeth", `night teeth photo${overdue}`);
+  // Only an overdue photo a travel day holds stops locking; one it doesn't hold (armed after the
+  // window began, or after it ended) locks as usual. Held and past its window: charged instead.
+  for (const [name, kind, what] of [
+    [slot.shower(yesterday), "shower", "shower photo"],
+    [slot.night(yesterday), "teeth", "night teeth photo"],
+  ] as const)
+    if (!heldWindow(state, name, now)) add(name, kind, `${what}${overdue}`);
   if (minutes >= MORNING_MINUTE && !delayActive(state, now)) {
     add(slot.morning(day), "teeth", "morning teeth photo");
     add(slot.weight(day), "weight", "morning weigh-in photo (scale reading)");
     add(slot.creatine(day), "creatine", "morning creatine photo (scoop or glass)");
     add(slot.walk(day), "walk", walkLabel(state, day));
   }
-  for (const debt of openPenance(state))
+  for (const debt of travelling ? [] : openPenance(state))
     result.push({
       slot: slot.penance(debt.id),
       kind: "penance",
@@ -855,6 +898,90 @@ export function outstanding(state: GateState, now: number): Requirement[] {
   result.push(...gymOutstanding(state.gym, now));
   // A slot moved to later today locks from its new time instead.
   return result.filter((r) => slotOpen(state, r.slot, now) && !movedAway(state, r.slot, now));
+}
+
+/**
+ * Held overdue photos are charged only from this release on (Dec 3): earlier travel days ran under
+ * the old rule, where they locked, so charging them now would bill what was already handled.
+ */
+export const TRAVEL_CHARGE_FROM = Date.parse("2026-12-03T16:00:00Z");
+
+/**
+ * The travel-day window, already started at `now`, that holds an overdue photo: last night's
+ * shower or night teeth, armed (locking) before the window, still overdue when it began (the
+ * window's start falls on the slot's overdue day or earlier, by the clock then). A photo armed
+ * inside a window is travel-excused instead and never owed. Judged by localTime at the start, not
+ * by zonedTime of the next midnight: across the zone change that midnight is ambiguous, and a
+ * manual flip's own night was missed that way (probe, Dec 3).
+ */
+function heldWindow(state: GateState, name: string, now: number): [number, number] | undefined {
+  if (!isOverdueItem(name) || !enforced(state, name, now)) return undefined;
+  const arm = armMs(name);
+  const overdueDay = addDays(name.split("/")[0], 1);
+  return knownWindows().find(([from, to]) => from < now && arm < to && localTime(from).day <= overdueDay);
+}
+
+/** An overdue photo a travel day holds right now: owed and payable, but it doesn't lock. */
+export function heldNow(state: GateState, name: string, now: number): boolean {
+  const w = heldWindow(state, name, now);
+  return !!w && now < w[1];
+}
+
+/**
+ * Every overdue photo a travel day holds right now and still owed, oldest first. Not only last
+ * night's: a local midnight inside the window must not drop one unpaid (review H1, Dec 3), so the
+ * same slot stays listed and payable until the window ends, then chargeTravelHolds charges it.
+ */
+export function heldSlots(state: GateState, now: number): string[] {
+  const today = localTime(now).day;
+  const result: string[] = [];
+  for (let day = addDays(today, -3); day < today; day = addDays(day, 1))
+    for (const name of [slot.shower(day), slot.night(day)])
+      if (heldNow(state, name, now) && slotOpen(state, name, now)) result.push(name);
+  return result;
+}
+
+/**
+ * Charges, once, each overdue photo a travel day held that was still owed when the day ended:
+ * unpaid, unskipped, unstopped, unsuspended, and not already covered by a BYPASS, Emergency or
+ * move debt. One open debt per slot (source "travel"), for Bubble to rule on like a BYPASS. Read
+ * from the zone history and the state alone, so it is idempotent and survives a restart. A manual
+ * zone flip while photos lock so turns into a debt, never a clean slate.
+ * Returns the new debts (the caller saves the state).
+ */
+export function chargeTravelHolds(state: GateState, now: number): Debt[] {
+  const charged: Debt[] = [];
+  for (const [from, to] of knownWindows()) {
+    if (to > now || to < TRAVEL_CHARGE_FROM) continue;
+    const last = localTime(to).day;
+    for (let day = addDays(localTime(from).day, -2); day <= last; day = addDays(day, 1)) {
+      for (const name of [slot.shower(day), slot.night(day)]) {
+        const w = heldWindow(state, name, now);
+        if (!w || w[0] !== from || !slotOpen(state, name, now)) continue;
+        const item = itemKey(name);
+        if (state.debts.some((d) => (d.source === "travel" ? d.travelSlot === name : coveredSlot(d, item) === name))) continue;
+        const prefix = `${last}-travel-`;
+        const debt: Debt = {
+          id: `${prefix}${state.debts.filter((d) => d.id.startsWith(prefix)).length + 1}`,
+          at: new Date(to).toISOString(),
+          skipped: [`${slotLabel(name, state)} (owed while travelling, not sent by the end of the travel day)`],
+          items: [item],
+          source: "travel",
+          travelSlot: name,
+          chargedAt: new Date(now).toISOString(),
+          status: "open",
+        };
+        state.debts.push(debt);
+        charged.push(debt);
+      }
+    }
+  }
+  return charged;
+}
+
+/** Every debt a day's end charges on its own: broken moves and travel-held photos. */
+export function chargeOwed(state: GateState, now: number): Debt[] {
+  return [...chargeBrokenMoves(state, now), ...chargeTravelHolds(state, now)];
 }
 
 /**
@@ -880,6 +1007,14 @@ export function dueToday(state: GateState, now: number): Requirement[] {
   // Before 05:00 "today" is already the new day, so tonight's photos are ~a day off; undated they read
   // as last night's (a shower credited at 00:24 was followed by "shower photo (before midnight)").
   const tonight = minutes < MORNING_MINUTE ? `${dayLabel(day)}, ` : "";
+  {
+    // Overdue photos a travel day holds: owed and payable, not locking (outstanding).
+    for (const name of heldSlots(state, now)) {
+      const kind = slotKind(name);
+      const what = kind === "shower" ? "shower photo" : "night teeth photo";
+      result.push({ slot: name, kind, label: `${what} (overdue from ${dayLabel(name.split("/")[0])}, travel day: doesn't lock)` });
+    }
+  }
   if (!state.filled[slot.shower(day)] && enforced(state, slot.shower(day), now))
     result.push({ slot: slot.shower(day), kind: "shower", label: `shower photo (${tonight}before midnight)` });
   if (!state.filled[slot.night(day)] && enforced(state, slot.night(day), now))
@@ -1012,8 +1147,13 @@ function slotKind(name: string): ProofKind {
 export function movableSlots(state: GateState, now: number): string[] {
   const { day } = localTime(now);
   const yesterday = addDays(day, -1);
+  // A photo a travel day holds doesn't lock, so a move would only promise a lock that never comes
+  // and then charge it (review L1, Dec 3): it isn't movable; just send it.
   return [slot.shower(yesterday), slot.night(yesterday), slot.morning(day), slot.weight(day), slot.creatine(day), slot.walk(day)].filter(
-    (name) => !state.filled[name] && enforced(state, name, now) && !(isOverdueItem(name) && now >= overdueLimit(name)),
+    (name) =>
+      !state.filled[name] &&
+      enforced(state, name, now) &&
+      !(isOverdueItem(name) && (now >= overdueLimit(name) || heldWindow(state, name, now))),
   );
 }
 
@@ -1263,6 +1403,11 @@ export function candidateSlots(state: GateState, kind: ProofKind, now: number): 
   const { day, minutes } = localTime(now);
   const yesterday = addDays(day, -1);
   const open = (name: string) => slotOpen(state, name, now);
+  // A held overdue photo still owed when its travel day ended is charged as a debt, not paid late.
+  const heldEnded = (name: string) => {
+    const w = heldWindow(state, name, now);
+    return !!w && now >= w[1];
+  };
   if (kind === "penance") return openPenance(state).map((d) => slot.penance(d.id)).filter(open);
   if (kind === "weight")
     return minutes >= MORNING_MINUTE && open(slot.weight(day)) && takesPhoto(state, slot.weight(day), now)
@@ -1279,13 +1424,16 @@ export function candidateSlots(state: GateState, kind: ProofKind, now: number): 
   }
   if (kind === "shower") {
     const result: string[] = [];
-    if (open(slot.shower(yesterday)) && enforced(state, slot.shower(yesterday), now))
+    // Older held ones first (the oldest owed), then last night's, then tonight's.
+    for (const name of heldSlots(state, now)) if (name.endsWith("/shower") && name !== slot.shower(yesterday)) result.push(name);
+    if (open(slot.shower(yesterday)) && enforced(state, slot.shower(yesterday), now) && !heldEnded(slot.shower(yesterday)))
       result.push(slot.shower(yesterday));
     if (open(slot.shower(day))) result.push(slot.shower(day));
     return result;
   }
   const result: string[] = [];
-  if (open(slot.night(yesterday)) && enforced(state, slot.night(yesterday), now))
+  for (const name of heldSlots(state, now)) if (name.endsWith("/night-teeth") && name !== slot.night(yesterday)) result.push(name);
+  if (open(slot.night(yesterday)) && enforced(state, slot.night(yesterday), now) && !heldEnded(slot.night(yesterday)))
     result.push(slot.night(yesterday));
   if (minutes >= MORNING_MINUTE && open(slot.morning(day))) result.push(slot.morning(day));
   if (minutes >= NIGHT_TEETH_MINUTE && open(slot.night(day))) result.push(slot.night(day));
@@ -1388,6 +1536,11 @@ export function gateEvents(state: GateState, since: number, until: number): Gate
     const charged = d.source === "move" ? (d.chargedAt ?? d.at) : null;
     if (!charged || !within(Date.parse(charged))) continue;
     out.push({ key: `move-debt:${d.id}`, at: charged, text: `MOVE not kept, charged as a skip: ${d.skipped.join(", ")}` });
+  }
+  for (const d of state.debts) {
+    const charged = d.source === "travel" ? (d.chargedAt ?? d.at) : null;
+    if (!charged || !within(Date.parse(charged))) continue;
+    out.push({ key: `travel-debt:${d.id}`, at: charged, text: `travel day ended with a photo owed, charged as a skip: ${d.skipped.join(", ")}` });
   }
   // Only the latest DELAY keeps a time; there is one per morning, so each is read before the next.
   if (state.delay.until) {
@@ -1896,6 +2049,8 @@ export function noteText(debt: Debt, baseUrl: string): string {
       ? `At ${clockLabel(at)} on ${dayLabel(localTime(at).day)} Alex unlocked his phone at bedtime.`
       : debt.source === "move"
       ? `Alex had moved a photo with MOVE/LATER and did not send it by ${clockLabel(at)} on ${dayLabel(localTime(at).day)}, which counts as a skip: ${debt.skipped.join(", ")}.`
+      : debt.source === "travel"
+      ? `A travel day (a zone change) held an overdue photo so it didn't lock, and it was still not sent when the travel day ended at ${clockLabel(at)} on ${dayLabel(localTime(at).day)}, which counts as a skip: ${debt.skipped.join(", ")}. It can no longer be sent; judge only whether skipping it was justified.`
       : shield
       ? `At ${clockLabel(at)} on ${dayLabel(localTime(at).day)} Alex used an Emergency tap on his phone shield.`
       : `At ${clockLabel(at)} on ${dayLabel(localTime(at).day)} Alex replied BYPASS to skip: ${debt.skipped.join(", ")}.`;
@@ -1903,7 +2058,7 @@ export function noteText(debt: Debt, baseUrl: string): string {
     `<${NOTE_TAG}>`,
     "Supplied automatically by Alex's hygiene gate; Alex did not type this.",
     what,
-    `Ask him briefly why the ${debt.source === "move" ? "skip" : "bypass"} was necessary and judge the answer honestly. Keep helping with his request meanwhile.`,
+    `Ask him briefly why the ${debt.source === "move" || debt.source === "travel" ? "skip" : "bypass"} was necessary and judge the answer honestly. Keep helping with his request meanwhile.`,
     "Once he answers, record your ruling with exactly one call:",
     `- justified: curl -s -X POST ${endpoint} -H 'content-type: application/json' -d '{"verdict":"justified","reason":"<one line>"}'`,
     `- unjustified: curl -s -X POST ${endpoint} -H 'content-type: application/json' -d '{"verdict":"unjustified","reason":"<one line>","penance":"<a short, safe, doable photo task, e.g. photo of you on a walk outside>"}'`,

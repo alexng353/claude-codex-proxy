@@ -69,6 +69,7 @@ import {
   slotLabel,
   travelDayEnd,
   travelExcused,
+  withGrantsKnownAt,
   wantedKinds,
   walkStartedAt,
   WALK_MS,
@@ -80,7 +81,7 @@ import {
   TIME_ZONE,
   MAX_MOVES_PER_DAY,
   allMoves,
-  chargeBrokenMoves,
+  chargeOwed,
   isOverdueItem,
   bedtimeFullFrom,
   bedtimeHold,
@@ -1072,7 +1073,9 @@ function shieldTapFree(state: GateState, anchor: number, now: number): boolean {
   const starts = (state.bypass.hygieneHistory ?? state.bypass.history).map(Date.parse).filter(Number.isFinite);
   const newest = starts.length ? Math.max(...starts) : Number.POSITIVE_INFINITY;
   if (newest <= anchor && bypassActive(state, anchor)) return true;
-  if (outstanding(state, now).length || outstanding(atTapView(state), anchor).length) return false;
+  // Judged with the travel days known at the tap: a later landing report backdates its window
+  // over the flight and must not free a tap that cost something when it was made.
+  if (outstanding(state, now).length || withGrantsKnownAt(anchor, () => outstanding(atTapView(state), anchor)).length) return false;
   const after = (iso: string | null | undefined) => !!iso && Date.parse(iso) > anchor;
   if (state.images.some((r) => r.verdict === "accepted" && after(r.at))) return false;
   // A penance revised away after the tap cleared a lock too, like one paid (comb, Nov 3).
@@ -1136,7 +1139,7 @@ export async function shieldBypass(input: { minutes: number; source: string; at:
       debtId = `${prefix}${state.debts.filter((d) => d.id.startsWith(prefix)).length + 1}`;
       // Locks as best the gate can tell at the tap, else those at the report, else a lock that has since cleared.
       // Inferred from the current state, so it can over-state (the docs say so).
-      const tapRequirements = outstanding(atTapView(state), anchor);
+      const tapRequirements = withGrantsKnownAt(anchor, () => outstanding(atTapView(state), anchor));
       const reportRequirements = outstanding(state, now);
       const atTap = tapRequirements.map(r => r.label);
       const atReport = reportRequirements.map(r => `at report: ${r.label}`);
@@ -1308,7 +1311,7 @@ export async function moveRequest(cmd: MoveCommand, by: string): Promise<MoveOut
   return serialized(async () => {
     const state = structuredClone(loadState());
     const now = deps.now();
-    const charged = chargeBrokenMoves(state, now).length > 0;
+    const charged = chargeOwed(state, now).length > 0;
     const outcome = applyMove(state, now, cmd, by);
     if (!outcome.ok) {
       if (charged) saveState(state);
@@ -1322,17 +1325,18 @@ export async function moveRequest(cmd: MoveCommand, by: string): Promise<MoveOut
 }
 
 /**
- * Charges moves whose day ended unkept (chargeBrokenMoves) from a status read,
- * so the phone shows the debt without waiting for a chat turn. Most reads
+ * Charges moves whose day ended unkept and photos a travel day held past its end
+ * (chargeOwed) from a status read, so the phone shows the debt without waiting
+ * for a chat turn. Most reads
  * change nothing and skip the lock.
  */
 export async function chargeMoves(): Promise<void> {
   // The kill switch stops the gate charging anything, like every other gate action.
   if (gateDisabled()) return;
-  if (!chargeBrokenMoves(structuredClone(loadState()), deps.now()).length) return;
+  if (!chargeOwed(structuredClone(loadState()), deps.now()).length) return;
   await serialized(async () => {
     const state = structuredClone(loadState());
-    if (chargeBrokenMoves(state, deps.now()).length) saveState(state);
+    if (chargeOwed(state, deps.now()).length) saveState(state);
   });
 }
 
@@ -1446,8 +1450,9 @@ async function decideHumanTurn(
   const keys = messageKeys(input);
   let dirty = false;
   let gymOpened = false;
-  // A move whose day ended unkept is charged first, so this turn carries its note.
-  if (chargeBrokenMoves(state, now).length) dirty = true;
+  // A move whose day ended unkept, or a photo a travel day held past its end, is charged first,
+  // so this turn carries its note.
+  if (chargeOwed(state, now).length) dirty = true;
 
   // A bare BYPASS or a full phrase is answered in every state, as a bare BYPASS was
   // before; looser shapes only while the gate is armed, so a clear or open gate never

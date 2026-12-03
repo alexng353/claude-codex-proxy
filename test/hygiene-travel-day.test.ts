@@ -2,8 +2,23 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:tes
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { candidateSlots, dueToday, emptyState, inTransit, outstanding, setZoneHistory, travelExcused, wantedKinds, type ZoneChange } from "../src/hygiene";
-import { gateRequest, gateStatus, resetGateCache, setGateDeps, submitProof } from "../src/hygiene-gate";
+import {
+  candidateSlots,
+  chargeTravelHolds,
+  dueToday,
+  emptyState,
+  inTransit,
+  movableSlots,
+  outstanding,
+  setZoneHistory,
+  skipItem,
+  skipRuledItems,
+  travelExcused,
+  wantedKinds,
+  type Debt,
+  type ZoneChange,
+} from "../src/hygiene";
+import { gateRequest, gateStatus, resetGateCache, setGateDeps, shieldBypass, submitProof } from "../src/hygiene-gate";
 import { handleHygieneApi, setAuthenticator } from "../src/hygiene-api";
 import type { Verdict } from "../src/hygiene-proof";
 import type { ResponseInputItem, ResponsesRequest } from "../src/types";
@@ -122,11 +137,12 @@ describe("travel day: the morning slots it excuses still take their photos (pure
         { slot: `${TODAY}/morning-creatine`, kind: "creatine", label: "morning creatine photo (travel day: doesn't lock)" },
       ]),
     );
-    // Walk isn't opted in; a skipped travel-day slot is not listed.
-    expect(due.map((r) => r.slot)).not.toContain(`${TODAY}/morning-walk`);
     const s = liveState();
     s.skips = [{ day: TODAY, item: "morning-weight", at: new Date(NOW).toISOString(), by: "Bubble", reason: "test" }];
+    // A skipped travel-day slot is not listed (checked first, so a skip mutant fails here, not on the walk).
     expect(dueToday(s, NOW).map((r) => r.slot)).not.toContain(`${TODAY}/morning-weight`);
+    // Walk isn't opted in.
+    expect(due.map((r) => r.slot)).not.toContain(`${TODAY}/morning-walk`);
     // A filled one drops off as usual.
     s.filled[`${TODAY}/morning-teeth`] = new Date(NOW).toISOString();
     expect(dueToday(s, NOW).map((r) => r.slot)).not.toContain(`${TODAY}/morning-teeth`);
@@ -138,6 +154,178 @@ describe("travel day: the morning slots it excuses still take their photos (pure
       expect.arrayContaining([{ slot: "2026-12-04/morning-weight", kind: "weight", label: "morning weigh-in photo (from 05:00)" }]),
     );
     expect(due.some((r) => r.label.includes("travel day"))).toBe(false);
+  });
+});
+
+// Alex, 08:24 Dec 3 ("Yes" to "Overdue photos while flying: should they stop locking while you're
+// travelling?"): while a travel day covers now, last night's overdue photos and penances stay owed
+// and payable but don't lock. Live zones: Jakarta to Hong Kong is a 1 h shift (no travel day), so the
+// one window is the landing's, from Hong Kong's last report 2026-12-02T00:26:41Z (08:26 HKT Dec 2) to
+// 2026-12-04T03:24:18Z.
+describe("travel day: overdue photos and penances are owed but don't lock while travelling", () => {
+  beforeEach(() => setZoneHistory(LIVE_ZONES));
+  afterAll(() => setZoneHistory(undefined));
+
+  const BEFORE = Date.parse("2026-12-02T00:00:00Z"); // 08:00 HKT Dec 2, before the window
+  const FLYING = Date.parse("2026-12-02T06:00:00Z"); // 14:00 HKT Dec 2, inside the window
+  const AFTER = Date.parse("2026-12-04T04:00:00Z"); // 21:00 Dec 3 Vancouver, after the window
+  const NIGHT = "2026-12-01/night-teeth";
+  const SHOWER = "2026-12-01/shower";
+
+  function owing() {
+    const s = liveState();
+    // Dec 1's night teeth and shower missed (armed 00:00 WIB Dec 2, before the window): overdue all Dec 2.
+    // Live, they were skipped (travel ruling); here they are not, to show what the rule does. Dec 2's
+    // weigh-in and creatine were skipped live too, so only overdue photos and the penance are left.
+    const at = "2026-12-02T00:41:16.773Z";
+    s.skips = [
+      { day: "2026-12-02", item: "morning-weight", at, by: "Bubble", reason: "travel" },
+      { day: "2026-12-02", item: "morning-creatine", at, by: "Bubble", reason: "travel" },
+    ];
+    s.debts = [
+      {
+        id: "2026-11-30-1",
+        at: "2026-11-30T10:00:00.000Z",
+        skipped: ["shower"],
+        status: "penance",
+        penance: { description: "ten push-ups", setAt: "2026-11-30T11:00:00.000Z" },
+      } as any,
+    ];
+    return s;
+  }
+
+  test("on a normal day (before the window) the overdue photos and the penance lock", () => {
+    expect(inTransit(BEFORE)).toBe(false);
+    expect(outstanding(owing(), BEFORE).map((r) => r.slot)).toEqual(
+      expect.arrayContaining([NIGHT, SHOWER, "penance/2026-11-30-1"]),
+    );
+  });
+
+  test("while travelling they don't lock, still show as owed, and still take their photo", () => {
+    expect(inTransit(FLYING)).toBe(true);
+    const s = owing();
+    expect(outstanding(s, FLYING)).toEqual([]);
+    expect(dueToday(s, FLYING)).toEqual(
+      expect.arrayContaining([
+        { slot: SHOWER, kind: "shower", label: "shower photo (overdue from Dec 1, travel day: doesn't lock)" },
+        { slot: NIGHT, kind: "teeth", label: "night teeth photo (overdue from Dec 1, travel day: doesn't lock)" },
+      ]),
+    );
+    expect(candidateSlots(s, "teeth", FLYING)).toContain(NIGHT);
+    expect(candidateSlots(s, "shower", FLYING)).toContain(SHOWER);
+    expect(candidateSlots(s, "penance", FLYING)).toEqual(["penance/2026-11-30-1"]);
+  });
+
+  test("a skipped overdue slot stays skipped while travelling", () => {
+    const s = owing();
+    s.skips!.push({ day: "2026-12-01", item: "shower", at: new Date(BEFORE).toISOString(), by: "Bubble", reason: "test" });
+    expect(dueToday(s, FLYING).map((r) => r.slot)).not.toContain(SHOWER);
+    expect(candidateSlots(s, "shower", FLYING)).not.toContain(SHOWER);
+  });
+
+  test("a penance from before the travel day is still owed after it and locks again", () => {
+    expect(inTransit(AFTER)).toBe(false);
+    expect(outstanding(owing(), AFTER).map((r) => r.slot)).toContain("penance/2026-11-30-1");
+  });
+
+  // Round 2 (Bubble's ruling (a), Dec 3 08:50): a held overdue photo never locks again; if still
+  // owed when the travel day ends it is charged once as a debt (source "travel").
+  const MIDNIGHT = Date.parse("2026-12-02T16:30:00Z"); // 00:30 HKT Dec 3, inside the window
+  const LANDED = Date.parse("2026-12-03T15:00:00Z"); // 08:00 Dec 3 Vancouver, inside the window
+
+  test("across local midnight in the window the held photos stay listed and payable", () => {
+    const s = owing();
+    for (const at of [MIDNIGHT, LANDED]) {
+      expect(inTransit(at)).toBe(true);
+      expect(outstanding(s, at).map((r) => r.slot)).not.toContain(NIGHT);
+      expect(dueToday(s, at)).toEqual(
+        expect.arrayContaining([
+          { slot: SHOWER, kind: "shower", label: "shower photo (overdue from Dec 1, travel day: doesn't lock)" },
+          { slot: NIGHT, kind: "teeth", label: "night teeth photo (overdue from Dec 1, travel day: doesn't lock)" },
+        ]),
+      );
+      expect(candidateSlots(s, "teeth", at)).toContain(NIGHT);
+      expect(candidateSlots(s, "shower", at)).toContain(SHOWER);
+      expect(chargeTravelHolds(s, at)).toEqual([]);
+    }
+  });
+
+  test("when the window ends the still-owed held photos are charged exactly once, and never lock", () => {
+    const s = owing();
+    const debts = chargeTravelHolds(s, AFTER);
+    expect(debts.map((d) => d.travelSlot).sort()).toEqual([NIGHT, SHOWER]);
+    expect(debts.every((d) => d.source === "travel" && d.status === "open" && d.at === "2026-12-04T03:24:18.508Z")).toBe(true);
+    expect(debts.map((d) => d.id).sort()).toEqual(["2026-12-03-travel-1", "2026-12-03-travel-2"]);
+    expect(chargeTravelHolds(s, AFTER)).toEqual([]);
+    // A restart reloads the state: still once.
+    expect(chargeTravelHolds(JSON.parse(JSON.stringify(s)), AFTER + 3_600_000)).toEqual([]);
+    expect(outstanding(s, AFTER).map((r) => r.slot)).not.toContain(NIGHT);
+    expect(outstanding(s, AFTER).map((r) => r.slot)).not.toContain(SHOWER);
+    expect(candidateSlots(s, "teeth", AFTER)).not.toContain(NIGHT);
+    expect(candidateSlots(s, "shower", AFTER)).not.toContain(SHOWER);
+  });
+
+  test("a paid or skipped twin is not charged", () => {
+    const s = owing();
+    s.filled[SHOWER] = new Date(FLYING).toISOString();
+    expect(skipItem(s, NIGHT, { by: "Bubble", reason: "test" }, FLYING).ok).toBe(true);
+    expect(chargeTravelHolds(s, AFTER)).toEqual([]);
+  });
+
+  test("a photo already covered by a BYPASS or Emergency debt is not charged again", () => {
+    const s = owing();
+    s.debts.push({ id: "2026-12-02-shield-9", at: new Date(FLYING).toISOString(), skipped: ["x"], items: ["shower"], itemsComplete: false, status: "open" } as Debt);
+    expect(chargeTravelHolds(s, AFTER).map((d) => d.travelSlot)).toEqual([NIGHT]);
+  });
+
+  test("a ruling on a shield debt can name a held slot to skip, and a skipped one isn't charged (L2)", () => {
+    const s = owing();
+    const debt = { id: "2026-12-02-shield-9", at: new Date(FLYING).toISOString(), skipped: ["x"], items: ["shower"], itemsComplete: false, status: "open" } as Debt;
+    const r = skipRuledItems(s, debt, ["shower"], "Bubble", "test", FLYING);
+    expect(r.notSkippedWhy.shower?.skipTarget).toBe(SHOWER);
+    expect(skipItem(s, r.notSkippedWhy.shower!.skipTarget!, { by: "Bubble", reason: "test" }, FLYING).ok).toBe(true);
+    expect(chargeTravelHolds(s, AFTER).map((d) => d.travelSlot)).toEqual([NIGHT]);
+  });
+
+  // A manual zone flip while photos lock: Vancouver -> Tokyo at 08:00 PST Dec 14, Dec 13's night unpaid.
+  const FLIP_ZONES: ZoneChange[] = [
+    { zone: "America/Vancouver", from: "2026-11-03T14:47:15.067Z", seenAt: "2026-12-14T15:30:00Z" },
+    { zone: "Asia/Tokyo", from: "2026-12-14T16:00:00Z", seenAt: "2026-12-14T16:00:00Z" },
+  ];
+  const flipState = () => {
+    const s = emptyState("2026-10-01T00:00:00Z");
+    s.filled["2026-12-14/morning-teeth"] = "2026-12-14T14:00:00.000Z";
+    return s;
+  };
+
+  test("a manual zone flip while photos lock turns them into a debt, not a clean slate", () => {
+    setZoneHistory(FLIP_ZONES.slice(0, 1));
+    expect(outstanding(flipState(), Date.parse("2026-12-14T15:45:00Z")).map((r) => r.slot)).toEqual(
+      expect.arrayContaining(["2026-12-13/shower", "2026-12-13/night-teeth"]),
+    );
+    setZoneHistory(FLIP_ZONES);
+    const s = flipState();
+    expect(outstanding(s, Date.parse("2026-12-14T16:05:00Z"))).toEqual([]);
+    expect(chargeTravelHolds(s, Date.parse("2026-12-15T15:59:00Z"))).toEqual([]);
+    expect(chargeTravelHolds(s, Date.parse("2026-12-15T16:01:00Z")).map((d) => d.travelSlot)).toEqual(
+      expect.arrayContaining(["2026-12-13/shower", "2026-12-13/night-teeth"]),
+    );
+  });
+
+  test("a held photo can't be moved: a move would promise a lock that never comes and then charge it (L1)", () => {
+    setZoneHistory(FLIP_ZONES);
+    // 01:05 JST Dec 15: Dec 14's photos are overdue and before 04:00, so movable on a normal night.
+    const movable = movableSlots(flipState(), Date.parse("2026-12-14T16:05:00Z"));
+    expect(movable).not.toContain("2026-12-14/shower");
+    expect(movable).not.toContain("2026-12-14/night-teeth");
+  });
+
+  test("travel days that ended before this release are never charged", () => {
+    setZoneHistory([
+      { zone: "America/Vancouver", from: "2026-10-01T00:00:00Z", seenAt: "2026-11-05T05:00:00Z" },
+      { zone: "Asia/Jakarta", from: "2026-11-05T06:00:00Z", seenAt: "2026-11-05T06:00:00Z" },
+    ]);
+    expect(chargeTravelHolds(emptyState("2026-10-01T00:00:00Z"), Date.parse("2026-11-07T00:00:00Z"))).toEqual([]);
   });
 });
 
@@ -298,5 +486,125 @@ describe("travel day through the gate (fake classifier)", () => {
     expect(status.outstanding.map((r) => r.slot)).toEqual(
       expect.arrayContaining(["2026-12-04/morning-teeth", "2026-12-04/morning-weight", "2026-12-04/morning-creatine"]),
     );
+  });
+
+  const v1 = async (zone?: string) => {
+    const headers: Record<string, string> = { authorization: "Bearer phone" };
+    if (zone) headers["x-device-time-zone"] = zone;
+    const request = new Request("http://localhost/hygiene/api/v1/status", { headers });
+    return (await (await handleHygieneApi(request, new URL(request.url)))!.json()) as any;
+  };
+  const withPhone = async (fn: () => Promise<void>) => {
+    setAuthenticator(async (token) => (token === "phone" ? { id: "phone-1", name: "iphone", role: "phone" } : null));
+    try {
+      await fn();
+    } finally {
+      setAuthenticator();
+    }
+  };
+
+  // Live, Dec 1's shower and night teeth were ruled skipped; liveState() leaves them owed to show the charge.
+  test("a status read after the travel day charges the held Dec 1 photos once, and it survives a restart", async () => {
+    await withPhone(async () => {
+      clock = Date.parse("2026-12-03T15:16:00Z");
+      expect((await v1()).open_debts).toEqual([]);
+      clock = Date.parse("2026-12-04T04:00:00Z");
+      const after = await v1();
+      const travel = after.open_debts.filter((d: { source: string }) => d.source === "travel");
+      expect(travel.map((d: { id: string }) => d.id).sort()).toEqual(["2026-12-03-travel-1", "2026-12-03-travel-2"]);
+      resetGateCache();
+      clock += 3_600_000;
+      await v1();
+      const s = await stored();
+      expect(s.debts.filter((d: { source?: string }) => d.source === "travel").map((d: { travelSlot: string }) => d.travelSlot).sort()).toEqual([
+        "2026-12-01/night-teeth",
+        "2026-12-01/shower",
+      ]);
+      expect(after.outstanding.map((r: { slot: string }) => r.slot)).not.toContain("2026-12-01/shower");
+    });
+  });
+
+  test("end to end: the phone flips its zone while last night's photos lock; they become a debt at the end", async () => {
+    const s = emptyState("2026-10-01T00:00:00Z");
+    s.filled["2026-12-14/morning-teeth"] = "2026-12-14T14:00:00.000Z";
+    s.zones = [{ zone: "America/Vancouver", from: "2026-11-03T14:47:15.067Z", seenAt: "2026-12-14T15:00:00.000Z" }];
+    await writeFile(process.env.HYGIENE_GATE_STATE!, JSON.stringify(s));
+    resetGateCache();
+    await withPhone(async () => {
+      clock = Date.parse("2026-12-14T15:45:00Z"); // 07:45 PST: Dec 13's photos lock
+      const locked = await v1("America/Vancouver");
+      expect(locked.state).toBe("armed");
+      expect(locked.outstanding.map((r: { slot: string }) => r.slot)).toEqual(
+        expect.arrayContaining(["2026-12-13/shower", "2026-12-13/night-teeth"]),
+      );
+      clock = Date.parse("2026-12-14T16:00:00Z");
+      const flipped = await v1("Asia/Tokyo");
+      expect(flipped.state).toBe("clear");
+      expect(flipped.travel_day_until).toBe("2026-12-15T16:00:00.000Z");
+      clock = Date.parse("2026-12-15T16:01:00Z");
+      const ended = await v1("Asia/Tokyo");
+      const slots = (await stored()).debts.filter((d: { source?: string }) => d.source === "travel").map((d: { travelSlot: string }) => d.travelSlot);
+      expect(slots).toEqual(expect.arrayContaining(["2026-12-13/shower", "2026-12-13/night-teeth"]));
+      expect(ended.open_debts.length).toBe(slots.length);
+    });
+  });
+
+  // Copernicus M (review, Dec 3): a landing report backdates its travel day over the flight. An
+  // Emergency tap made before that report, while a penance locked, must keep its charge.
+  describe("Emergency taps around a landing report", () => {
+    const TAP = "2026-12-03T03:20:00.000Z"; // before the 03:24:18Z landing report, inside the backdated window
+    const tapState = (zones: ZoneChange[]) => {
+      const s = liveState();
+      s.zones = zones;
+      const at = "2026-12-02T00:41:16.773Z";
+      s.skips = [
+        { day: "2026-12-01", item: "shower", at, by: "Bubble", reason: "travel" },
+        { day: "2026-12-01", item: "night-teeth", at, by: "Bubble", reason: "travel" },
+        { day: "2026-12-02", item: "morning-weight", at, by: "Bubble", reason: "travel" },
+        { day: "2026-12-02", item: "morning-creatine", at, by: "Bubble", reason: "travel" },
+        { day: "2026-12-03", item: "morning-weight", at, by: "Bubble", reason: "travel" },
+        { day: "2026-12-03", item: "morning-creatine", at, by: "Bubble", reason: "travel" },
+      ];
+      s.filled["2026-12-02/night-teeth"] = "2026-12-02T15:00:00.000Z";
+      s.filled["2026-12-03/morning-teeth"] = "2026-12-02T22:00:00.000Z";
+      s.debts = [
+        {
+          id: "2026-12-01-1",
+          at: "2026-12-01T10:00:00.000Z",
+          skipped: ["shower"],
+          status: "penance",
+          penance: { description: "ten push-ups", setAt: "2026-12-01T11:00:00.000Z" },
+        } as Debt,
+      ];
+      return s;
+    };
+    const BEFORE_LANDING = LIVE_ZONES.slice(0, -1);
+    const tap = async (at: string) => shieldBypass({ minutes: 15, source: "cairn-shield", at });
+
+    test("reported before the landing report: charged", async () => {
+      await writeFile(process.env.HYGIENE_GATE_STATE!, JSON.stringify(tapState(BEFORE_LANDING)));
+      resetGateCache();
+      clock = Date.parse("2026-12-03T03:22:00Z");
+      const r = await tap(TAP);
+      expect(r.ok && r.debt_id).toBeTruthy();
+    });
+
+    test("reported after the landing report backdated the travel day over it: still charged", async () => {
+      await writeFile(process.env.HYGIENE_GATE_STATE!, JSON.stringify(tapState(LIVE_ZONES)));
+      resetGateCache();
+      clock = Date.parse("2026-12-03T03:30:00Z");
+      expect(gateStatus().state).toBe("clear");
+      const r = await tap(TAP);
+      expect(r.ok && r.debt_id).toBeTruthy();
+    });
+
+    test("a tap really made after the landing report, while nothing locks: free", async () => {
+      await writeFile(process.env.HYGIENE_GATE_STATE!, JSON.stringify(tapState(LIVE_ZONES)));
+      resetGateCache();
+      clock = Date.parse("2026-12-03T03:30:00Z");
+      const r = await tap("2026-12-03T03:28:00.000Z");
+      expect(r.ok).toBe(true);
+      expect(r.ok && r.debt_id).toBeNull();
+    });
   });
 });
