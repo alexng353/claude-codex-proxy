@@ -67,6 +67,7 @@ import {
   outstanding,
   partsOf,
   slotLabel,
+  travelDayEnd,
   travelExcused,
   wantedKinds,
   walkStartedAt,
@@ -1807,6 +1808,7 @@ export function gateStatus() {
   const due = outstanding(state, now);
   const bypass = bypassActive(state, now);
   const gateState = disabled ? "disabled" : due.length === 0 ? "clear" : bypass ? "bypassed" : "armed";
+  const travelEnd = travelDayEnd(now);
   return {
     screen_time: screenTimeView(state, now),
     bedtime_free: bedtimeFreeStatus(state, now),
@@ -1820,6 +1822,9 @@ export function gateStatus() {
     badge: gateState === "armed" ? due.length : 0,
     now: new Date(now).toISOString(),
     zone: zoneAt(now),
+    // Additive (Dec 3): while a travel day covers now, when it ends. Slots it excuses are in
+    // dueToday labelled "travel day: doesn't lock"; they take photos but never lock.
+    ...(travelEnd !== null ? { travelDayUntil: new Date(travelEnd).toISOString() } : {}),
     startsAt: state.startsAt,
     outstanding: due.map(({ slot, kind, label }) => ({ slot, kind, label })),
     dueToday: dueToday(state, now).map(({ slot, kind, label }) => ({ slot, kind, label })),
