@@ -386,6 +386,12 @@ export function inTransit(ms: number): boolean {
   return transitWindows.some(([from, to]) => from < ms && ms < to);
 }
 
+/** When the travel day covering `ms` ends (ms epoch), or null outside one. */
+export function travelDayEnd(ms: number): number | null {
+  const ends = transitWindows.filter(([from, to]) => from < ms && ms < to).map(([, to]) => to);
+  return ends.length ? Math.max(...ends) : null;
+}
+
 // Offsets come from the system zone database (src/zone.ts), not from Intl:
 // bun's bundled ICU still had BC falling back to PST on 2026-11-01, an hour
 // off Alex's clock. The zone follows the phone (zoneAt).
@@ -886,14 +892,17 @@ export function dueToday(state: GateState, now: number): Requirement[] {
           : `night teeth photo (${tonight}17:00 to midnight)`,
     });
   const morningPending = minutes < MORNING_MINUTE || delayActive(state, now);
-  if (morningPending && !state.filled[slot.morning(day)] && enforced(state, slot.morning(day), now))
-    result.push({ slot: slot.morning(day), kind: "teeth", label: "morning teeth photo (from 05:00)" });
-  if (morningPending && !state.filled[slot.weight(day)] && enforced(state, slot.weight(day), now))
-    result.push({ slot: slot.weight(day), kind: "weight", label: "morning weigh-in photo (from 05:00)" });
-  if (morningPending && !state.filled[slot.creatine(day)] && enforced(state, slot.creatine(day), now))
-    result.push({ slot: slot.creatine(day), kind: "creatine", label: "morning creatine photo (from 05:00)" });
-  if (morningPending && !state.filled[slot.walk(day)] && enforced(state, slot.walk(day), now))
-    result.push({ slot: slot.walk(day), kind: "walk", label: "15-min outdoor walk (from 05:00)" });
+  const morning = (name: string, kind: ProofKind, what: string) => {
+    if (state.filled[name]) return;
+    if (morningPending && enforced(state, name, now)) result.push({ slot: name, kind, label: `${what} (from 05:00)` });
+    // A travel day excuses it: it still takes its photo today (candidateSlots) but never locks.
+    else if (travelExcused(state, name, now))
+      result.push({ slot: name, kind, label: `${what} (${minutes < MORNING_MINUTE ? "from 05:00, " : ""}travel day: doesn't lock)` });
+  };
+  morning(slot.morning(day), "teeth", "morning teeth photo");
+  morning(slot.weight(day), "weight", "morning weigh-in photo");
+  morning(slot.creatine(day), "creatine", "morning creatine photo");
+  morning(slot.walk(day), "walk", "15-min outdoor walk");
   for (const name of new Set((state.moves ?? []).map((m) => m.slot))) {
     if (!movedAway(state, name, now) || state.filled[name] || !enforced(state, name, now)) continue;
     const label = `${slotLabel(name, state)}: moved to ${clockLabel(movedTo(state, name, now)!)}`;
