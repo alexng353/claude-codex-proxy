@@ -97,6 +97,8 @@ export type ImageRecord = {
    * ordinary credit uses the processing date.
    */
   sentAt?: string;
+  /** This writer validated capture versus effective send; absent on legacy records. */
+  travelTimingValidated?: boolean;
   /**
    * A rejection the gate got wrong, set by hand. Display only: gate events say "later annulled"
    * (a rejected record already counts against nothing).
@@ -191,7 +193,7 @@ export type HiddenNote = { thread: string; key: string; debtId: string; text: st
 
 export type SlotArm = { at: string; zone: string; ordinaryUntil: string; travelExemptWindowId?: string };
 export type TravelWindow = { id: string; from: string; knownAt: string; to: string; heldSlots: string[] };
-export type TravelSettlement = { slot: string; windowId: string; windowEnd: string; at: string; outcome: "charged" | "exempt"; why?: string; debtId?: string; paidLateAt?: string };
+export type TravelSettlement = { slot: string; windowId: string; windowEnd: string; at: string; outcome: "charged" | "exempt"; why?: string; debtId?: string; paidLateAt?: string; resolution?: { kind: "paid-late"; at: string } };
 export type GateState = {
   travelChargeFrom?: string;
   travelLedgerVersion?: 1;
@@ -998,7 +1000,8 @@ function membersAtGrant(state: GateState, from: number, known: number, backdated
       const name = `${day}/${item}`;
       const arm = armRecord(state, name);
       const at = Date.parse(arm.at);
-      const overdue = (item === "shower" || item === "night-teeth") && at <= from && from < Date.parse(arm.ordinaryUntil);
+      const overdue = (backdatedHeld || item === "shower" || item === "night-teeth" ||
+        Date.parse(state.travelChargeFrom ?? "9999-01-01") < Date.parse(arm.ordinaryUntil)) && at <= from && from < Date.parse(arm.ordinaryUntil);
       const backdated = backdatedHeld && from <= at && at < known;
       if ((overdue || backdated) && eligibleArm(state, name, arm) && !arm.travelExemptWindowId) members.push(name);
     }
@@ -1021,7 +1024,8 @@ function settlementFor(state: GateState, name: string): TravelSettlement | undef
   return state.travelSettled?.find(s => s.slot === name);
 }
 function travelClosed(state: GateState, name: string, at: number): boolean {
-  if (settlementFor(state, name)?.outcome === "exempt") return true;
+  const settlement = settlementFor(state, name);
+  if (settlement?.outcome === "exempt" || settlement?.resolution) return true;
   const window = travelWindowFor(state, name);
   return !!window && at >= Date.parse(window.to);
 }
@@ -1037,8 +1041,8 @@ function armExcused(state: GateState, name: string): boolean {
 export function advanceTravelLedger(state: GateState, now: number): void {
   if (!state.travelLedgerVersion) {
     const windows = windowsFor(state);
-    const activated = Date.parse(state.travelChargeFrom ?? new Date(now).toISOString());
-    state.travelWindows = windows.filter(w => Date.parse(w.to) >= activated);
+    // Ended grants still excuse live arms; chargeTravelHolds applies the activation cutoff.
+    state.travelWindows = windows;
     const last = windows.at(-1);
     if (last) state.lastTravelGrantAt = last.knownAt;
     state.zoneReportsThrough = new Date(zoneHistory.at(-1)?.from ?? now).toISOString();
@@ -1107,7 +1111,7 @@ function timelyProof(state: GateState, name: string, end: number): ImageRecord |
     const received = Date.parse(r.at);
     const sent = Date.parse(r.sentAt ?? r.at);
     const capture = r.capturedAt ? Date.parse(r.capturedAt) : undefined;
-    return sent < end && sent <= received && received - sent <= SENT_AT_MAX_DELAY_MS &&
+    return r.travelTimingValidated === true && sent < end && sent <= received && received - sent <= SENT_AT_MAX_DELAY_MS &&
       (capture === undefined || capture - sent <= EXIF_FUTURE_SLACK_MS);
   });
 }
@@ -1167,7 +1171,7 @@ export function settleLateProof(state: GateState, name: string, sent: number, no
   debt.status = "justified"; debt.reasonClass = "other";
   debt.reason = "photo sent before the travel day ended, delivered after";
   debt.ruledAt = record.paidLateAt; delete debt.penance;
-  record.outcome = "exempt"; record.why = "sent";
+  record.resolution = { kind: "paid-late", at: record.paidLateAt };
   return debt;
 }
 
@@ -1544,37 +1548,40 @@ export function candidateSlots(state: GateState, kind: ProofKind, now: number, s
   const yesterday = addDays(day, -1);
   const sent = sentAt ?? now;
   const open = (name: string) => slotOpen(state, name, now);
-  const held = heldSlots(state, sent).filter(name => slotKind(name) === kind);
+  const heldEligible = (name: string) => !travelWindowFor(state, name) ||
+    (heldSlots(state, sent).includes(name) && (!itemKey(name).startsWith("morning-") || sent >= armMs(state, name)));
+  const unique = (names: string[]) => [...new Set(names)].filter(heldEligible);
+  const held = heldSlots(state, sent).filter(name => slotKind(name) === kind && heldEligible(name));
   if (kind === "penance") return openPenance(state).map((d) => slot.penance(d.id)).filter(open);
   if (kind === "weight" || kind === "creatine") {
     const name = kind === "weight" ? slot.weight(day) : slot.creatine(day);
     const ordinary = minutes >= MORNING_MINUTE && open(name) && takesPhoto(state, name, now) ? [name] : [];
-    return [...new Set([...held, ...ordinary])];
+    return unique([...held, ...ordinary]);
   }
   if (kind === "walk") {
     const ordinary = minutes >= MORNING_MINUTE && open(slot.walk(day)) && takesPhoto(state, slot.walk(day), now) ? [slot.walk(day)] : [];
     // A held walk keeps its original date for both photos and the duration check.
-    return [...new Set([...held, ...ordinary])].map(name => state.filled[`${name}-start`] ? name : `${name}-start`);
+    return unique([...held, ...ordinary]).map(name => state.filled[`${name}-start`] ? name : `${name}-start`);
   }
   if (kind === "shower") {
     const result: string[] = [...held];
     if (open(slot.shower(yesterday)) && enforced(state, slot.shower(yesterday), now))
       result.push(slot.shower(yesterday));
     if (open(slot.shower(day))) result.push(slot.shower(day));
-    return [...new Set(result)];
+    return unique(result);
   }
   const result: string[] = [...held];
   if (open(slot.night(yesterday)) && enforced(state, slot.night(yesterday), now))
     result.push(slot.night(yesterday));
   if (minutes >= MORNING_MINUTE && open(slot.morning(day))) result.push(slot.morning(day));
   if (minutes >= NIGHT_TEETH_MINUTE && open(slot.night(day))) result.push(slot.night(day));
-  return [...new Set(result)];
+  return unique(result);
 }
 
 /** Proof kinds worth asking the classifier about right now. */
-export function wantedKinds(state: GateState, now: number): ProofKind[] {
+export function wantedKinds(state: GateState, now: number, sentAt?: number): ProofKind[] {
   return (["teeth", "shower", "weight", "creatine", "walk", "penance"] as const).filter(
-    (kind) => candidateSlots(state, kind, now).length > 0,
+    (kind) => candidateSlots(state, kind, now, sentAt).length > 0,
   );
 }
 

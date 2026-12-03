@@ -574,7 +574,7 @@ describe("BYPASS, debt and penance", () => {
     const state = JSON.parse(raw);
     const accepted = state.images.find((i: { verdict: string }) => i.verdict === "accepted");
     expect(accepted).toMatchObject({ slot: `${DAY}/morning-teeth`, kind: "teeth" });
-    expect(Object.keys(accepted).sort()).toEqual(["at", "confidence", "dhash", "file", "kind", "locked", "reason", "sha256", "slot", "source", "verdict"]);
+    expect(Object.keys(accepted).sort()).toEqual(["at", "capturedAt", "confidence", "dhash", "file", "kind", "locked", "reason", "sentAt", "sha256", "slot", "source", "travelTimingValidated", "verdict"]);
     expect(accepted.locked).toBe(true);
     const root = process.env.HYGIENE_PHOTO_DIR!;
     expect(accepted.file).toBe(join(root, "2026", "10", "08", `teeth-060000-${accepted.sha256.slice(0, 8)}.jpg`));

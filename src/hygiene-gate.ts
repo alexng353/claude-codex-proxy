@@ -776,7 +776,7 @@ async function checkImage(
   if (previous) return { line: null, record: previous };
   const slotsFor = (kind: ProofKind) =>
     candidateSlots(state, kind, now, sentAt).filter((name) => !only || (kind === only.kind && only.slot(name)));
-  const kinds = only ? (slotsFor(only.kind).length ? [only.kind] : []) : wantedKinds(state, now);
+  const kinds = only ? (slotsFor(only.kind).length ? [only.kind] : []) : wantedKinds(state, now, sentAt);
   if (!kinds.length) return { line: only ? "❌ nothing of that kind is due right now." : null };
   const record: ImageRecord = {
     sha256: hash,
@@ -815,6 +815,8 @@ async function checkImage(
     state.images.push({ ...record, verdict: "stale", reason: `taken ${minutes} min before sending` });
     return { line: `❌ photo rejected: its camera timestamp is ${minutes} minutes old (limit 30).` };
   }
+  record.travelTimingValidated = true;
+  record.capturedAt = taken !== null && Number.isFinite(taken) ? new Date(taken).toISOString() : null;
   // Classification and credit must refer to the same eligible (possibly explicitly targeted) debt.
   const penanceSlot = slotsFor("penance")[0];
   const penance = state.debts.find(d => `penance/${d.id}` === penanceSlot);
@@ -1414,6 +1416,7 @@ export type GateOrigin = { machine?: string; deferOutageDelivery?: boolean };
 
 export async function gateRequest(request: ResponsesRequest, origin: GateOrigin = {}): Promise<GateDecision> {
   if (gateDisabled()) return forward(request);
+  const receivedAt = deps.now();
   const remote = remoteGate();
   if (remote) {
     try {
@@ -1433,7 +1436,7 @@ export async function gateRequest(request: ResponsesRequest, origin: GateOrigin 
     if (!photoChecking(statePath())) await refreshIfDeciding(gymHost, state.gym, 60_000, deps.gymRefreshMs);
     const checking = checkingReply(request, turn, loadState(), origin);
     if (checking) return checking;
-    return await serialized(() => decideHumanTurn(request, turn, origin));
+    return await serialized(() => decideHumanTurn(request, turn, origin, receivedAt));
   } catch (error) {
     console.error("hygiene-gate: failed open:", (error as Error).message);
     return forward(deliverForOutage(request, deps.now(), !origin.deferOutageDelivery), true);
@@ -1507,6 +1510,7 @@ async function decideHumanTurn(
   request: ResponsesRequest,
   turn: Extract<ReturnType<typeof classifyTurn>, { type: "human" }>,
   origin: GateOrigin,
+  receivedAt: number,
 ): Promise<GateDecision> {
   const state = structuredClone(loadState());
   const now = deps.now();
@@ -1558,7 +1562,7 @@ async function decideHumanTurn(
   let attachments = 0;
   for (const image of turn.images) {
     const before = state.images.length;
-    const outcome = await checkImageRecorded(state, image.url, { thread, key: keys.get(image.item) ?? "" }, now);
+    const outcome = await checkImageRecorded(state, image.url, { thread, key: keys.get(image.item) ?? "" }, now, undefined, receivedAt);
     if (outcome.line) lines.push(outcome.line);
     if (!outcome.record || !isWithheld(outcome.record)) attachments++;
     if (state.images.length !== before || outcome.gym) dirty = true;

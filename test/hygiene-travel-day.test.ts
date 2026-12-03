@@ -469,7 +469,7 @@ describe("travel day: overdue photos and penances are owed but don't lock while 
     expect(outstanding(s, after).map((r) => r.slot)).not.toContain("2026-12-13/night-teeth");
     expect(candidateSlots(s, "shower", after)).not.toContain("2026-12-13/shower");
     expect(candidateSlots(s, "teeth", after)).not.toContain("2026-12-13/night-teeth");
-    expect(travelSlots(chargeTravelHolds(s, after))).toEqual(PAIR13);
+    expect(travelSlots(chargeTravelHolds(s, after))).toEqual([...PAIR13, "2026-12-14/morning-teeth"]);
     expect(chargeTravelHolds(s, after + 60_000)).toEqual([]);
   });
 
@@ -547,14 +547,14 @@ describe("travel day: overdue photos and penances are owed but don't lock while 
     s.travelChargeFrom = "2026-12-05T00:00:00.000Z";
     // The Tokyo trip ends and is settled (its held pair charged) by the first read after it.
     const first = chargeTravelHolds(s, Date.parse("2026-12-11T01:00:00Z"));
-    expect(first.length).toBe(2);
+    expect(first.map(d => d.travelSlot).sort()).toEqual(["2026-12-08/night-teeth", "2026-12-08/shower", "2026-12-09/morning-teeth"]);
     // A year on, noteDeviceZone keeps only London; the history now reads as one Vancouver -> London
     // shift with no earlier grant. A restart rebuilds the windows from that.
     const later = JSON.parse(JSON.stringify(s));
     later.zones = [zones[2]];
     setZoneHistory(later.zones);
     expect(chargeTravelHolds(later, Date.parse("2028-01-20T00:00:00Z"))).toEqual([]);
-    expect(later.debts.length).toBe(2);
+    expect(later.debts).toEqual(first);
   });
 
   test("a photo sent before the window ended still pays a held slot when it is checked after (L3)", () => {
@@ -934,7 +934,8 @@ describe("travel day through the gate (fake classifier)", () => {
       expect(open.map((d) => d.travelSlot)).toEqual(["2026-12-01/night-teeth"]);
       expect(status.openDebts.map((d: Debt) => d.id)).toEqual(open.map((d) => d.id));
       const settled = (s.travelSettled as Array<{ slot: string; outcome: string }>).filter((x) => x.slot === "2026-12-01/shower");
-      expect(settled.map((x) => x.outcome)).toEqual(["exempt"]);
+      expect(settled.map((x) => x.outcome)).toEqual(["charged"]);
+      expect((settled[0] as any).resolution.kind).toBe("paid-late");
     });
 
   test("a late-delivered proof also retires a penance already ruled on its travel debt", async () => {
@@ -950,6 +951,7 @@ describe("travel day through the gate (fake classifier)", () => {
     expect(r.slot).toBe("2026-12-01/shower");
     resetGateCache();
     const after = (await travelDebts()).find((d) => d.id === debt.id)!;
+    expect(((await stored()).travelSettled as any[]).find(r => r.debtId === debt.id).outcome).toBe("charged");
     expect(after.status).toBe("justified");
     expect(after.penance).toBeUndefined();
     expect((await statusGet()).openDebts.map((d: Debt) => d.id)).not.toContain(debt.id);
@@ -987,7 +989,7 @@ describe("travel day through the gate (fake classifier)", () => {
     expect(r.slot).toBe("2026-12-13/shower");
     clock = Date.parse("2026-12-15T00:00:00Z"); // after the window (ends 23:30Z Dec 14)
     await statusGet();
-    expect((await travelDebts()).map((d) => d.travelSlot)).toEqual(["2026-12-13/night-teeth"]);
+    expect((await travelDebts()).map((d) => d.travelSlot)).toEqual(["2026-12-13/night-teeth", "2026-12-14/morning-teeth"]);
   });
 
   // Fix 3 (Descartes M): an unskip after expiry can't turn a skipped-at-expiry photo into a debt.
@@ -1066,6 +1068,64 @@ describe("travel day through the gate (fake classifier)", () => {
       await first;
       expect((await pending).slot).toBe("2026-12-01/shower");
     });
+
+  test("ordinary yesterday alias respects the held shower skip at send", async () => {
+    const s = emptyState("2026-10-01T00:00:00Z");
+    s.travelChargeFrom = "2026-12-01T00:00:00Z";
+    s.zones = [
+      { zone: "America/Vancouver", from: "2026-11-01T00:00:00Z", seenAt: "2026-12-03T16:00:00Z" },
+      { zone: "America/Halifax", from: "2026-12-03T16:15:00Z", seenAt: "2026-12-03T16:15:00Z" },
+    ];
+    await writeFile(process.env.HYGIENE_GATE_STATE!, JSON.stringify(s)); resetGateCache();
+    clock = Date.parse("2026-12-03T16:16:00Z");
+    expect((await post("/hygiene/skip", { target: "2026-12-02/shower", by: "Bubble", reason: "travel" })).status).toBe(200);
+    expect((await stored()).travelWindows).toHaveLength(1);
+    const sent = Date.parse("2026-12-03T20:00:00Z");
+    clock = sent + 60_000;
+    expect((await post("/hygiene/unskip", { target: "2026-12-02/shower", by: "Bubble" })).status).toBe(200);
+    clock += 60_000; verdicts.push(showerVerdict);
+    const r = await submitProof({ mediaType: "image/jpeg", bytes: Buffer.from("same-day-alias") }, { kind: "shower", slot: () => true }, sent);
+    expect(r.slot).toBe("2026-12-03/shower");
+    expect((await stored()).filled["2026-12-02/shower"]).toBeUndefined();
+  });
+
+  test("chat receipt survives waiting for the authority lock across expiry", async () => {
+    clock = END - 500;
+    const holder = Bun.spawn(["nice", "python3", "-c", "import fcntl,sys; f=open(sys.argv[1],'a'); fcntl.flock(f,fcntl.LOCK_EX); print('ready',flush=True); sys.stdin.read(1)", `${process.env.HYGIENE_GATE_STATE}.lock`], { stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+    await holder.stdout.getReader().read();
+    verdicts.push(showerVerdict);
+    const pending = gateRequest(request([user("chat-across-expiry")]));
+    await Bun.sleep(50);
+    clock = END + 500;
+    holder.stdin.write("x"); holder.stdin.end(); await holder.exited;
+    await pending;
+    const image = (await stored()).images.find((r: any) => r.source.thread === THREAD);
+    expect(image.slot).toBe("2026-12-01/shower");
+  });
+
+  for (const boundary of ["expiry", "three hours"]) test(`follower proof uses first authority ingress across ${boundary}`, async () => {
+    const oldRemote = process.env.HYGIENE_GATE_REMOTE;
+    setAuthenticator(async () => ({ id: "phone-1", name: "iphone", role: "phone" }));
+    clock = boundary === "expiry" ? END - 500 : SENT + 3 * 3600_000 - 500;
+    const authority = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async req => {
+      // Transport/buffering consumed time before reaching the authority. A client cannot
+      // extend the allowance with an untrusted receipt header.
+      delete process.env.HYGIENE_GATE_REMOTE; clock += 1000;
+      return (await handleHygieneApi(req, new URL(req.url)))!;
+    } });
+    process.env.HYGIENE_GATE_REMOTE = String(authority.url);
+    verdicts.push(showerVerdict);
+    try {
+      const req = new Request("http://localhost/hygiene/api/v1/proofs", { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer phone", "x-proof-received-at": new Date(END - 1000).toISOString() }, body: JSON.stringify({ kind: "shower", image: photo(`follower-${boundary}`), ...(boundary === "three hours" ? { sent_at: new Date(SENT).toISOString() } : {}) }) });
+      const response = (await handleHygieneApi(req, new URL(req.url)))!;
+      expect(response.status).toBe(200);
+      expect(((await response.json()) as any).slot).toBe("2026-12-03/shower");
+      expect((await stored()).filled["2026-12-01/shower"]).toBeUndefined();
+    } finally {
+      authority.stop(true); setAuthenticator();
+      if (oldRemote === undefined) delete process.env.HYGIENE_GATE_REMOTE; else process.env.HYGIENE_GATE_REMOTE = oldRemote;
+    }
+  });
 
   test("capture after claimed send cannot retire a travel penance", async () => {
     clock = END + 60_000;
