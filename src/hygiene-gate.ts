@@ -81,6 +81,7 @@ import {
   TIME_ZONE,
   MAX_MOVES_PER_DAY,
   allMoves,
+  settleLateProof,
   settleOwed,
   isOverdueItem,
   bedtimeFullFrom,
@@ -119,7 +120,7 @@ import {
   type Classifier,
   type DecodedImage,
 } from "./hygiene-proof";
-import { tryLock, unlock } from "./filelock";
+import { heldHere, tryLock, unlock, withLock } from "./filelock";
 import {
   checkSession,
   stampPlanSettings,
@@ -232,8 +233,53 @@ function defaultStartsAt(now: number): string {
 }
 
 let cache: { path: string; mtimeMs: number; state: GateState } | null = null;
-/** The travel-hold activation instant was set in memory and not yet written (loadState). */
-let activationUnsaved = false;
+
+/**
+ * The first time this gate runs the travel-hold rule: travel days that ended before it are never
+ * charged (a fixed date would bill a trip a late deploy never governed). Written to the state file
+ * by the authority at startup (recordTravelActivation), under the state lock, and set in memory
+ * only once it is on disk, so a restart can never move it past a travel day's end (review r3,
+ * Descartes M). A read-only load (plate-activity, the weight worker) never sets it. A failed write
+ * leaves it unset (nothing is charged) and the retry timer tries again. No file yet: nothing to
+ * govern (no zone history), so nothing is written until the first save.
+ */
+function ensureActivation(state: GateState, path: string): void {
+  if (state.travelChargeFrom || remoteGate()) return;
+  const write = (): string | undefined => {
+    let raw: Record<string, unknown>;
+    try {
+      raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
+    // Another process may have recorded it since this one read the file.
+    if (typeof raw.travelChargeFrom === "string") return raw.travelChargeFrom;
+    const at = new Date(deps.now()).toISOString();
+    const temporary = `${path}.${process.pid}.activation.tmp`;
+    writeFileSync(temporary, `${JSON.stringify({ ...raw, travelChargeFrom: at }, null, 2)}\n`, { mode: 0o600 });
+    renameSync(temporary, path);
+    return at;
+  };
+  const lock = `${path}.lock`;
+  try {
+    const at = heldHere(lock) ? write() : withLock(lock, write);
+    if (at) state.travelChargeFrom = at;
+  } catch (error) {
+    console.error("hygiene-gate: could not record the travel-hold activation; retrying on the next load:", (error as Error).message);
+  }
+}
+
+/** Records the travel-hold activation instant if the state file has none (see ensureActivation). */
+export async function recordTravelActivation(): Promise<void> {
+  if (remoteGate() || loadState().travelChargeFrom) return;
+  await serialized(async () => {
+    const state = structuredClone(loadState());
+    ensureActivation(state, statePath());
+    // The write can keep the file's mtime (same tick), so don't trust the cache to notice it.
+    if (state.travelChargeFrom) cache = null;
+  });
+}
 
 /** Re-read when the file changes, so a hand edit (e.g. startsAt) applies without a restart. */
 export function loadState(): GateState {
@@ -263,13 +309,6 @@ export function loadState(): GateState {
     r.credited = { by: m[2], reason: m[3], at: m[1] };
     delete r.manual;
   }
-  // The first time this gate runs the travel-hold rule: travel days that ended before it are never
-  // charged (review: a fixed date would bill a trip a late deploy never governed). Written by the
-  // next save, which a status read forces (chargeMoves) so a restart can't move it.
-  if (!state.travelChargeFrom) {
-    state.travelChargeFrom = new Date(deps.now()).toISOString();
-    activationUnsaved = true;
-  }
   cache = { path, mtimeMs, state };
   setZoneHistory(state.zones);
   return repairView(state);
@@ -293,7 +332,6 @@ const RETAIN_MS = 400 * 86_400_000;
 function saveState(state: GateState): void {
   const path = statePath();
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  activationUnsaved = false;
   const cutoff = deps.now() - RETAIN_MS;
   state.images = state.images.filter((image) => Date.parse(image.at) >= cutoff);
   state.bypass.history = state.bypass.history.filter((at) => Date.parse(at) >= cutoff);
@@ -562,8 +600,12 @@ function kickWakes(): void {
 
 /** Retry wakes that could not be sent (Today down, daemon restarting). */
 export function startWakeRetries(intervalMs = 30_000): () => Promise<void> {
+  // The authority's startup: record when the travel-hold rule began (retried by the timer if it fails).
+  const activate = () => void recordTravelActivation().catch((error) => console.error("hygiene-gate: travel-hold activation failed:", (error as Error).message));
+  activate();
   const timer = setInterval(() => {
     if (remoteGate()) return;
+    activate();
     if (!gateDisabled()) kickWakes();
     else void flushLockNotices().catch((error) => console.error("hygiene-gate: settings-lock notice flush failed:", (error as Error).message));
   }, intervalMs);
@@ -854,6 +896,10 @@ async function checkImage(
       debt.status = "paid";
     }
   }
+  // A held photo sent before its travel day ended, delivered after a read already charged it: this
+  // photo pays it, so its travel debt closes in this same write (review r3: Erdos M1, Descartes H1).
+  const paidLate = settleLateProof(state, target, sent, now);
+  if (paidLate) console.error(`hygiene-gate: ${target} sent before its travel day ended; closed ${paidLate.id}`);
   let file: string | undefined;
   try {
     // The keepsake never holds a location: every photo is saved with its location tags removed, or not at all.
@@ -1324,7 +1370,7 @@ export async function moveRequest(cmd: MoveCommand, by: string): Promise<MoveOut
   return serialized(async () => {
     const state = structuredClone(loadState());
     const now = deps.now();
-    const charged = settleOwed(state, now) || activationUnsaved;
+    const charged = settleOwed(state, now);
     const outcome = applyMove(state, now, cmd, by);
     if (!outcome.ok) {
       if (charged) saveState(state);
@@ -1346,10 +1392,10 @@ export async function moveRequest(cmd: MoveCommand, by: string): Promise<MoveOut
 export async function chargeMoves(): Promise<void> {
   // The kill switch stops the gate charging anything, like every other gate action.
   if (gateDisabled()) return;
-  if (!settleOwed(structuredClone(loadState()), deps.now()) && !activationUnsaved) return;
+  if (!settleOwed(structuredClone(loadState()), deps.now())) return;
   await serialized(async () => {
     const state = structuredClone(loadState());
-    if (settleOwed(state, deps.now()) || activationUnsaved) saveState(state);
+    if (settleOwed(state, deps.now())) saveState(state);
   });
 }
 
@@ -1465,7 +1511,7 @@ async function decideHumanTurn(
   let gymOpened = false;
   // A move whose day ended unkept, or a photo a travel day held past its end, is charged first,
   // so this turn carries its note.
-  if (settleOwed(state, now) || activationUnsaved) dirty = true;
+  if (settleOwed(state, now)) dirty = true;
 
   // A bare BYPASS or a full phrase is answered in every state, as a bare BYPASS was
   // before; looser shapes only while the gate is armed, so a clear or open gate never
@@ -2329,8 +2375,14 @@ export async function handleHygieneRoute(request: Request, url: URL): Promise<Re
     return serialized(async () => {
       const state = structuredClone(loadState());
       const now = deps.now();
+      // Settle any travel day that has ended first, so a skip or unskip after it can't change what
+      // it owed at its end (review r3, Descartes M): both orders give the same settlement.
+      const settled = settleOwed(state, now);
       const r = undo ? unskipItem(state, target, by, now) : skipItem(state, target, { by, reason: reason! }, now);
-      if (!r.ok) return Response.json(r, { status: 400 });
+      if (!r.ok) {
+        if (settled) saveState(state);
+        return Response.json(r, { status: 400 });
+      }
       saveState(state);
       console.error(`hygiene-gate: ${undo ? "unskip" : "skip"} ${r.target} by ${by}: ${(reason ?? "").slice(0, 120)}`);
       release(state, now, undo ? "item unskipped" : "item skipped");

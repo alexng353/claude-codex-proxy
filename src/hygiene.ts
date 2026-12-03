@@ -503,8 +503,15 @@ const slot = {
   penance: (id: string) => `penance/${id}`,
 };
 
-/** The instant a slot starts to lock the gate. */
+/**
+ * The instant a slot starts to lock the gate. A photo a travel day holds has ONE arm, its hold's
+ * (midnight on the departure clock), for openness, listing, proof and settling alike: the zone
+ * history's clock can put it hours later, inside a suspension the hold never saw (review r3:
+ * Descartes H2, Erdos L3).
+ */
 function armMs(slotName: string): number {
+  const held = holdArm(slotName);
+  if (held !== undefined) return held;
   const [day, name] = slotName.split("/");
   if (name.startsWith("morning-")) return zonedTime(day, MORNING_MINUTE);
   return zonedTime(addDays(day, 1), 0);
@@ -585,14 +592,15 @@ export function skipItem(
     return { ok: false, error: `target must be gym/<plan id> or YYYY-MM-DD/<item> with item one of ${RECURRING_ITEMS.join(", ")}` };
   const day = m[1];
   const today = localTime(now).day;
+  // A retry of a skip already made is the same skip, whatever its day (review r3, Descartes L1).
+  const existing = state.skips?.find((s) => s.day === day && s.item === item);
+  if (existing) return { ok: true, target: `${day}/${item}`, message: `${day}/${item} was already skipped (${existing.reason})` };
   // An older photo a travel day still holds, or one a travel debt names, is still owed, so it can
   // be excused (review M, Helmholtz; L1, Anscombe); no other past day.
   const owed =
     heldNow(state, `${day}/${item}`, now) || state.debts.some((d) => d.source === "travel" && d.travelSlot === `${day}/${item}`);
   if (day < addDays(today, -1) && !owed) return { ok: false, error: `${day} is past; nothing from before yesterday can lock` };
   if (day > addDays(today, SKIP_AHEAD_DAYS)) return { ok: false, error: `a photo skip reaches at most ${SKIP_AHEAD_DAYS} days ahead` };
-  const existing = state.skips?.find((s) => s.day === day && s.item === item);
-  if (existing) return { ok: true, target: `${day}/${item}`, message: `${day}/${item} was already skipped (${existing.reason})` };
   if (state.filled[`${day}/${item}`]) return { ok: false, error: `${day}/${item} is already done` };
   (state.skips ??= []).push({ day, item, at: new Date(now).toISOString(), by, reason, ...(input.debtId ? { debtId: input.debtId } : {}) });
   return { ok: true, target: `${day}/${item}`, message: `skipped ${item} on ${dayLabel(day)} (${reason})` };
@@ -933,6 +941,8 @@ function zonedTimeIn(day: string, minutes: number, zone: string): number {
   return guess;
 }
 
+let holdsCache: { windows: unknown; known: number; holds: TravelHold[] } | null = null;
+
 /**
  * Every known travel day with the photos it holds: the shower and night teeth overdue on the
  * DEPARTURE clock when it began (the zone in effect at its start, never one reported later), so
@@ -942,7 +952,9 @@ function zonedTimeIn(day: string, minutes: number, zone: string): number {
  * are granted at least TRANSIT_COOLDOWN_MS apart, so a held pair is never armed inside an earlier one.
  */
 function travelHolds(): TravelHold[] {
-  return knownWindows().flatMap(([from, to]) => {
+  // armMs asks on every slot check: rebuild only when the zone history or the known grants change.
+  if (holdsCache && holdsCache.windows === transitWindows && holdsCache.known === grantsKnownAsOf) return holdsCache.holds;
+  const holds = knownWindows().flatMap(([from, to]) => {
     const zone = zoneAt(from);
     const departureDay = wallTime(from, zone);
     const day = `${departureDay.year}-${String(departureDay.month).padStart(2, "0")}-${String(departureDay.day).padStart(2, "0")}`;
@@ -950,6 +962,13 @@ function travelHolds(): TravelHold[] {
     const overdue = addDays(day, -1);
     return [{ from, to, arm, slots: [slot.shower(overdue), slot.night(overdue)] }];
   });
+  holdsCache = { windows: transitWindows, known: grantsKnownAsOf, holds };
+  return holds;
+}
+
+/** The arm of a photo a travel day holds (its departure-clock midnight), else undefined. */
+function holdArm(name: string): number | undefined {
+  return travelHolds().find((h) => h.slots.includes(name))?.arm;
 }
 
 /** Whether `name` was owed at the hold's start: armed after the gate began, not skipped. */
@@ -983,7 +1002,19 @@ export function heldSlots(state: GateState, at: number): string[] {
 }
 
 /** Settled travel holds, one record per slot and travel day: charged as a debt, or exempt and why. */
-export type TravelSettlement = { slot: string; windowEnd: string; at: string; outcome: "charged" | "exempt"; why?: string; debtId?: string };
+export type TravelSettlement = {
+  slot: string;
+  windowEnd: string;
+  at: string;
+  outcome: "charged" | "exempt";
+  why?: string;
+  debtId?: string;
+  /** A photo sent before the end and delivered after this was charged: it paid it (settleLateProof). */
+  paidLateAt?: string;
+};
+
+/** Travel days that ended longer ago than this are never settled: a pruned or corrected zone history can rebuild them differently. */
+export const TRAVEL_SETTLE_HORIZON_MS = 7 * 86_400_000;
 
 /** Why a held photo owed nothing when its travel day ended at `to`, or null when it is owed. */
 function travelExemption(state: GateState, name: string, hold: TravelHold): string | null {
@@ -1025,7 +1056,9 @@ export function chargeTravelHolds(state: GateState, now: number): Debt[] {
   const charged: Debt[] = [];
   const activated = state.travelChargeFrom ? Date.parse(state.travelChargeFrom) : Number.POSITIVE_INFINITY;
   for (const hold of travelHolds()) {
-    if (hold.to > now || hold.to < activated) continue;
+    // Review r3 (Descartes M, Erdos L4): only recent travel days. Pruning the history to a year can
+    // turn an old ungranted shift into a window, or move one's start; those must never be billed.
+    if (hold.to > now || hold.to < activated || hold.to < now - TRAVEL_SETTLE_HORIZON_MS) continue;
     const windowEnd = new Date(hold.to).toISOString();
     for (const name of hold.slots) {
       if (state.travelSettled?.some((x) => x.slot === name && x.windowEnd === windowEnd)) continue;
@@ -1054,6 +1087,45 @@ export function chargeTravelHolds(state: GateState, now: number): Debt[] {
     }
   }
   return charged;
+}
+
+/**
+ * A photo sent before its travel day ended pays the held slot even when it reaches the gate after
+ * the first read settled that slot as charged (Cairn's queue; review r3: Erdos M1, Descartes H1).
+ * Called in the same write that fills `name`: the settlement turns exempt, and its travel debt is
+ * closed as justified, or its penance retired if a ruling already set one. Returns that debt.
+ */
+export function settleLateProof(state: GateState, name: string, sentAt: number, now: number): Debt | undefined {
+  const record = state.travelSettled?.find((x) => x.slot === name && x.outcome === "charged" && sentAt < Date.parse(x.windowEnd));
+  if (!record) return undefined;
+  const at = new Date(now).toISOString();
+  const reason = "photo sent before the travel day ended, delivered after";
+  record.outcome = "exempt";
+  record.why = "sent";
+  record.paidLateAt = at;
+  const debt = state.debts.find((d) => d.source === "travel" && d.travelSlot === name && (!record.debtId || d.id === record.debtId));
+  if (!debt) return undefined;
+  if (debt.status === "open") {
+    debt.status = "justified";
+    debt.reasonClass = "other";
+    debt.reason = reason;
+    debt.ruledAt = at;
+  } else if (debt.status === "penance" && debt.penance && !debt.penance.paidAt) {
+    (debt.history ??= []).push({
+      status: debt.status,
+      reasonClass: debt.reasonClass,
+      reason: debt.reason,
+      ruledAt: debt.ruledAt,
+      penance: debt.penance,
+      revisedAt: at,
+    });
+    debt.status = "justified";
+    debt.reasonClass = "other";
+    debt.reason = reason;
+    debt.ruledAt = at;
+    delete debt.penance;
+  }
+  return debt;
 }
 
 /** Every debt a day's end charges on its own: broken moves and travel-held photos. */
@@ -1134,7 +1206,14 @@ export function dueToday(state: GateState, now: number): Requirement[] {
   return result.filter((r) => {
     if (seen.has(r.slot)) return false;
     seen.add(r.slot);
-    return !itemStopped(state, itemKey(r.slot), now) && !armedDuringSuspension(state, r.slot) && !slotSkipped(state, r.slot);
+    // A held photo whose travel day ended was settled then: never listed again as due, even where a
+    // westward clock makes its date today's again (review r3, Descartes M: UTC+14 -> UTC-12).
+    return (
+      !itemStopped(state, itemKey(r.slot), now) &&
+      !armedDuringSuspension(state, r.slot) &&
+      !slotSkipped(state, r.slot) &&
+      !heldEnded(state, r.slot, now)
+    );
   });
 }
 
