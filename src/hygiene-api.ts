@@ -118,6 +118,8 @@ function status(who: Device) {
     badge: s.badge,
     now: s.now,
     zone: s.zone,
+    // Absent outside a travel day and on older proxies; older Cairn builds ignore it.
+    ...(s.travelDayUntil ? { travel_day_until: s.travelDayUntil } : {}),
     today: localTime(Date.parse(s.now)).day,
     outstanding: s.outstanding,
     due_today: s.dueToday,

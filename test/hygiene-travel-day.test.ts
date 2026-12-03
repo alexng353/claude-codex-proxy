@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { candidateSlots, dueToday, emptyState, inTransit, outstanding, setZoneHistory, travelExcused, wantedKinds, type ZoneChange } from "../src/hygiene";
 import { gateRequest, gateStatus, resetGateCache, setGateDeps, submitProof } from "../src/hygiene-gate";
+import { handleHygieneApi, setAuthenticator } from "../src/hygiene-api";
 import type { Verdict } from "../src/hygiene-proof";
 import type { ResponseInputItem, ResponsesRequest } from "../src/types";
 
@@ -289,6 +290,28 @@ describe("travel day through the gate (fake classifier)", () => {
     clock = Date.parse("2026-12-04T03:30:00Z"); // 20:30 Dec 3, after the window
     resetGateCache();
     expect("travelDayUntil" in gateStatus()).toBe(false);
+  });
+
+  test("Cairn's v1 status carries travel_day_until and the labelled morning photos (additive)", async () => {
+    setAuthenticator(async (token) => (token === "phone" ? { id: "phone-1", name: "iphone", role: "phone" } : null));
+    try {
+      const get = async () => {
+        const request = new Request("http://localhost/hygiene/api/v1/status", { headers: { authorization: "Bearer phone" } });
+        return (await (await handleHygieneApi(request, new URL(request.url)))!.json()) as any;
+      };
+      const body = await get();
+      expect(body.travel_day_until).toBe("2026-12-04T03:24:18.508Z");
+      expect(body.state).toBe("clear");
+      expect(body.outstanding).toEqual([]);
+      expect(body.due_today.map((r: { slot: string }) => r.slot)).toEqual(
+        expect.arrayContaining([`${TODAY}/morning-teeth`, `${TODAY}/morning-weight`, `${TODAY}/morning-creatine`]),
+      );
+      clock = TOMORROW_0501;
+      resetGateCache();
+      expect("travel_day_until" in (await get())).toBe(false);
+    } finally {
+      setAuthenticator();
+    }
   });
 
   test("a Cairn creatine proof is accepted", async () => {
