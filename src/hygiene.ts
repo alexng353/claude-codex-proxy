@@ -828,24 +828,32 @@ export function onlyMorningDue(state: GateState, due: Requirement[], now: number
   return due.length > 0 && due.every((r) => morning.includes(r.slot));
 }
 
-/** Requirements that lock the gate right now (ignoring any bypass). */
+/**
+ * Requirements that lock the gate right now (ignoring any bypass). While a travel day covers now,
+ * last night's overdue photos and penances don't lock (Alex, Dec 3 08:24: "Yes" to overdue photos
+ * not locking while travelling); they stay owed (dueToday, openDebts), take their photo, and lock
+ * again once the travel day ends.
+ */
 export function outstanding(state: GateState, now: number): Requirement[] {
   const { day, minutes } = localTime(now);
   const yesterday = addDays(day, -1);
   const overdue = ` (overdue from ${dayLabel(yesterday)})`;
+  const travelling = inTransit(now);
   const result: Requirement[] = [];
   const add = (name: string, kind: ProofKind, label: string) => {
     if (enforced(state, name, now) && !state.filled[name]) result.push({ slot: name, kind, label });
   };
-  add(slot.shower(yesterday), "shower", `shower photo${overdue}`);
-  add(slot.night(yesterday), "teeth", `night teeth photo${overdue}`);
+  if (!travelling) {
+    add(slot.shower(yesterday), "shower", `shower photo${overdue}`);
+    add(slot.night(yesterday), "teeth", `night teeth photo${overdue}`);
+  }
   if (minutes >= MORNING_MINUTE && !delayActive(state, now)) {
     add(slot.morning(day), "teeth", "morning teeth photo");
     add(slot.weight(day), "weight", "morning weigh-in photo (scale reading)");
     add(slot.creatine(day), "creatine", "morning creatine photo (scoop or glass)");
     add(slot.walk(day), "walk", walkLabel(state, day));
   }
-  for (const debt of openPenance(state))
+  for (const debt of travelling ? [] : openPenance(state))
     result.push({
       slot: slot.penance(debt.id),
       kind: "penance",
@@ -880,6 +888,16 @@ export function dueToday(state: GateState, now: number): Requirement[] {
   // Before 05:00 "today" is already the new day, so tonight's photos are ~a day off; undated they read
   // as last night's (a shower credited at 00:24 was followed by "shower photo (before midnight)").
   const tonight = minutes < MORNING_MINUTE ? `${dayLabel(day)}, ` : "";
+  if (inTransit(now)) {
+    // Last night's overdue photos while travelling: owed and payable, not locking (outstanding).
+    const yesterday = addDays(day, -1);
+    const held = (name: string, kind: ProofKind, what: string) => {
+      if (enforced(state, name, now) && slotOpen(state, name, now))
+        result.push({ slot: name, kind, label: `${what} (overdue from ${dayLabel(yesterday)}, travel day: doesn't lock)` });
+    };
+    held(slot.shower(yesterday), "shower", "shower photo");
+    held(slot.night(yesterday), "teeth", "night teeth photo");
+  }
   if (!state.filled[slot.shower(day)] && enforced(state, slot.shower(day), now))
     result.push({ slot: slot.shower(day), kind: "shower", label: `shower photo (${tonight}before midnight)` });
   if (!state.filled[slot.night(day)] && enforced(state, slot.night(day), now))
