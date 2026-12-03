@@ -27,6 +27,12 @@ import {
   rememberVerdicts,
 } from "./hygiene-remote";
 import {
+  advanceTravelLedger,
+  recordTravelGrant,
+  settleOwed,
+  settleLateProof,
+  reconcileTravelProofs,
+  withGrantsKnownAt,
   itemKey,
   RECURRING_ITEMS,
   skipChoice,
@@ -241,7 +247,7 @@ export function loadState(): GateState {
   } catch {}
   // A handoff peer can rename within the same mtime tick. Writers must see its bytes.
   if (!heldHere(`${path}.lock`) && cache && cache.path === path && cache.mtimeMs === mtimeMs) {
-    setZoneHistory(cache.state.zones);
+    setZoneHistory(cache.state.zones, cache.state.travelWindows);
     return repairView(cache.state);
   }
   let state: GateState;
@@ -262,7 +268,7 @@ export function loadState(): GateState {
     delete r.manual;
   }
   cache = { path, mtimeMs, state };
-  setZoneHistory(state.zones);
+  setZoneHistory(state.zones, state.travelWindows);
   return repairView(state);
 }
 
@@ -283,6 +289,8 @@ const RETAIN_MS = 400 * 86_400_000;
 
 // Exhaustive so new schema fields stop being treated as opaque handoff data.
 const stateFields: Record<keyof GateState, true> = {
+  travelChargeFrom: true, travelLedgerVersion: true, slotArms: true, armsThrough: true,
+  zoneReportsThrough: true, travelWindows: true, lastTravelGrantAt: true, skipIntervals: true, travelSettled: true,
   version: true, startsAt: true, weighInStartsAt: true, creatineStartsAt: true,
   walkStartsAt: true, cancellations: true, skips: true, suspensions: true,
   images: true, filled: true, bypass: true, delay: true, moves: true, debts: true,
@@ -311,7 +319,7 @@ function saveState(state: GateState): void {
   writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
   renameSync(temporary, path);
   cache = { path, mtimeMs: statSync(path).mtimeMs, state };
-  setZoneHistory(state.zones);
+  setZoneHistory(state.zones, state.travelWindows);
   sendNotices(state);
 }
 
@@ -430,6 +438,7 @@ export async function noteDeviceZone(raw: string): Promise<void> {
     const zones = (state.zones ??= []);
     const last = zones.at(-1);
     const previous = lastZone(last);
+    const previousSeen = Date.parse(last?.seenAt ?? last?.from ?? nowIso);
     if (last && previous === zone) {
       // A stored alias is written back under its Vancouver name.
       last.zone = zone;
@@ -437,6 +446,11 @@ export async function noteDeviceZone(raw: string): Promise<void> {
     } else {
       if (last) console.error(`hygiene-gate: device time zone ${previous ?? last.zone} -> ${zone}${named === zone ? "" : ` (reported ${named})`}`);
       zones.push({ zone, from: nowIso, seenAt: nowIso });
+    }
+    if (state.travelLedgerVersion && previous !== zone) {
+      setZoneHistory(state.zones);
+      recordTravelGrant(state, previous ?? TIME_ZONE, previousSeen, now);
+      advanceTravelLedger(state, now);
     }
     // Keep a year of history, plus the entry in effect before it.
     const cutoff = now - RETAIN_MS;
@@ -465,6 +479,13 @@ async function withStateLock<T>(work: () => Promise<T>): Promise<T> {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   while (!tryLock(path).held) await Bun.sleep(25);
   try {
+    const state = structuredClone(loadState());
+    if (state.travelChargeFrom && !gateDisabled()) {
+      const changed = settleOwed(state, deps.now());
+      const reconciled = reconcileTravelProofs(state, deps.now());
+      for (const debt of reconciled.closed) queueTravelProofNotice(state, debt);
+      if (changed || reconciled.changed) saveState(state);
+    }
     return await work();
   } finally {
     unlock(path);
@@ -568,16 +589,32 @@ function kickWakes(): void {
   void flushWakes().catch((error) => console.error("hygiene-gate: wake flush failed:", (error as Error).message));
 }
 
+/** The authority persists activation before any travel accounting can run. */
+export async function recordTravelActivation(): Promise<void> {
+  if (remoteGate()) return;
+  await serialized(async () => {
+    const state = structuredClone(loadState());
+    if (state.travelChargeFrom && state.travelLedgerVersion) return;
+    state.travelChargeFrom ??= new Date(deps.now()).toISOString();
+    advanceTravelLedger(state, deps.now());
+    saveState(state);
+  });
+}
+
 /** Retry wakes that could not be sent (Today down, daemon restarting). */
 export function startWakeRetries(intervalMs = 30_000): () => Promise<void> {
+  const initialize = () => recordTravelActivation().catch(error => console.error("hygiene-gate: travel activation failed:", error));
+  const startup = initialize();
   const timer = setInterval(() => {
     if (remoteGate()) return;
+    void initialize();
     if (!gateDisabled()) kickWakes();
     else void flushLockNotices().catch((error) => console.error("hygiene-gate: settings-lock notice flush failed:", (error as Error).message));
   }, intervalMs);
   timer.unref();
   return async () => {
     clearInterval(timer);
+    await startup;
     await wakesIdle();
   };
 }
@@ -602,6 +639,12 @@ type ImageOutcome = { line: string | null; record?: ImageRecord; gym?: boolean; 
 
 /** Restricts a check to one requirement type (Cairn says which proof it sends). */
 export type ProofTarget = { kind: ProofKind; slot: (name: string) => boolean };
+
+function queueTravelProofNotice(state: GateState, debt: Debt): void {
+  const notices = pendingNotices.get(state) ?? [];
+  notices.push({ kind: "credited", text: `travel debt ${debt.id} closed: photo sent before the travel day ended` });
+  pendingNotices.set(state, notices);
+}
 
 async function checkImageRecorded(
   state: GateState,
@@ -732,7 +775,7 @@ async function checkImage(
   );
   if (previous) return { line: null, record: previous };
   const slotsFor = (kind: ProofKind) =>
-    candidateSlots(state, kind, now).filter((name) => !only || (kind === only.kind && only.slot(name)));
+    candidateSlots(state, kind, now, sentAt).filter((name) => !only || (kind === only.kind && only.slot(name)));
   const kinds = only ? (slotsFor(only.kind).length ? [only.kind] : []) : wantedKinds(state, now);
   if (!kinds.length) return { line: only ? "❌ nothing of that kind is due right now." : null };
   const record: ImageRecord = {
@@ -767,7 +810,7 @@ async function checkImage(
   // Fresh at the moment Alex sent it: a proof that waited in Cairn's queue while the gate was
   // down is not older for the wait (Nov 14 shower, 34 min).
   const sent = sentAt ?? now;
-  if (taken !== null && (sent - taken > EXIF_MAX_AGE_MS || taken - now > EXIF_FUTURE_SLACK_MS)) {
+  if (taken !== null && (sent - taken > EXIF_MAX_AGE_MS || taken - sent > EXIF_FUTURE_SLACK_MS)) {
     const minutes = Math.round((sent - taken) / 60_000);
     state.images.push({ ...record, verdict: "stale", reason: `taken ${minutes} min before sending` });
     return { line: `❌ photo rejected: its camera timestamp is ${minutes} minutes old (limit 30).` };
@@ -845,7 +888,7 @@ async function checkImage(
   }
   if (target.endsWith("/morning-walk")) {
     // Receipt time, not EXIF: chat attachments arrive with their camera time stripped.
-    const started = walkStartedAt(state, localTime(now).day);
+    const started = walkStartedAt(state, target.split("/")[0]);
     if (started !== null && now - started < WALK_MS) {
       const from = clockLabel(started + WALK_MS);
       state.images.push({ ...record, reason: `walk second photo before ${from}` });
@@ -855,6 +898,8 @@ async function checkImage(
     }
   }
   state.filled[target] = record.at;
+  const closed = settleLateProof(state, target, sent, now);
+  if (closed) queueTravelProofNotice(state, closed);
   if (target.startsWith("penance/")) {
     const debt = state.debts.find((d) => `penance/${d.id}` === target);
     if (debt?.penance) {
@@ -925,6 +970,8 @@ function bypassReply(state: GateState, now: number, text: string): string {
     at,
     skipped: due.map((r) => r.label),
     items: [...new Set(due.map(r => itemKey(r.slot)))],
+    slots: due.map(r => r.slot),
+    slotCoverage: due.map(r => ({ slot: r.slot, at, source: "bypass" })),
     status: "open",
   };
   state.debts.push(debt);
@@ -1091,7 +1138,7 @@ function shieldTapFree(state: GateState, anchor: number, now: number): boolean {
   const starts = (state.bypass.hygieneHistory ?? state.bypass.history).map(Date.parse).filter(Number.isFinite);
   const newest = starts.length ? Math.max(...starts) : Number.POSITIVE_INFINITY;
   if (newest <= anchor && bypassActive(state, anchor)) return true;
-  if (outstanding(state, now).length || outstanding(atTapView(state), anchor).length) return false;
+  if (outstanding(state, now).length || withGrantsKnownAt(anchor, () => outstanding(atTapView(state), anchor)).length) return false;
   const after = (iso: string | null | undefined) => !!iso && Date.parse(iso) > anchor;
   if (state.images.some((r) => r.verdict === "accepted" && after(r.at))) return false;
   // A penance revised away after the tap cleared a lock too, like one paid (comb, Nov 3).
@@ -1155,7 +1202,7 @@ export async function shieldBypass(input: { minutes: number; source: string; at:
       debtId = `${prefix}${state.debts.filter((d) => d.id.startsWith(prefix)).length + 1}`;
       // Locks as best the gate can tell at the tap, else those at the report, else a lock that has since cleared.
       // Inferred from the current state, so it can over-state (the docs say so).
-      const tapRequirements = outstanding(atTapView(state), anchor);
+      const tapRequirements = withGrantsKnownAt(anchor, () => outstanding(atTapView(state), anchor));
       const reportRequirements = outstanding(state, now);
       const atTap = tapRequirements.map(r => r.label);
       const atReport = reportRequirements.map(r => `at report: ${r.label}`);
@@ -1163,7 +1210,12 @@ export async function shieldBypass(input: { minutes: number; source: string; at:
       const clearedSlots = state.images.filter(r => r.verdict === "accepted" && r.slot && Date.parse(r.at) > anchor && Date.parse(r.at) <= now).map(r => r.slot!);
       const items = [...new Set([...tapRequirements.map(r => r.slot), ...reportRequirements.map(r => r.slot), ...clearedSlots].map(itemKey))];
       const skipped = atTap.length ? atTap : atReport.length ? atReport : ["a lock cleared after the tap"];
-      state.debts.push({ id: debtId, at: new Date(anchor).toISOString(), skipped, ...(items.length ? {items} : {}), itemsComplete: false, status: "open" });
+      state.debts.push({ id: debtId, at: new Date(anchor).toISOString(), skipped, ...(items.length ? {items} : {}), itemsComplete: false, slots: [...new Set([...tapRequirements.map(r => r.slot), ...reportRequirements.map(r => r.slot), ...clearedSlots])],
+        slotCoverage: [
+          ...tapRequirements.map(r => ({ slot: r.slot, at: new Date(anchor).toISOString(), source: "tap" as const })),
+          ...reportRequirements.map(r => ({ slot: r.slot, at: new Date(now).toISOString(), source: "report" as const })),
+          ...state.images.filter(r => clearedSlots.includes(r.slot!)).map(r => ({ slot: r.slot!, at: r.at, source: "proof" as const })),
+        ], status: "open" });
       supersedeMoveDebts(state, items, anchor, debtId, now);
       if (until > now) {
         applied = true;
@@ -1346,12 +1398,10 @@ export async function moveRequest(cmd: MoveCommand, by: string): Promise<MoveOut
  * change nothing and skip the lock.
  */
 export async function chargeMoves(): Promise<void> {
-  // The kill switch stops the gate charging anything, like every other gate action.
   if (gateDisabled()) return;
-  if (!chargeBrokenMoves(structuredClone(loadState()), deps.now()).length) return;
   await serialized(async () => {
     const state = structuredClone(loadState());
-    if (chargeBrokenMoves(state, deps.now()).length) saveState(state);
+    if (settleOwed(state, deps.now())) saveState(state);
   });
 }
 
@@ -2202,7 +2252,7 @@ export async function handleHygieneRoute(request: Request, url: URL): Promise<Re
     const gym = await gymRoute(request, url);
     if (gym) return gym;
   }
-  if (url.pathname === "/hygiene/status" && request.method === "GET") return Response.json(gateStatus());
+  if (url.pathname === "/hygiene/status" && request.method === "GET") { await chargeMoves(); return Response.json(gateStatus()); }
   const bedtimeDecision = /^\/hygiene\/bedtime\/(approve|deny)$/.exec(url.pathname);
   if (bedtimeDecision && request.method === "POST") {
     if (gateDisabled()) return Response.json({ error: "hygiene gate is disabled" }, { status: 503 });
@@ -2356,17 +2406,25 @@ export type SubmitResult = {
  * a chat. Resending the same bytes returns the first verdict.
  * `sentAt`: when Alex pressed send (Cairn's queue may deliver it later); see `sendTime`.
  */
+/** Capture before authentication, body decoding or the serialized writer queue. */
+export const proofReceiptTime = (): number => deps.now();
+
 export async function submitProof(
   image: { mediaType: string; bytes: Buffer },
   target: ProofTarget,
   sentAt?: number,
+  receivedAt = deps.now(),
 ): Promise<SubmitResult> {
+  const reportedSend = sendTime(sentAt, receivedAt);
+  const effectiveSend = reportedSend ?? receivedAt;
   return serialized(async () => {
     const state = structuredClone(loadState());
     const now = deps.now();
     const hash = sha256(image.bytes);
     const url = `data:${image.mediaType};base64,${image.bytes.toString("base64")}`;
-    const outcome = await checkImageRecorded(state, url, { thread: "cairn", key: hash }, now, target, sendTime(sentAt, now));
+    const before = state.images.length;
+    const outcome = await checkImageRecorded(state, url, { thread: "cairn", key: hash }, now, target, effectiveSend);
+    if (state.images.length > before && outcome.record && reportedSend === undefined) delete outcome.record.sentAt;
     if (JSON.stringify(state) !== JSON.stringify(loadState())) saveState(state);
     const record = outcome.record;
     const pass = record?.verdict === "accepted";

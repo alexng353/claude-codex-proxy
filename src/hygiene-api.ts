@@ -8,6 +8,7 @@
  * can submit proofs. Results are cached by token hash for five minutes.
  */
 import { weightReviews } from "./weight-worker";
+import { proofReceiptTime } from "./hygiene-gate";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { addDays, localTime, parseMoveItems, type ProofKind } from "./hygiene";
@@ -173,6 +174,7 @@ const LOCK_ROUTES: Record<string, { action: "request" | "result" | "uses"; limit
 /** Routes under /hygiene/api/v1. Null for other paths. */
 export async function handleHygieneApi(request: Request, url: URL): Promise<Response | null> {
   if (url.pathname !== API_PREFIX && !url.pathname.startsWith(`${API_PREFIX}/`)) return null;
+  const receivedAt = proofReceiptTime();
   const path = url.pathname.slice(API_PREFIX.length);
   let configBody: string | undefined;
   const lockRoute = request.method === "POST" ? LOCK_ROUTES[path] : undefined;
@@ -287,7 +289,7 @@ export async function handleHygieneApi(request: Request, url: URL): Promise<Resp
       if (sentAt === undefined)
         return json({ error: "sent_at must be an ISO time with Z or an offset, or epoch milliseconds as a number" }, 400);
     }
-    const result = await submitProof(image, target, sentAt);
+    const result = await submitProof(image, target, sentAt, receivedAt);
     return json({ ...result, gate: status(who) });
   }
 

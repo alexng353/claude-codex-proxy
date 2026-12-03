@@ -93,7 +93,8 @@ export type ImageRecord = {
   receivedAt?: string;
   /**
    * Cairn only: when Alex pressed send, as the phone reported it, inside `SENT_AT_MAX_DELAY_MS`
-   * and no later than `at`. EXIF age is measured from it; credit still goes by `at`.
+   * and no later than `at`. EXIF age and held-travel eligibility use this time;
+   * ordinary credit uses the processing date.
    */
   sentAt?: string;
   /**
@@ -153,7 +154,11 @@ export type Debt = {
   item?: string;
   fixRef?: FixRef;
   /** "move": charged because a MOVE/LATER passed midnight unkept (`moveSlot`), not a BYPASS. */
-  source?: "move";
+  source?: "move" | "travel";
+  travelSlot?: string;
+  travelWindowId?: string;
+  slots?: string[];
+  slotCoverage?: Array<{ slot: string; at: string; source: "tap" | "report" | "proof" | "bypass" }>;
   /** Phone bedtime exception; its ruling cannot excuse or suspend a hygiene requirement. */
   bedtime?: true;
   /** Separate phone filter bypass; never excuses a hygiene requirement. */
@@ -184,7 +189,19 @@ export type Debt = {
 
 export type HiddenNote = { thread: string; key: string; debtId: string; text: string };
 
+export type SlotArm = { at: string; zone: string; ordinaryUntil: string; travelExemptWindowId?: string };
+export type TravelWindow = { id: string; from: string; knownAt: string; to: string; heldSlots: string[] };
+export type TravelSettlement = { slot: string; windowId: string; windowEnd: string; at: string; outcome: "charged" | "exempt"; why?: string; debtId?: string; paidLateAt?: string };
 export type GateState = {
+  travelChargeFrom?: string;
+  travelLedgerVersion?: 1;
+  slotArms?: Record<string, SlotArm>;
+  armsThrough?: string;
+  zoneReportsThrough?: string;
+  travelWindows?: TravelWindow[];
+  lastTravelGrantAt?: string;
+  skipIntervals?: Array<SlotSkip & { to?: string }>;
+  travelSettled?: TravelSettlement[];
   version: 1;
   /** Requirements whose arm moment precedes this instant are never enforced. */
   startsAt: string;
@@ -314,7 +331,12 @@ export const TRANSIT_MIN_SHIFT_MS = 3 * 3_600_000;
 
 type ZoneEntry = { zone: string; from: number; seenAt: number };
 let zoneHistory: ZoneEntry[] = [];
-let transitWindows: Array<[number, number]> = [];
+let transitWindows: Array<[number, number, number]> = [];
+let grantsKnownAsOf = Infinity;
+export function withGrantsKnownAt<T>(at: number, work: () => T): T {
+  const previous = grantsKnownAsOf; grantsKnownAsOf = at;
+  try { return work(); } finally { grantsKnownAsOf = previous; }
+}
 
 /** Whether `name` is a zone the system zone database has (never Intl's guess). */
 export function knownZone(name: string): boolean {
@@ -344,7 +366,7 @@ export function canonicalZone(zone: string, ms: number): string {
  * Sets the zone history every time and day below follows. The gate calls it
  * whenever it loads or saves its state; tests call it directly.
  */
-export function setZoneHistory(zones: ZoneChange[] | undefined): void {
+export function setZoneHistory(zones: ZoneChange[] | undefined, windows?: TravelWindow[]): void {
   zoneHistory = (zones ?? [])
     .map((z) => {
       const from = Date.parse(z.from);
@@ -364,11 +386,12 @@ export function setZoneHistory(zones: ZoneChange[] | undefined): void {
     if (shift >= TRANSIT_MIN_SHIFT_MS && entry.from - granted >= TRANSIT_COOLDOWN_MS) {
       // From the last report of the old zone (the flight had no signal), at most 48 h back.
       const start = Math.max(Math.min(previous.seenAt, entry.from), entry.from - TRANSIT_GAP_MAX_MS);
-      transitWindows.push([start, entry.from + TRANSIT_MS]);
+      transitWindows.push([start, entry.from + TRANSIT_MS, entry.from]);
       granted = entry.from;
     }
     previous = entry;
   }
+  if (windows) transitWindows = windows.map(w => [Date.parse(w.from), Date.parse(w.to), Date.parse(w.knownAt)]);
 }
 
 /** The zone in effect at `ms`: the newest recorded change at or before it, else Vancouver. */
@@ -383,12 +406,12 @@ export function zoneAt(ms: number): string {
 
 /** A travel day: a slot armed now isn't enforced. */
 export function inTransit(ms: number): boolean {
-  return transitWindows.some(([from, to]) => from < ms && ms < to);
+  return transitWindows.some(([from, to, known]) => known <= grantsKnownAsOf && from < ms && ms < to);
 }
 
 /** When the travel day covering `ms` ends (ms epoch), or null outside one. */
 export function travelDayEnd(ms: number): number | null {
-  const ends = transitWindows.filter(([from, to]) => from < ms && ms < to).map(([, to]) => to);
+  const ends = transitWindows.filter(([from, to, known]) => known <= grantsKnownAsOf && from < ms && ms < to).map(([, to]) => to);
   return ends.length ? Math.max(...ends) : null;
 }
 
@@ -467,11 +490,39 @@ const slot = {
 };
 
 /** The instant a slot starts to lock the gate. */
-function armMs(slotName: string): number {
-  const [day, name] = slotName.split("/");
-  if (name.startsWith("morning-")) return zonedTime(day, MORNING_MINUTE);
-  return zonedTime(addDays(day, 1), 0);
+function fixedTime(day: string, minutes: number, zone: string): number {
+  const target = Date.parse(`${day}T00:00:00Z`) + minutes * 60_000;
+  let guess = target;
+  for (let i = 0; i < 4; i++) guess = target - offsetAt(guess, zone).offsetMs;
+  return guess;
 }
+
+/** Resolve within each actual zone segment, never by iterating across a zone change. */
+function resolveArm(name: string): SlotArm {
+  const [day, item] = name.split("/");
+  const morning = item.startsWith("morning-");
+  const armDay = morning ? day : addDays(day, 1);
+  const minutes = morning ? MORNING_MINUTE : 0;
+  const segments = [{ zone: TIME_ZONE, from: -Infinity }, ...zoneHistory];
+  for (let i = 0; i < segments.length; i++) {
+    const segment = segments[i];
+    const end = segments[i + 1]?.from ?? Infinity;
+    let at = fixedTime(armDay, minutes, segment.zone);
+    // Crossing a civil deadline by jumping east arms it at the report, not in the past.
+    if (at < segment.from && i > 0 && fixedTime(armDay, minutes, segments[i - 1].zone) >= segment.from)
+      at = segment.from;
+    if (at < segment.from || at >= end) continue;
+    return { at: new Date(at).toISOString(), zone: segment.zone,
+      ordinaryUntil: new Date(fixedTime(addDays(armDay, 1), 0, segment.zone)).toISOString() };
+  }
+  throw new Error(`no arm for ${name}`);
+}
+
+function armRecord(state: GateState, name: string): SlotArm {
+  const canonical = name.replace(/\/morning-walk-start$/, "/morning-walk");
+  return state.slotArms?.[canonical] ?? resolveArm(canonical);
+}
+function armMs(state: GateState, name: string): number { return Date.parse(armRecord(state, name).at); }
 
 /** Morning requirements added after launch: each is off until its own start field is set. */
 const OPT_IN: Record<string, (state: GateState) => string | undefined> = {
@@ -489,14 +540,14 @@ export function itemKey(slot: string): string {
 function itemStopped(state: GateState, item: string, now: number): boolean {
   const cancelled = state.cancellations?.[item];
   return (!!cancelled && Date.parse(cancelled.at) <= now) ||
-    !!state.suspensions?.some(s => s.item === item && !s.resolvedAt && Date.parse(s.at) <= now);
+    !!state.suspensions?.some(s => s.item === item && Date.parse(s.at) <= now && (!s.resolvedAt || now < Date.parse(s.resolvedAt)));
 }
 
 /** A repaired item never charges for a slot that first armed while it was suspended. */
 function armedDuringSuspension(state: GateState, name: string): boolean {
   const item = itemKey(name);
   if (!RECURRING_ITEMS.some(key => key === item)) return false;
-  const arm = armMs(name);
+  const arm = armMs(state, name);
   return !!state.suspensions?.some(s => s.item === item && arm >= Date.parse(s.at) &&
     (!s.resolvedAt || arm < Date.parse(s.resolvedAt)));
 }
@@ -515,11 +566,11 @@ const SKIP_DAY = /^(\d{4}-\d{2}-\d{2})\/([a-z-]+)$/;
 /** How far ahead a photo day may be skipped (Jakarta-length trips use the gym pause instead). */
 const SKIP_AHEAD_DAYS = 31;
 
-function slotSkipped(state: GateState, name: string): boolean {
-  if (!state.skips?.length || name.startsWith("gym/") || name.startsWith("penance/")) return false;
-  const day = name.split("/")[0];
-  const item = itemKey(name);
-  return state.skips.some((s) => s.day === day && s.item === item);
+function slotSkipped(state: GateState, name: string, at = Infinity): boolean {
+  if (name.startsWith("gym/") || name.startsWith("penance/")) return false;
+  const intervals = state.skipIntervals ?? state.skips ?? [];
+  return intervals.some(s => `${s.day}/${s.item}` === name && Date.parse(s.at) <= at &&
+    (!("to" in s) || typeof s.to !== "string" || at < Date.parse(s.to)));
 }
 
 /**
@@ -548,11 +599,13 @@ export function skipItem(
     return { ok: false, error: `target must be gym/<plan id> or YYYY-MM-DD/<item> with item one of ${RECURRING_ITEMS.join(", ")}` };
   const day = m[1];
   const today = localTime(now).day;
-  if (day < addDays(today, -1)) return { ok: false, error: `${day} is past; nothing from before yesterday can lock` };
+  if (day < addDays(today, -1) && !travelWindowFor(state, target) && !state.debts.some(d => d.travelSlot === target)) return { ok: false, error: `${day} is past; nothing from before yesterday can lock` };
   if (day > addDays(today, SKIP_AHEAD_DAYS)) return { ok: false, error: `a photo skip reaches at most ${SKIP_AHEAD_DAYS} days ahead` };
   const existing = state.skips?.find((s) => s.day === day && s.item === item);
   if (existing) return { ok: true, target: `${day}/${item}`, message: `${day}/${item} was already skipped (${existing.reason})` };
   if (state.filled[`${day}/${item}`]) return { ok: false, error: `${day}/${item} is already done` };
+  seedSkipIntervals(state);
+  (state.skipIntervals ??= []).push({ day, item, at: new Date(now).toISOString(), by, reason });
   (state.skips ??= []).push({ day, item, at: new Date(now).toISOString(), by, reason, ...(input.debtId ? { debtId: input.debtId } : {}) });
   return { ok: true, target: `${day}/${item}`, message: `skipped ${item} on ${dayLabel(day)} (${reason})` };
 }
@@ -568,6 +621,9 @@ export function unskipItem(state: GateState, target: SkipTarget, by: string, now
   const item = m ? itemKey(target) : "";
   const i = m ? (state.skips ?? []).findIndex((s) => s.day === m[1] && s.item === item) : -1;
   if (i < 0) return { ok: false, error: `${target} isn't skipped` };
+  seedSkipIntervals(state);
+  const interval = [...state.skipIntervals!].reverse().find(s => `${s.day}/${s.item}` === target && !s.to);
+  if (interval) interval.to = new Date(now).toISOString();
   state.skips!.splice(i, 1);
   return { ok: true, target: `${m![1]}/${item}`, message: `unskipped ${item} on ${dayLabel(m![1])}; it is due again` };
 }
@@ -576,7 +632,7 @@ export function unskipItem(state: GateState, target: SkipTarget, by: string, now
 export function skipsView(state: GateState, now: number) {
   const from = addDays(localTime(now).day, -1);
   return [
-    ...(state.skips ?? []).filter((s) => s.day >= from).map((s) => ({ target: `${s.day}/${s.item}`, ...s })),
+    ...(state.skips ?? []).filter((s) => s.day >= from || !!travelWindowFor(state, `${s.day}/${s.item}`)).map((s) => ({ target: `${s.day}/${s.item}`, ...s })),
     ...(state.gym?.plans ?? [])
       .filter((p) => p.skipped && localTime(Date.parse(p.start)).day >= from)
       .map((p) => ({ target: `gym/${p.id}`, day: localTime(Date.parse(p.start)).day, item: `gym/${p.id}`, ...p.skipped! })),
@@ -666,6 +722,7 @@ function ruledSlot(debt: Debt, item: string): string | undefined {
 
 /** ruledSlot without the shield rule: the slot the debt's item would name if its items were complete. */
 function coveredSlot(debt: Debt, item: string): string | undefined {
+  if (debt.source === "travel") return debt.travelSlot;
   if (debt.source === "move") return debt.moveSlot && itemKey(debt.moveSlot) === item ? debt.moveSlot : undefined;
   if (!debt.items?.includes(item)) return undefined;
   if (item.startsWith("gym/")) return item;
@@ -702,7 +759,7 @@ function shieldWhy(state: GateState, debt: Debt, item: string, now: number): Not
   // The item key has no day, and it may come from the report rather than the tap (a report after
   // local midnight), so the tap-day slot is offered only when it is the one locking now. Never
   // another outstanding slot with the same key: a later ruling would point at a day the tap never touched.
-  if (!outstanding(state, now).some((r) => r.slot === target))
+  if (!outstanding(state, now).some((r) => r.slot === target) && !heldNow(state, target, now))
     return { reason: "shield-debt", detail: `${rule}. ${target} (the slot this item names at the tap) doesn't lock now; ${lookUp}.` };
   return {
     reason: "shield-debt",
@@ -760,17 +817,17 @@ export function skipRuledItems(
 
 /** Every rule enforced() applies except the travel day: stops, suspensions, skips, startsAt and opt-ins. */
 function enforcedBarTravel(state: GateState, slotName: string, now: number): boolean {
-  if (itemStopped(state, itemKey(slotName), now) || armedDuringSuspension(state, slotName) || slotSkipped(state, slotName)) return false;
-  if (armMs(slotName) < Date.parse(state.startsAt)) return false;
+  if (itemStopped(state, itemKey(slotName), now) || armedDuringSuspension(state, slotName) || slotSkipped(state, slotName, now)) return false;
+  if (armMs(state, slotName) < Date.parse(state.startsAt)) return false;
   const optIn = OPT_IN[slotName.split("/")[1]];
   if (!optIn) return true;
   const from = optIn(state);
-  return !!from && armMs(slotName) >= Date.parse(from);
+  return !!from && armMs(state, slotName) >= Date.parse(from);
 }
 
 function enforced(state: GateState, slotName: string, now: number): boolean {
   // A travel day: no slot armed in the 24 h after a zone change (or the silent flight before it) locks.
-  return enforcedBarTravel(state, slotName, now) && !inTransit(armMs(slotName));
+  return enforcedBarTravel(state, slotName, now) && !armExcused(state, slotName);
 }
 
 /**
@@ -780,7 +837,7 @@ function enforced(state: GateState, slotName: string, now: number): boolean {
  * opt-in still means no photo.
  */
 export function travelExcused(state: GateState, slotName: string, now: number): boolean {
-  return enforcedBarTravel(state, slotName, now) && inTransit(armMs(slotName));
+  return enforcedBarTravel(state, slotName, now) && armExcused(state, slotName);
 }
 
 /** A slot a photo may fill: one that locks, or one only a travel day excuses. */
@@ -835,17 +892,19 @@ export function outstanding(state: GateState, now: number): Requirement[] {
   const overdue = ` (overdue from ${dayLabel(yesterday)})`;
   const result: Requirement[] = [];
   const add = (name: string, kind: ProofKind, label: string) => {
-    if (enforced(state, name, now) && !state.filled[name]) result.push({ slot: name, kind, label });
+    if (enforced(state, name, now) && !heldNow(state, name, now) && !state.filled[name]) result.push({ slot: name, kind, label });
   };
-  add(slot.shower(yesterday), "shower", `shower photo${overdue}`);
-  add(slot.night(yesterday), "teeth", `night teeth photo${overdue}`);
+  if (!inTransit(now)) {
+    add(slot.shower(yesterday), "shower", `shower photo${overdue}`);
+    add(slot.night(yesterday), "teeth", `night teeth photo${overdue}`);
+  }
   if (minutes >= MORNING_MINUTE && !delayActive(state, now)) {
     add(slot.morning(day), "teeth", "morning teeth photo");
     add(slot.weight(day), "weight", "morning weigh-in photo (scale reading)");
     add(slot.creatine(day), "creatine", "morning creatine photo (scoop or glass)");
     add(slot.walk(day), "walk", walkLabel(state, day));
   }
-  for (const debt of openPenance(state))
+  for (const debt of inTransit(now) ? [] : openPenance(state))
     result.push({
       slot: slot.penance(debt.id),
       kind: "penance",
@@ -866,9 +925,11 @@ export function outstanding(state: GateState, now: number): Requirement[] {
 function slotOpen(state: GateState, name: string, now: number): boolean {
   return (
     !state.filled[name] &&
+    !travelClosed(state, name, now) &&
+    (name.startsWith("gym/") || name.startsWith("penance/") || !!travelWindowFor(state, name) || now < Date.parse(armRecord(state, name).ordinaryUntil)) &&
     !itemStopped(state, itemKey(name), now) &&
     !armedDuringSuspension(state, name) &&
-    !slotSkipped(state, name) &&
+    !slotSkipped(state, name, now) &&
     !moveLapsed(state, name, now)
   );
 }
@@ -876,7 +937,9 @@ function slotOpen(state: GateState, name: string, now: number): boolean {
 /** Requirements due later today that do not lock yet. */
 export function dueToday(state: GateState, now: number): Requirement[] {
   const { day, minutes } = localTime(now);
-  const result: Requirement[] = [];
+  const result: Requirement[] = heldSlots(state, now).map(name => ({
+    slot: name, kind: slotKind(name), label: `${itemKey(name) === "night-teeth" ? "night teeth" : itemKey(name) === "shower" ? "shower" : slotLabel(name, state)} photo (overdue from ${dayLabel(name.split("/")[0])}, travel day: doesn't lock)`,
+  }));
   // Before 05:00 "today" is already the new day, so tonight's photos are ~a day off; undated they read
   // as last night's (a shower credited at 00:24 was followed by "shower photo (before midnight)").
   const tonight = minutes < MORNING_MINUTE ? `${dayLabel(day)}, ` : "";
@@ -911,8 +974,225 @@ export function dueToday(state: GateState, now: number): Requirement[] {
     else result.push({ slot: name, kind: slotKind(name), label });
   }
   result.push(...gymDueToday(state.gym, now));
-  return result.filter(r => !itemStopped(state, itemKey(r.slot), now) && !armedDuringSuspension(state, r.slot) && !slotSkipped(state, r.slot));
+  return result.filter((r, i) => result.findIndex(x => x.slot === r.slot) === i && !travelClosed(state, r.slot, now)).filter(r => !itemStopped(state, itemKey(r.slot), now) && !armedDuringSuspension(state, r.slot) && !slotSkipped(state, r.slot, now));
 }
+
+// ---- Durable travel obligations ----
+
+function seedSkipIntervals(state: GateState): void {
+  state.skipIntervals ??= (state.skips ?? []).map(s => ({ ...s }));
+}
+
+function eligibleArm(state: GateState, name: string, arm: SlotArm): boolean {
+  const at = Date.parse(arm.at);
+  const opt = OPT_IN[itemKey(name)];
+  return at >= Date.parse(state.startsAt) && (!opt || (!!opt(state) && at >= Date.parse(opt(state)!)));
+}
+
+function membersAtGrant(state: GateState, from: number, known: number, backdatedHeld = true): string[] {
+  const members: string[] = [];
+  // The maximum silent interval is 48 h; UTC padding covers both date-line extremes.
+  for (let day = addDays(new Date(from).toISOString().slice(0, 10), -3);
+    day <= addDays(new Date(known).toISOString().slice(0, 10), 1); day = addDays(day, 1)) {
+    for (const item of RECURRING_ITEMS) {
+      const name = `${day}/${item}`;
+      const arm = armRecord(state, name);
+      const at = Date.parse(arm.at);
+      const overdue = (item === "shower" || item === "night-teeth") && at <= from && from < Date.parse(arm.ordinaryUntil);
+      const backdated = backdatedHeld && from <= at && at < known;
+      if ((overdue || backdated) && eligibleArm(state, name, arm) && !arm.travelExemptWindowId) members.push(name);
+    }
+  }
+  return members.sort();
+}
+
+function windowsFor(state: GateState): TravelWindow[] {
+  const windows = state.travelWindows ?? transitWindows.map(([from, to, known]) => ({
+    id: `travel-${known}`, from: new Date(from).toISOString(), knownAt: new Date(known).toISOString(),
+    to: new Date(to).toISOString(), heldSlots: membersAtGrant(state, from, known, known >= Date.parse(state.travelChargeFrom ?? "9999-01-01")),
+  }));
+  return windows.filter(w => Date.parse(w.knownAt) <= grantsKnownAsOf);
+}
+
+function travelWindowFor(state: GateState, name: string): TravelWindow | undefined {
+  return windowsFor(state).find(w => w.heldSlots.includes(name));
+}
+function settlementFor(state: GateState, name: string): TravelSettlement | undefined {
+  return state.travelSettled?.find(s => s.slot === name);
+}
+function travelClosed(state: GateState, name: string, at: number): boolean {
+  if (settlementFor(state, name)?.outcome === "exempt") return true;
+  const window = travelWindowFor(state, name);
+  return !!window && at >= Date.parse(window.to);
+}
+function armExcused(state: GateState, name: string): boolean {
+  const arm = armRecord(state, name);
+  if (arm.travelExemptWindowId && windowsFor(state).some(w => w.id === arm.travelExemptWindowId)) return true;
+  if (travelWindowFor(state, name)) return false;
+  const at = Date.parse(arm.at);
+  return windowsFor(state).some(w => (Date.parse(w.knownAt) < Date.parse(state.travelChargeFrom ?? "9999-01-01") ? Date.parse(w.from) < at : Date.parse(w.knownAt) <= at) && at < Date.parse(w.to));
+}
+
+/** Called only by the authority's locked transaction, before it changes the zone. */
+export function advanceTravelLedger(state: GateState, now: number): void {
+  if (!state.travelLedgerVersion) {
+    const windows = windowsFor(state);
+    const activated = Date.parse(state.travelChargeFrom ?? new Date(now).toISOString());
+    state.travelWindows = windows.filter(w => Date.parse(w.to) >= activated);
+    const last = windows.at(-1);
+    if (last) state.lastTravelGrantAt = last.knownAt;
+    state.zoneReportsThrough = new Date(zoneHistory.at(-1)?.from ?? now).toISOString();
+    state.travelLedgerVersion = 1;
+    state.slotArms ??= {};
+    seedSkipIntervals(state);
+  }
+  // A serving peer from the preparatory release updates zones/skips without the ledger.
+  // Only newly appended reports grant; pruning or editing older history cannot replay grants.
+  for (let i = 0; i < zoneHistory.length; i++) {
+    const entry = zoneHistory[i];
+    if (entry.from <= Date.parse(state.zoneReportsThrough!) || entry.from > now) continue;
+    const previousZone = zoneHistory[i - 1];
+    recordTravelGrant(state, previousZone?.zone ?? TIME_ZONE, previousZone?.seenAt ?? entry.from, entry.from);
+    state.zoneReportsThrough = new Date(entry.from).toISOString();
+  }
+  seedSkipIntervals(state);
+  for (const interval of state.skipIntervals!) {
+    if (!interval.to && !(state.skips ?? []).some(s => s.day === interval.day && s.item === interval.item && s.at === interval.at))
+      interval.to = new Date(Math.max(now, Date.parse(interval.at))).toISOString();
+  }
+  for (const skip of state.skips ?? []) {
+    if (!state.skipIntervals!.some(s => s.day === skip.day && s.item === skip.item && s.at === skip.at)) state.skipIntervals!.push({ ...skip });
+  }
+  const previous = state.armsThrough ? Date.parse(state.armsThrough) : Date.parse(state.startsAt) - 2 * 86_400_000;
+  if (now < previous) return;
+  for (let day = addDays(new Date(previous).toISOString().slice(0, 10), -2);
+    day <= addDays(new Date(now).toISOString().slice(0, 10), 1); day = addDays(day, 1)) {
+    for (const item of RECURRING_ITEMS) {
+      const name = `${day}/${item}`;
+      if (state.slotArms![name]) continue;
+      const arm = resolveArm(name);
+      if (Date.parse(arm.at) > now) continue;
+      const window = state.travelWindows!.find(w => !w.heldSlots.includes(name) &&
+        (Date.parse(w.knownAt) < Date.parse(state.travelChargeFrom ?? "9999-01-01") ? Date.parse(w.from) < Date.parse(arm.at) : Date.parse(w.knownAt) <= Date.parse(arm.at)) && Date.parse(arm.at) < Date.parse(w.to));
+      if (window) arm.travelExemptWindowId = window.id;
+      state.slotArms![name] = arm;
+    }
+  }
+  state.armsThrough = new Date(now).toISOString();
+}
+
+/** A report grants once; retention and later history edits never grant anything. */
+export function recordTravelGrant(state: GateState, previousZone: string, previousSeen: number, now: number): void {
+  state.zoneReportsThrough = new Date(now).toISOString();
+  const zone = zoneAt(now);
+  const shift = Math.abs(offsetAt(now, zone).offsetMs - offsetAt(now, previousZone).offsetMs);
+  if (shift < TRANSIT_MIN_SHIFT_MS || now - Date.parse(state.lastTravelGrantAt ?? "1970-01-01") < TRANSIT_COOLDOWN_MS) return;
+  const from = Math.max(Math.min(previousSeen, now), now - TRANSIT_GAP_MAX_MS);
+  const knownAt = new Date(now).toISOString();
+  const window: TravelWindow = { id: `travel-${now}`, from: new Date(from).toISOString(), knownAt,
+    to: new Date(now + TRANSIT_MS).toISOString(), heldSlots: membersAtGrant(state, from, now) };
+  state.travelWindows!.push(window);
+  state.lastTravelGrantAt = knownAt;
+}
+
+export function heldSlots(state: GateState, at: number): string[] {
+  const slots = windowsFor(state).filter(w => Date.parse(w.from) <= at && at < Date.parse(w.to)).flatMap(w => w.heldSlots);
+  return [...new Set(slots)].filter(name => slotOpen(state, name, at) && eligibleArm(state, name, armRecord(state, name))).sort();
+}
+export const heldNow = (state: GateState, name: string, at: number): boolean => heldSlots(state, at).includes(name);
+
+function timelyProof(state: GateState, name: string, end: number): ImageRecord | undefined {
+  return state.images.find(r => {
+    if (r.slot !== name || r.verdict !== "accepted") return false;
+    const received = Date.parse(r.at);
+    const sent = Date.parse(r.sentAt ?? r.at);
+    const capture = r.capturedAt ? Date.parse(r.capturedAt) : undefined;
+    return sent < end && sent <= received && received - sent <= SENT_AT_MAX_DELAY_MS &&
+      (capture === undefined || capture - sent <= EXIF_FUTURE_SLACK_MS);
+  });
+}
+
+function travelExemption(state: GateState, name: string, window: TravelWindow): string | undefined {
+  const end = Date.parse(window.to);
+  const arm = armMs(state, name);
+  const item = itemKey(name);
+  if (state.filled[name]) {
+    const filled = Date.parse(state.filled[name]);
+    if (!Number.isFinite(filled) || filled <= end || timelyProof(state, name, end)) return "sent";
+  }
+  if (slotSkipped(state, name, end)) return "skipped";
+  const cancellation = state.cancellations?.[item];
+  if (cancellation && Date.parse(cancellation.at) <= end) return "cancelled";
+  if (state.suspensions?.some(s => s.item === item &&
+    ((Date.parse(s.at) <= arm && (!s.resolvedAt || arm < Date.parse(s.resolvedAt))) ||
+    (Date.parse(s.at) <= end && (!s.resolvedAt || end < Date.parse(s.resolvedAt)))))) return "suspended";
+  const debt = state.debts.find(d => d.travelSlot === name || d.moveSlot === name || d.slots?.includes(name) ||
+    (!d.slots && !d.source && d.itemsComplete !== false && coveredSlot(d, item) === name));
+  return debt ? `covered by debt ${debt.id}` : undefined;
+}
+
+export function chargeTravelHolds(state: GateState, now: number): Debt[] {
+  if (!state.travelChargeFrom) return [];
+  advanceTravelLedger(state, now);
+  const charged: Debt[] = [];
+  for (const window of windowsFor(state)) {
+    if (now < Date.parse(window.to) || Date.parse(window.to) < Date.parse(state.travelChargeFrom)) continue;
+    for (const name of window.heldSlots) {
+      if (state.travelSettled?.some(s => s.slot === name && s.windowId === window.id)) continue;
+      const why = travelExemption(state, name, window);
+      const record: TravelSettlement = { slot: name, windowId: window.id, windowEnd: window.to,
+        at: new Date(now).toISOString(), outcome: why ? "exempt" : "charged", ...(why ? { why } : {}) };
+      if (!why) {
+        const debt: Debt = { id: `${localTime(Date.parse(window.to)).day}-travel-${state.debts.filter(d => d.id.startsWith(`${localTime(Date.parse(window.to)).day}-travel-`)).length + 1}`, at: window.to,
+          skipped: [`${slotLabel(name, state)} (owed while travelling)`], items: [itemKey(name)],
+          source: "travel", travelSlot: name, travelWindowId: window.id, slots: [name],
+          chargedAt: new Date(now).toISOString(), status: "open" };
+        state.debts.push(debt); charged.push(debt); record.debtId = debt.id;
+      }
+      (state.travelSettled ??= []).push(record);
+    }
+  }
+  return charged;
+}
+
+export function settleLateProof(state: GateState, name: string, sent: number, now: number): Debt | undefined {
+  const record = settlementFor(state, name);
+  const window = travelWindowFor(state, name);
+  if (!record || record.outcome !== "charged" || !window || sent < Date.parse(window.from) || sent >= Date.parse(window.to) || slotSkipped(state, name, sent)) return;
+  record.paidLateAt = new Date(now).toISOString();
+  const debt = state.debts.find(d => d.id === record.debtId && d.source === "travel" && d.travelSlot === name && d.travelWindowId === window.id);
+  if (!debt || (debt.status !== "open" && !(debt.status === "penance" && debt.penance && !debt.penance.paidAt))) return;
+  if (debt.status === "penance") (debt.history ??= []).push({ status: debt.status, reasonClass: debt.reasonClass,
+    reason: debt.reason, ruledAt: debt.ruledAt, penance: debt.penance, revisedAt: record.paidLateAt });
+  debt.status = "justified"; debt.reasonClass = "other";
+  debt.reason = "photo sent before the travel day ended, delivered after";
+  debt.ruledAt = record.paidLateAt; delete debt.penance;
+  record.outcome = "exempt"; record.why = "sent";
+  return debt;
+}
+
+/** Reconcile proofs accepted by an older serving peer during the handoff. */
+export function reconcileTravelProofs(state: GateState, now: number): { changed: boolean; closed: Debt[] } {
+  const closed: Debt[] = [];
+  const before = JSON.stringify(state.travelSettled);
+  for (const settlement of state.travelSettled ?? []) {
+    if (settlement.outcome !== "charged" || settlement.paidLateAt) continue;
+    const proof = timelyProof(state, settlement.slot, Date.parse(settlement.windowEnd));
+    if (!proof) continue;
+    const debt = settleLateProof(state, settlement.slot, Date.parse(proof.sentAt ?? proof.at), now);
+    if (debt) closed.push(debt);
+  }
+  return { changed: before !== JSON.stringify(state.travelSettled), closed };
+}
+
+export function settleOwed(state: GateState, now: number): boolean {
+  const before = JSON.stringify([state.travelSettled, state.debts, state.armsThrough]);
+  if (state.travelChargeFrom) advanceTravelLedger(state, now);
+  chargeBrokenMoves(state, now);
+  chargeTravelHolds(state, now);
+  return before !== JSON.stringify([state.travelSettled, state.debts, state.armsThrough]);
+}
+
 
 // ---- MOVE / LATER: rescheduling within the day ----
 
@@ -993,7 +1273,7 @@ function movedAway(state: GateState, slotName: string, now: number): boolean {
 
 /** When a slot locks as of `now`: its arm time, pushed by a move or by an open DELAY. */
 function effectiveDue(state: GateState, slotName: string, now: number): number {
-  let due = movedTo(state, slotName, now) ?? armMs(slotName);
+  let due = movedTo(state, slotName, now) ?? armMs(state, slotName);
   const { day } = localTime(now);
   if (delayActive(state, now) && morningSlots(state, day, now).includes(slotName)) due = Math.max(due, Date.parse(state.delay.until!));
   return due;
@@ -1013,7 +1293,7 @@ export function movableSlots(state: GateState, now: number): string[] {
   const { day } = localTime(now);
   const yesterday = addDays(day, -1);
   return [slot.shower(yesterday), slot.night(yesterday), slot.morning(day), slot.weight(day), slot.creatine(day), slot.walk(day)].filter(
-    (name) => !state.filled[name] && enforced(state, name, now) && !(isOverdueItem(name) && now >= overdueLimit(name)),
+    (name) => !heldNow(state, name, now) && !travelClosed(state, name, now) && !state.filled[name] && enforced(state, name, now) && !(isOverdueItem(name) && now >= overdueLimit(name)),
   );
 }
 
@@ -1259,37 +1539,36 @@ export function openPenance(state: GateState): Debt[] {
  * requirements, then this morning, then tonight's. This morning's slots take
  * their photo on a travel day too (takesPhoto), from 05:00 to the end of the day.
  */
-export function candidateSlots(state: GateState, kind: ProofKind, now: number): string[] {
+export function candidateSlots(state: GateState, kind: ProofKind, now: number, sentAt?: number): string[] {
   const { day, minutes } = localTime(now);
   const yesterday = addDays(day, -1);
+  const sent = sentAt ?? now;
   const open = (name: string) => slotOpen(state, name, now);
+  const held = heldSlots(state, sent).filter(name => slotKind(name) === kind);
   if (kind === "penance") return openPenance(state).map((d) => slot.penance(d.id)).filter(open);
-  if (kind === "weight")
-    return minutes >= MORNING_MINUTE && open(slot.weight(day)) && takesPhoto(state, slot.weight(day), now)
-      ? [slot.weight(day)]
-      : [];
-  if (kind === "creatine")
-    return minutes >= MORNING_MINUTE && open(slot.creatine(day)) && takesPhoto(state, slot.creatine(day), now)
-      ? [slot.creatine(day)]
-      : [];
+  if (kind === "weight" || kind === "creatine") {
+    const name = kind === "weight" ? slot.weight(day) : slot.creatine(day);
+    const ordinary = minutes >= MORNING_MINUTE && open(name) && takesPhoto(state, name, now) ? [name] : [];
+    return [...new Set([...held, ...ordinary])];
+  }
   if (kind === "walk") {
-    if (minutes < MORNING_MINUTE || !open(slot.walk(day)) || !takesPhoto(state, slot.walk(day), now)) return [];
-    // The second photo's 15 minutes are checked when it arrives, so it can say how long is left.
-    return [open(slot.walkStart(day)) ? slot.walkStart(day) : slot.walk(day)];
+    const ordinary = minutes >= MORNING_MINUTE && open(slot.walk(day)) && takesPhoto(state, slot.walk(day), now) ? [slot.walk(day)] : [];
+    // A held walk keeps its original date for both photos and the duration check.
+    return [...new Set([...held, ...ordinary])].map(name => state.filled[`${name}-start`] ? name : `${name}-start`);
   }
   if (kind === "shower") {
-    const result: string[] = [];
+    const result: string[] = [...held];
     if (open(slot.shower(yesterday)) && enforced(state, slot.shower(yesterday), now))
       result.push(slot.shower(yesterday));
     if (open(slot.shower(day))) result.push(slot.shower(day));
-    return result;
+    return [...new Set(result)];
   }
-  const result: string[] = [];
+  const result: string[] = [...held];
   if (open(slot.night(yesterday)) && enforced(state, slot.night(yesterday), now))
     result.push(slot.night(yesterday));
   if (minutes >= MORNING_MINUTE && open(slot.morning(day))) result.push(slot.morning(day));
   if (minutes >= NIGHT_TEETH_MINUTE && open(slot.night(day))) result.push(slot.night(day));
-  return result;
+  return [...new Set(result)];
 }
 
 /** Proof kinds worth asking the classifier about right now. */

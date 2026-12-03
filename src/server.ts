@@ -5,7 +5,7 @@ import { handleRequest } from "./app";
 import { drainBlockedTasks } from "./blocked-tasks";
 import { startCodexCapHeartbeat } from "./codex-cap";
 import { remoteGate, startPhotoRetries } from "./hygiene-remote";
-import { startGymPolling, startPhoneWakes, startWakeRetries } from "./hygiene-gate";
+import { startGymPolling, startPhoneWakes, startWakeRetries, recordTravelActivation } from "./hygiene-gate";
 import { pinsToken } from "./pins";
 import { closeIdleWorkers } from "./claude";
 import { healthInfo, isDraining, runningCommit, setDraining } from "./handoff";
@@ -31,6 +31,8 @@ try {
 } catch (cause) {
   console.error("Pins: unable to create the pin token:", (cause as Error).message);
 }
+
+await recordTravelActivation().catch(error => console.error("hygiene-gate: travel initialization failed; startup timer will retry:", error));
 
 // reusePort: during a handoff the next copy listens on the same port beside this one
 // (alex-0230), so nothing is refused while one starts and the other drains.
