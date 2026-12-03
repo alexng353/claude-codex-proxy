@@ -126,6 +126,78 @@ describe("travel day: the morning slots it excuses still take their photos (pure
   });
 });
 
+// Alex, 08:24 Dec 3 ("Yes" to "Overdue photos while flying: should they stop locking while you're
+// travelling?"): while a travel day covers now, last night's overdue photos and penances stay owed
+// and payable but don't lock. Live zones: Jakarta to Hong Kong is a 1 h shift (no travel day), so the
+// one window is the landing's, from Hong Kong's last report 2026-12-02T00:26:41Z (08:26 HKT Dec 2) to
+// 2026-12-04T03:24:18Z.
+describe("travel day: overdue photos and penances are owed but don't lock while travelling", () => {
+  beforeEach(() => setZoneHistory(LIVE_ZONES));
+  afterAll(() => setZoneHistory(undefined));
+
+  const BEFORE = Date.parse("2026-12-02T00:00:00Z"); // 08:00 HKT Dec 2, before the window
+  const FLYING = Date.parse("2026-12-02T06:00:00Z"); // 14:00 HKT Dec 2, inside the window
+  const AFTER = Date.parse("2026-12-04T04:00:00Z"); // 21:00 Dec 3 Vancouver, after the window
+  const NIGHT = "2026-12-01/night-teeth";
+  const SHOWER = "2026-12-01/shower";
+
+  function owing() {
+    const s = liveState();
+    // Dec 1's night teeth and shower missed (armed 00:00 WIB Dec 2, before the window): overdue all Dec 2.
+    // Live, they were skipped (travel ruling); here they are not, to show what the rule does. Dec 2's
+    // weigh-in and creatine were skipped live too, so only overdue photos and the penance are left.
+    const at = "2026-12-02T00:41:16.773Z";
+    s.skips = [
+      { day: "2026-12-02", item: "morning-weight", at, by: "Bubble", reason: "travel" },
+      { day: "2026-12-02", item: "morning-creatine", at, by: "Bubble", reason: "travel" },
+    ];
+    s.debts = [
+      {
+        id: "2026-11-30-1",
+        at: "2026-11-30T10:00:00.000Z",
+        skipped: ["shower"],
+        status: "penance",
+        penance: { description: "ten push-ups", setAt: "2026-11-30T11:00:00.000Z" },
+      } as any,
+    ];
+    return s;
+  }
+
+  test("on a normal day (before the window) the overdue photos and the penance lock", () => {
+    expect(inTransit(BEFORE)).toBe(false);
+    expect(outstanding(owing(), BEFORE).map((r) => r.slot)).toEqual(
+      expect.arrayContaining([NIGHT, SHOWER, "penance/2026-11-30-1"]),
+    );
+  });
+
+  test("while travelling they don't lock, still show as owed, and still take their photo", () => {
+    expect(inTransit(FLYING)).toBe(true);
+    const s = owing();
+    expect(outstanding(s, FLYING)).toEqual([]);
+    expect(dueToday(s, FLYING)).toEqual(
+      expect.arrayContaining([
+        { slot: SHOWER, kind: "shower", label: "shower photo (overdue from Dec 1, travel day: doesn't lock)" },
+        { slot: NIGHT, kind: "teeth", label: "night teeth photo (overdue from Dec 1, travel day: doesn't lock)" },
+      ]),
+    );
+    expect(candidateSlots(s, "teeth", FLYING)).toContain(NIGHT);
+    expect(candidateSlots(s, "shower", FLYING)).toContain(SHOWER);
+    expect(candidateSlots(s, "penance", FLYING)).toEqual(["penance/2026-11-30-1"]);
+  });
+
+  test("a skipped overdue slot stays skipped while travelling", () => {
+    const s = owing();
+    s.skips!.push({ day: "2026-12-01", item: "shower", at: new Date(BEFORE).toISOString(), by: "Bubble", reason: "test" });
+    expect(dueToday(s, FLYING).map((r) => r.slot)).not.toContain(SHOWER);
+    expect(candidateSlots(s, "shower", FLYING)).not.toContain(SHOWER);
+  });
+
+  test("a penance from before the travel day is still owed after it and locks again", () => {
+    expect(inTransit(AFTER)).toBe(false);
+    expect(outstanding(owing(), AFTER).map((r) => r.slot)).toContain("penance/2026-11-30-1");
+  });
+});
+
 describe("travel day through the gate (fake classifier)", () => {
   const THREAD = "01a10494-b499-7af3-986b-3c30d8c94b91";
   let directory = "";
