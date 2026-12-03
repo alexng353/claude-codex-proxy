@@ -67,6 +67,7 @@ import {
   outstanding,
   partsOf,
   slotLabel,
+  travelExcused,
   wantedKinds,
   walkStartedAt,
   WALK_MS,
@@ -801,12 +802,14 @@ async function checkImage(
   const target = slotsFor(verdict.kind as ProofKind)[0];
   // An everyday outdoor or kitchen photo must not start a walk or count as creatine by accident:
   // only one sent to unlock the gate, during DELAY, for a requirement Alex moved (MOVE/LATER),
+  // for a slot only a travel day excuses (it would lock otherwise, so any photo then counted),
   // or through Cairn's proof flow counts.
   const meant =
     (verdict.kind !== "walk" && verdict.kind !== "creatine") ||
     record.locked ||
     source.thread === "cairn" ||
     delayActive(state, now) ||
+    (!!target && travelExcused(state, target.replace(/-start$/, ""), now)) ||
     (!!target && (state.moves ?? []).some((m) => m.slot === target || (target.endsWith("/morning-walk-start") && m.slot === target.replace(/-start$/, ""))));
   if (!target) {
     state.images.push({ ...record, verdict: "unneeded" });

@@ -1,0 +1,211 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { candidateSlots, emptyState, inTransit, outstanding, setZoneHistory, wantedKinds, type ZoneChange } from "../src/hygiene";
+import { gateRequest, gateStatus, resetGateCache, setGateDeps, submitProof } from "../src/hygiene-gate";
+import type { Verdict } from "../src/hygiene-proof";
+import type { ResponseInputItem, ResponsesRequest } from "../src/types";
+
+// Dec 3 2026: Alex landed in Vancouver from Hong Kong at 03:24Z (20:24 Dec 2 local). The landing is a
+// travel day until 2026-12-04T03:24Z, so today's 05:00 morning slots don't lock. At 08:16 his scale
+// photo was refused as "not due" (bug), so his weight never reached Cairn. These are the live zones.
+const LIVE_ZONES: ZoneChange[] = [
+  { zone: "America/Vancouver", from: "2026-11-03T14:47:15.067Z", seenAt: "2026-11-12T23:35:48.256Z" },
+  { zone: "Asia/Tokyo", from: "2026-11-13T09:14:24.931Z", seenAt: "2026-11-14T07:21:49.868Z" },
+  { zone: "Asia/Jakarta", from: "2026-11-14T19:18:01.862Z", seenAt: "2026-11-17T23:30:28.897Z" },
+  { zone: "Asia/Makassar", from: "2026-11-18T04:17:51.416Z", seenAt: "2026-11-22T01:45:58.380Z" },
+  { zone: "Asia/Jakarta", from: "2026-11-22T05:53:44.657Z", seenAt: "2026-12-01T15:35:13.095Z" },
+  { zone: "Asia/Hong_Kong", from: "2026-12-01T23:17:40.808Z", seenAt: "2026-12-02T00:26:41.685Z" },
+  { zone: "America/Vancouver", from: "2026-12-03T03:24:18.508Z", seenAt: "2026-12-03T15:11:28.555Z" },
+];
+const LIVE_OPT_INS = {
+  startsAt: "2026-10-07T12:00:00.000Z",
+  weighInStartsAt: "2026-10-14T12:00:00.000Z",
+  creatineStartsAt: "2026-11-03T12:00:00.000Z",
+};
+const TODAY = "2026-12-03";
+const NOW = Date.parse("2026-12-03T15:12:00Z"); // 08:12 local, the screenshot
+const TOMORROW_0501 = Date.parse("2026-12-04T13:01:00Z"); // 05:01 local Dec 4
+
+function liveState() {
+  const s = emptyState(LIVE_OPT_INS.startsAt);
+  s.weighInStartsAt = LIVE_OPT_INS.weighInStartsAt;
+  s.creatineStartsAt = LIVE_OPT_INS.creatineStartsAt;
+  s.zones = LIVE_ZONES;
+  // Live: Dec 2's shower and morning teeth were proven before the landing.
+  s.filled["2026-12-02/morning-teeth"] = "2026-12-02T00:39:50.250Z";
+  s.filled["2026-12-02/shower"] = "2026-12-03T03:24:18.793Z";
+  return s;
+}
+
+describe("travel day: the morning slots it excuses still take their photos (pure rules)", () => {
+  beforeEach(() => setZoneHistory(LIVE_ZONES));
+  afterAll(() => setZoneHistory(undefined));
+
+  test("the landing granted a travel day covering this morning's 05:00", () => {
+    expect(inTransit(Date.parse("2026-12-03T13:00:00Z"))).toBe(true);
+    expect(inTransit(TOMORROW_0501)).toBe(false);
+  });
+
+  test("at 08:12 a weigh-in, creatine or teeth photo has a slot to fill", () => {
+    const s = liveState();
+    expect(candidateSlots(s, "weight", NOW)).toEqual([`${TODAY}/morning-weight`]);
+    expect(candidateSlots(s, "creatine", NOW)).toEqual([`${TODAY}/morning-creatine`]);
+    expect(candidateSlots(s, "teeth", NOW)).toContain(`${TODAY}/morning-teeth`);
+    expect(wantedKinds(s, NOW)).toEqual(expect.arrayContaining(["teeth", "weight", "creatine"]));
+  });
+
+  test("but nothing locks: outstanding stays empty", () => {
+    expect(outstanding(liveState(), NOW)).toEqual([]);
+  });
+
+  test("an opt-in that isn't on (walk) still takes no photo on a travel day", () => {
+    expect(candidateSlots(liveState(), "walk", NOW)).toEqual([]);
+  });
+
+  test("a skipped slot inside the travel day stays skipped and takes no photo", () => {
+    const s = liveState();
+    const at = new Date(NOW - 60_000).toISOString();
+    s.skips = [
+      { day: TODAY, item: "morning-weight", at, by: "Bubble", reason: "test" },
+      { day: TODAY, item: "morning-creatine", at, by: "Bubble", reason: "test" },
+    ];
+    expect(candidateSlots(s, "weight", NOW)).toEqual([]);
+    expect(candidateSlots(s, "creatine", NOW)).toEqual([]);
+  });
+
+  test("the window ends with the local day: tomorrow's 05:00 slots are normal and lock", () => {
+    const s = liveState();
+    expect(candidateSlots(s, "weight", TOMORROW_0501)).toEqual(["2026-12-04/morning-weight"]);
+    expect(outstanding(s, TOMORROW_0501).map((r) => r.slot)).toEqual(
+      expect.arrayContaining(["2026-12-04/morning-teeth", "2026-12-04/morning-weight", "2026-12-04/morning-creatine"]),
+    );
+  });
+
+  test("a Jakarta-style travel day still never locks", () => {
+    setZoneHistory([
+      { zone: "America/Vancouver", from: "2026-10-01T00:00:00Z", seenAt: "2026-10-01T00:00:00Z" },
+      { zone: "Asia/Jakarta", from: "2026-11-05T06:00:00Z", seenAt: "2026-11-05T06:00:00Z" },
+    ]);
+    const s = emptyState("2026-10-01T00:00:00Z");
+    s.weighInStartsAt = "2026-10-01T00:00:00Z";
+    s.creatineStartsAt = "2026-10-01T00:00:00Z";
+    const night = Date.parse("2026-11-05T17:30:00Z"); // 00:30 WIB Nov 6: Nov 5's night photos would be overdue
+    const morning = Date.parse("2026-11-05T23:30:00Z"); // 06:30 WIB Nov 6, inside the travel day
+    expect(outstanding(s, night)).toEqual([]);
+    expect(outstanding(s, morning)).toEqual([]);
+    expect(candidateSlots(s, "weight", morning)).toEqual(["2026-11-06/morning-weight"]);
+  });
+});
+
+describe("travel day through the gate (fake classifier)", () => {
+  const THREAD = "01a10494-b499-7af3-986b-3c30d8c94b91";
+  let directory = "";
+  let run = 0;
+  let clock = NOW;
+  let verdicts: Verdict[] = [];
+  const saved: Record<string, string | undefined> = {};
+  const KEYS = ["PROXY_STATE_DIR", "HYGIENE_GATE_STATE", "HYGIENE_GATE_DISABLED_FILE", "HYGIENE_GATE_REMOTE", "HYGIENE_PHOTO_DIR", "PLATE_ACTIVITY_CONFIG"];
+
+  beforeAll(async () => {
+    directory = await mkdtemp(join(tmpdir(), "hygiene-travel-day-test-"));
+    for (const key of KEYS) saved[key] = process.env[key];
+    delete process.env.HYGIENE_GATE_REMOTE;
+    process.env.PLATE_ACTIVITY_CONFIG = join(directory, "no-plate.json");
+  });
+
+  afterAll(async () => {
+    setGateDeps({});
+    resetGateCache();
+    setZoneHistory(undefined);
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  beforeEach(async () => {
+    run++;
+    process.env.PROXY_STATE_DIR = join(directory, `state-${run}`);
+    process.env.HYGIENE_GATE_STATE = join(directory, `state-${run}`, "hygiene-gate.json");
+    process.env.HYGIENE_GATE_DISABLED_FILE = join(directory, `disabled-${run}`);
+    process.env.HYGIENE_PHOTO_DIR = join(directory, `photos-${run}`);
+    clock = Date.parse("2026-12-03T15:16:00Z"); // 08:16, when the scale photo was refused
+    verdicts = [];
+    setGateDeps({
+      now: () => clock,
+      wake: async () => "sent",
+      bypassWords: () => "maple river otter",
+      classify: async () => verdicts.shift() ?? { kind: "none", confidence: 0.9, reason: "no person" },
+      dhash: async () => null,
+      captureTime: async () => null,
+      stripGps: async (image) => image,
+    });
+    await mkdir(join(directory, `state-${run}`), { recursive: true });
+    await writeFile(process.env.HYGIENE_GATE_STATE!, JSON.stringify(liveState()));
+    resetGateCache();
+  });
+
+  const stored = async () => JSON.parse(await readFile(process.env.HYGIENE_GATE_STATE!, "utf8"));
+  const scale = { kind: "weight", confidence: 0.92, reason: "scale readout", reading: "172.4 lb" } as Verdict;
+  const creatine = { kind: "creatine", confidence: 0.95, reason: "scoop over a glass" } as Verdict;
+
+  test("a Cairn weigh-in proof is accepted, fills the slot and queues the weight for Cairn; no lock, no debt", async () => {
+    expect(gateStatus().state).toBe("clear");
+    verdicts.push(scale);
+    const r = await submitProof({ mediaType: "image/jpeg", bytes: Buffer.from("scale") }, { kind: "weight", slot: (x) => x.endsWith("/morning-weight") });
+    expect(r.result).toBe("pass");
+    expect(r.slot).toBe(`${TODAY}/morning-weight`);
+    expect(r.weight_lb).toBe(172.4);
+    const s = await stored();
+    expect(s.filled[`${TODAY}/morning-weight`]).toBeTruthy();
+    expect(s.images.at(-1).cairnWeightPending).toBe(true);
+    const status = gateStatus();
+    expect(status.state).toBe("clear");
+    expect(status.outstanding).toEqual([]);
+    expect(status.openDebts).toEqual([]);
+    expect(s.debts).toEqual([]);
+  });
+
+  test("a Cairn creatine proof is accepted", async () => {
+    verdicts.push(creatine);
+    const r = await submitProof({ mediaType: "image/jpeg", bytes: Buffer.from("scoop") }, { kind: "creatine", slot: (x) => x.endsWith("/morning-creatine") });
+    expect(r.result).toBe("pass");
+    expect(r.slot).toBe(`${TODAY}/morning-creatine`);
+  });
+
+  test("the 08:16 case: a scale and a creatine photo sent in a chat count too", async () => {
+    const photo = (name: string) => `data:image/jpeg;base64,${Buffer.from(name).toString("base64")}`;
+    const user = (name: string): ResponseInputItem =>
+      ({ type: "message", role: "user", content: [{ type: "input_image", image_url: photo(name), detail: "auto" }] }) as ResponseInputItem;
+    const env = { type: "message", role: "user", content: [{ type: "input_text", text: "<environment_context>\n  <cwd>/tmp</cwd>\n</environment_context>" }] } as ResponseInputItem;
+    const request = (items: ResponseInputItem[]) =>
+      ({
+        model: "opus",
+        prompt_cache_key: THREAD,
+        client_metadata: { "x-codex-turn-metadata": JSON.stringify({ request_kind: "turn", thread_source: "user", turn_trigger: "composer" }) },
+        input: [env, ...items],
+      }) as unknown as ResponsesRequest;
+    verdicts.push(scale);
+    await gateRequest(request([user("chat-scale")]));
+    verdicts.push(creatine);
+    await gateRequest(request([user("chat-scale"), user("chat-scoop")]));
+    const s = await stored();
+    expect(s.filled[`${TODAY}/morning-weight`]).toBeTruthy();
+    expect(s.filled[`${TODAY}/morning-creatine`]).toBeTruthy();
+    expect(s.debts).toEqual([]);
+    expect(gateStatus().state).toBe("clear");
+  });
+
+  test("tomorrow at 05:01 the gate arms for the morning photos as usual", async () => {
+    clock = TOMORROW_0501;
+    resetGateCache();
+    const status = gateStatus();
+    expect(status.state).toBe("armed");
+    expect(status.outstanding.map((r) => r.slot)).toEqual(
+      expect.arrayContaining(["2026-12-04/morning-teeth", "2026-12-04/morning-weight", "2026-12-04/morning-creatine"]),
+    );
+  });
+});

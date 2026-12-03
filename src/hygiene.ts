@@ -752,15 +752,34 @@ export function skipRuledItems(
   return { skipped, notSkipped, notSkippedWhy };
 }
 
-function enforced(state: GateState, slotName: string, now: number): boolean {
+/** Every rule enforced() applies except the travel day: stops, suspensions, skips, startsAt and opt-ins. */
+function enforcedBarTravel(state: GateState, slotName: string, now: number): boolean {
   if (itemStopped(state, itemKey(slotName), now) || armedDuringSuspension(state, slotName) || slotSkipped(state, slotName)) return false;
   if (armMs(slotName) < Date.parse(state.startsAt)) return false;
-  // A travel day: no slot armed in the 24 h after a zone change (or the silent flight before it) locks.
-  if (inTransit(armMs(slotName))) return false;
   const optIn = OPT_IN[slotName.split("/")[1]];
   if (!optIn) return true;
   const from = optIn(state);
   return !!from && armMs(slotName) >= Date.parse(from);
+}
+
+function enforced(state: GateState, slotName: string, now: number): boolean {
+  // A travel day: no slot armed in the 24 h after a zone change (or the silent flight before it) locks.
+  return enforcedBarTravel(state, slotName, now) && !inTransit(armMs(slotName));
+}
+
+/**
+ * A slot excused only by a travel day. It never locks, owes nothing and never makes a debt, but
+ * it still takes its photo (Dec 3 08:16: the morning after landing, Alex's scale photo was
+ * refused as not due, so his weight never reached Cairn). A skip, stop, suspension or missing
+ * opt-in still means no photo.
+ */
+export function travelExcused(state: GateState, slotName: string, now: number): boolean {
+  return enforcedBarTravel(state, slotName, now) && inTransit(armMs(slotName));
+}
+
+/** A slot a photo may fill: one that locks, or one only a travel day excuses. */
+function takesPhoto(state: GateState, slotName: string, now: number): boolean {
+  return enforced(state, slotName, now) || travelExcused(state, slotName, now);
 }
 
 /** This morning's enforced slots, which DELAY postpones together. */
@@ -1228,7 +1247,8 @@ export function openPenance(state: GateState): Debt[] {
 
 /**
  * Slots a photo of `kind` taken now could fill, best first: overdue
- * requirements, then this morning, then tonight's.
+ * requirements, then this morning, then tonight's. This morning's slots take
+ * their photo on a travel day too (takesPhoto), from 05:00 to the end of the day.
  */
 export function candidateSlots(state: GateState, kind: ProofKind, now: number): string[] {
   const { day, minutes } = localTime(now);
@@ -1236,15 +1256,15 @@ export function candidateSlots(state: GateState, kind: ProofKind, now: number): 
   const open = (name: string) => slotOpen(state, name, now);
   if (kind === "penance") return openPenance(state).map((d) => slot.penance(d.id)).filter(open);
   if (kind === "weight")
-    return minutes >= MORNING_MINUTE && open(slot.weight(day)) && enforced(state, slot.weight(day), now)
+    return minutes >= MORNING_MINUTE && open(slot.weight(day)) && takesPhoto(state, slot.weight(day), now)
       ? [slot.weight(day)]
       : [];
   if (kind === "creatine")
-    return minutes >= MORNING_MINUTE && open(slot.creatine(day)) && enforced(state, slot.creatine(day), now)
+    return minutes >= MORNING_MINUTE && open(slot.creatine(day)) && takesPhoto(state, slot.creatine(day), now)
       ? [slot.creatine(day)]
       : [];
   if (kind === "walk") {
-    if (minutes < MORNING_MINUTE || !open(slot.walk(day)) || !enforced(state, slot.walk(day), now)) return [];
+    if (minutes < MORNING_MINUTE || !open(slot.walk(day)) || !takesPhoto(state, slot.walk(day), now)) return [];
     // The second photo's 15 minutes are checked when it arrives, so it can say how long is left.
     return [open(slot.walkStart(day)) ? slot.walkStart(day) : slot.walk(day)];
   }
