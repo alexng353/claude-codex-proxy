@@ -89,9 +89,40 @@ function withoutClientIdentity(request: ResponsesRequest): ResponsesRequest {
   return rest;
 }
 
+/** The persisted name follows Bubble across engine-thread rollovers. Other chats keep
+ * their plugin guidance; removing instructions never disables connector tools. */
+function coordinatorInstructions(request: ResponsesRequest): ResponsesRequest {
+  if (typeof request.prompt_cache_key !== "string") return request;
+  try {
+    if (threadAgentName(request.prompt_cache_key) !== "Bubble, Alex's coordinator") return request;
+  } catch {
+    console.error("coordinator-instructions: name lookup failed; keeping instructions");
+    return request;
+  }
+  if (!Array.isArray(request.input)) return request;
+  const trim = (text: string) => text.replace(
+    /<(apps_instructions|plugins_instructions)>[\s\S]*?<\/\1>/g, "",
+  );
+  const input = request.input.map((item) => {
+    if (item.role !== "developer") return item;
+    if (typeof item.content === "string") {
+      const content = trim(item.content);
+      return content === item.content ? item : { ...item, content };
+    }
+    if (!Array.isArray(item.content)) return item;
+    const content = item.content.map((part) => {
+      if (part.type !== "input_text" || typeof part.text !== "string") return part;
+      const text = trim(part.text);
+      return text === part.text ? part : { ...part, text };
+    });
+    return content.every((part, i) => part === item.content![i]) ? item : { ...item, content };
+  });
+  return input.every((item, i) => item === request.input[i]) ? request : { ...request, input };
+}
+
 /** Claude route: the line rides on the request into the system prompt and the worker key. */
 export function withAgentIdentity(request: ResponsesRequest): ResponsesRequest {
-  const clean = withoutClientIdentity(request);
+  const clean = coordinatorInstructions(withoutClientIdentity(request));
   const line = lineFor(clean);
   return line ? { ...clean, agentIdentity: line } : clean;
 }
@@ -101,7 +132,7 @@ const CODEX_SENTENCE = /^You are Codex\b[^\n]*?\.(?=\s|$)/;
 
 /** GPT route: the line goes into the instructions OpenAI receives. */
 export function withAgentInstructions(request: ResponsesRequest): ResponsesRequest {
-  const clean = withoutClientIdentity(request);
+  const clean = coordinatorInstructions(withoutClientIdentity(request));
   const line = lineFor(clean);
   if (!line) return clean;
   const instructions = typeof clean.instructions === "string" ? clean.instructions : "";
