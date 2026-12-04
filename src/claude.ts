@@ -154,24 +154,32 @@ const newTally = (): UsageTally =>
   ({ runs: 0, counted: 0, input: 0, cache_read: 0, cache_write: 0, output: 0, thinking: 0 });
 
 const count = (value: unknown): number | undefined =>
-  typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : undefined;
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 
 /**
- * Adds one result's tokens. A result without input, output or thinking counts is
- * left uncounted (absent cache counts are 0), so the request reports nothing
- * rather than a total that misses a turn or calls unknown thinking 0.
+ * Adds one result's tokens. A result missing any of the five counts, or with one
+ * that is not a non-negative safe integer, is left uncounted, as is one whose sums
+ * would stop being exact: the request then reports nothing rather than a total that
+ * misses part of a turn or calls an unknown count 0.
  */
 function tallyUsage(tally: UsageTally, usage: Record<string, unknown> | undefined): void {
   if (!usage) return;
   const input = count(usage.input_tokens);
+  const cacheRead = count(usage.cache_read_input_tokens);
+  const cacheWrite = count(usage.cache_creation_input_tokens);
   const output = count(usage.output_tokens);
   const thinking = count((usage.output_tokens_details as Record<string, unknown> | undefined)?.thinking_tokens);
-  if (input === undefined || output === undefined || thinking === undefined) return;
-  tally.input += input;
-  tally.cache_read += count(usage.cache_read_input_tokens) ?? 0;
-  tally.cache_write += count(usage.cache_creation_input_tokens) ?? 0;
-  tally.output += output;
-  tally.thinking += thinking;
+  if (input === undefined || cacheRead === undefined || cacheWrite === undefined) return;
+  if (output === undefined || thinking === undefined) return;
+  const sum: RealUsage = {
+    input: tally.input + input,
+    cache_read: tally.cache_read + cacheRead,
+    cache_write: tally.cache_write + cacheWrite,
+    output: tally.output + output,
+    thinking: tally.thinking + thinking,
+  };
+  if (!Object.values(sum).every(Number.isSafeInteger)) return;
+  Object.assign(tally, sum);
   tally.counted++;
 }
 
