@@ -101,7 +101,7 @@ function coordinatorInstructions(request: ResponsesRequest): ResponsesRequest {
   }
   if (!Array.isArray(request.input)) return request;
   const trim = (text: string) => text.replace(
-    /<(apps_instructions|plugins_instructions)>[\s\S]*?<\/\1>/g, "",
+    /^<(apps_instructions|plugins_instructions)>\n[\s\S]*?^<\/\1>$/gm, "",
   );
   const input = request.input.map((item) => {
     if (item.role !== "developer") return item;
