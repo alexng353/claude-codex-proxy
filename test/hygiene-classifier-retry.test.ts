@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isLimitError, isLimited, listAccounts, markLimited, resetAccountState } from "../src/accounts";
@@ -136,42 +136,124 @@ test("a try that times out moves to the next account", async () => {
   expect(tokens).toEqual(["fake-token-first", "fake-token-second"]);
 });
 
-test("a child that ignores SIGTERM is killed and the call still ends", async () => {
-  setup(["only"]);
-  process.env.HYGIENE_CLASSIFIER_TIMEOUT_MS = "300";
-  // A wedged CLI: never answers and ignores SIGTERM. It says when its handler is in, and its launch is held until
-  // then, so the 0.3 s timer starts on a child that will ignore SIGTERM. Timed from that
-  // launch to the next account's: neither child's startup counts, since under load a
-  // bun startup alone can take seconds (Dec 4, Forge at load 15: 5.65 s end to end).
-  const ready = join(root, "ready");
-  const tokens = script([
-    `process.on("SIGTERM",()=>{});require("node:fs").writeFileSync(${JSON.stringify(ready)},"");process.stdin.resume();setInterval(()=>{},1000)`,
-    verdict,
-  ]);
-  const scripted = Bun.spawn;
-  const launches: { child: ReturnType<typeof Bun.spawn>; at: number }[] = [];
-  (Bun as any).spawn = (args: string[], options: any) => {
-    const child = scripted(args, options);
-    if (launches.length === 0) {
-      const deadline = Date.now() + 8_000;
-      while (!existsSync(ready) && Date.now() < deadline) Bun.sleepSync(5);
-      expect(existsSync(ready)).toBe(true);
-    }
-    launches.push({ child, at: Date.now() });
+const NL = String.fromCharCode(10);
+
+/**
+ * A fake CLI process, so no launch or kill depends on how busy the machine is. Every launch
+ * and kill goes into `events` in order. A wedged child ignores SIGTERM and ends only on
+ * SIGKILL; an answering child prints `lines` and exits 0 once its input ends.
+ */
+function fakeChild(events: string[], name: string, lines: unknown[] | 'wedged') {
+  let finish = () => {};
+  let exit: (code: number) => void = () => {};
+  const exited = new Promise<number>((resolve) => (exit = resolve));
+  const stdout = new ReadableStream<Uint8Array>({
+    start(controller) {
+      finish = () => {
+        if (lines !== 'wedged') controller.enqueue(new TextEncoder().encode(lines.map((line) => JSON.stringify(line)).join(NL) + NL));
+        controller.close();
+      };
+    },
+  });
+  const child = {
+    pid: 0,
+    signalCode: null as string | null,
+    exitCode: null as number | null,
+    exited,
+    stdout,
+    stderr: new ReadableStream({ start: (controller) => controller.close() }),
+    stdin: {
+      write: (chunk: string) => chunk.length,
+      flush: () => {},
+      // The answering child replies once its input is complete, as the CLI does.
+      end: () => {
+        if (lines === 'wedged') return;
+        finish();
+        child.exitCode = 0;
+        exit(0);
+      },
+    },
+    kill(signal: string | number = 'SIGTERM') {
+      events.push(`${name}: ${signal}`);
+      if (lines === 'wedged' && signal !== 'SIGKILL' && signal !== 9) return; // it ignores SIGTERM
+      if (child.signalCode !== null || child.exitCode !== null) return;
+      child.signalCode = String(signal);
+      finish();
+      exit(137);
+    },
+  };
+  return child;
+}
+
+test('a child that ignores SIGTERM gets SIGKILL after the grace, then the next account answers', async () => {
+  setup(['only']);
+  process.env.HYGIENE_CLASSIFIER_TIMEOUT_MS = '300';
+  // No real processes and no wall clock: under load a bun start alone took seconds (Dec 4,
+  // Forge at load 15: 5.65 s end to end). The first child is wedged, the next one answers.
+  const events: string[] = [];
+  const children: ReturnType<typeof fakeChild>[] = [];
+  const tokens: (string | undefined)[] = [];
+  (Bun as any).spawn = (_args: string[], options: any) => {
+    tokens.push(options.env.CLAUDE_CODE_OAUTH_TOKEN);
+    const name = `child ${children.length + 1}`;
+    events.push(`${name}: spawned`);
+    const child = fakeChild(events, name, children.length === 0 ? 'wedged' : verdict);
+    children.push(child);
     return child;
   };
-  expect((await claudeClassifier(image, { kinds: ["creatine"] })).kind).toBe("creatine");
-  expect(tokens[0]).toBe("fake-token-only");
-  expect(tokens).toHaveLength(2);
-  const [stuck, next] = launches;
-  // It ignored SIGTERM and had to be killed.
-  await Promise.race([stuck.child.exited, Bun.sleep(2_000)]);
-  stuck.child.kill("SIGKILL"); // a no-op unless the check below fails
-  expect(stuck.child.signalCode).toBe("SIGKILL");
-  // SIGTERM at 0.3 s, SIGKILL and give-up 2 s later, then the next account is tried.
-  expect(next.at - stuck.at).toBeGreaterThanOrEqual(2_290);
-  expect(next.at - stuck.at).toBeLessThan(3_800);
-}, 10_000);
+  // The classifier's timers, recorded with the delays it asks for and fired by hand in order.
+  type Timer = { id: number; delay: number; run: () => void; state: 'pending' | 'fired' | 'cleared' };
+  const timers: Timer[] = [];
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  (globalThis as any).setTimeout = (run: () => void, delay = 0) => {
+    timers.push({ id: timers.length + 1, delay, run, state: 'pending' });
+    return timers.length;
+  };
+  (globalThis as any).clearTimeout = (id: unknown) => {
+    const timer = timers.find((t) => t.id === id);
+    if (timer?.state === 'pending') timer.state = 'cleared';
+  };
+  const pending = () => timers.filter((t) => t.state === 'pending');
+  /** Lets the classifier's promise chain run until `done`, counting turns, not time. */
+  const settle = async (done: () => boolean) => {
+    for (let turn = 0; turn < 2_000 && !done(); turn++) await new Promise((resolve) => setImmediate(resolve));
+  };
+  const fire = (delay: number) => {
+    expect(pending().map((t) => t.delay)).toEqual([delay]);
+    const [timer] = pending();
+    timer.state = 'fired';
+    timer.run();
+  };
+  try {
+    let answer: Awaited<ReturnType<typeof claudeClassifier>> | undefined;
+    let failure: unknown;
+    claudeClassifier(image, { kinds: ['creatine'] }).then((v) => (answer = v), (e) => (failure = e));
+
+    await settle(() => pending().length > 0);
+    expect(events).toEqual(['child 1: spawned']);
+    // The 0.3 s timeout: SIGTERM, which the wedged child ignores.
+    fire(300);
+    await settle(() => pending().length > 0);
+    expect(events).toEqual(['child 1: spawned', 'child 1: SIGTERM']);
+    // The 2 s grace: SIGKILL, give up, and only then the next account.
+    fire(2_000);
+    await settle(() => answer !== undefined || failure !== undefined);
+    expect(failure).toBeUndefined();
+    expect(answer?.kind).toBe('creatine');
+    expect(events).toEqual(['child 1: spawned', 'child 1: SIGTERM', 'child 1: SIGKILL', 'child 2: spawned']);
+    expect(children[0].signalCode).toBe('SIGKILL');
+    // Every timer asked for: the try's timeout and grace, then the answering try's timeout,
+    // cleared when it answered. Nothing is left to fire later.
+    expect(timers.map((t) => [t.delay, t.state])).toEqual([[300, 'fired'], [2_000, 'fired'], [300, 'cleared']]);
+    expect(tokens[0]).toBe('fake-token-only');
+    expect(tokens).toHaveLength(2);
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+  }
+  // Only a watchdog for a hung run: nothing above waits on the wall clock.
+}, 30_000);
 
 test("a child that exits before reading its input is a retryable failure", async () => {
   setup(["first", "second"]);
