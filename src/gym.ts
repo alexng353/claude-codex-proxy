@@ -563,13 +563,13 @@ export const missLocks = (r: PlanResult, now: number) => now < (r.failedAt ?? r.
  * successful read of Uplifting. A failed or stale read fails open for the gym
  * (a make-up could have happened since), never for the photo checks.
  */
-export function gymOutstanding(gym: GymState | undefined, now: number): GymRequirement[] {
+export function gymOutstanding(gym: GymState | undefined, now: number, results?: PlanResult[]): GymRequirement[] {
   if (!gym?.syncedAt || gym.syncError || now - ms(gym.syncedAt) > FRESH_READ_MS) return [];
   // During a travel pause nothing gym-related locks, except a plan that had already started
   // when the pause was made: a pause is for travel, not a way out of a plan under way or a
   // live lock.
   const pause = pauseAt(gym, now);
-  return evaluateGym(gym, now)
+  return (results ?? evaluateGym(gym, now))
     // A plan whose deadline, or the moment it failed (workout-tag mode waits 4 h more),
     // fell on a travel day (a zone change) doesn't lock either.
     .filter(
@@ -588,9 +588,9 @@ export function gymOutstanding(gym: GymState | undefined, now: number): GymRequi
 }
 
 /** Plans starting today, or in progress, that don't lock yet. */
-export function gymDueToday(gym: GymState | undefined, now: number): GymRequirement[] {
+export function gymDueToday(gym: GymState | undefined, now: number, results?: PlanResult[]): GymRequirement[] {
   const today = localTime(now).day;
-  return evaluateGym(gym, now)
+  return (results ?? evaluateGym(gym, now))
     .filter(
       (r) =>
         r.status === "in-progress" ||

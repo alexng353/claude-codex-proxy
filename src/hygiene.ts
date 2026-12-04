@@ -35,7 +35,7 @@ import type { SettingsLockState } from "./hygiene-settings-lock";
 import type { FixRef, FixStatus } from "./hygiene-fix";
 import { createHash } from "node:crypto";
 import type { BypassPhraseState } from "./bypass-phrase";
-import { evaluateGym, gymDueToday, gymOutstanding, skipPlan, unskipPlan, type GymState } from "./gym";
+import { evaluateGym, gymDueToday, gymOutstanding, missLocks, skipPlan, unskipPlan, type GymState, type PlanResult } from "./gym";
 import type { ResponseContentPart, ResponseInputItem, ResponsesRequest } from "./types";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -829,7 +829,7 @@ export function onlyMorningDue(state: GateState, due: Requirement[], now: number
 }
 
 /** Requirements that lock the gate right now (ignoring any bypass). */
-export function outstanding(state: GateState, now: number): Requirement[] {
+export function outstanding(state: GateState, now: number, gymResults?: PlanResult[]): Requirement[] {
   const { day, minutes } = localTime(now);
   const yesterday = addDays(day, -1);
   const overdue = ` (overdue from ${dayLabel(yesterday)})`;
@@ -852,7 +852,7 @@ export function outstanding(state: GateState, now: number): Requirement[] {
       label: `penance photo: ${debt.penance!.description}`,
       description: debt.penance!.description,
     });
-  result.push(...gymOutstanding(state.gym, now));
+  result.push(...gymOutstanding(state.gym, now, gymResults));
   // A slot moved to later today locks from its new time instead.
   return result.filter((r) => slotOpen(state, r.slot, now) && !movedAway(state, r.slot, now));
 }
@@ -874,7 +874,7 @@ function slotOpen(state: GateState, name: string, now: number): boolean {
 }
 
 /** Requirements due later today that do not lock yet. */
-export function dueToday(state: GateState, now: number): Requirement[] {
+export function dueToday(state: GateState, now: number, gymResults?: PlanResult[]): Requirement[] {
   const { day, minutes } = localTime(now);
   const result: Requirement[] = [];
   // Before 05:00 "today" is already the new day, so tonight's photos are ~a day off; undated they read
@@ -910,15 +910,15 @@ export function dueToday(state: GateState, now: number): Requirement[] {
     if (existing) existing.label = label;
     else result.push({ slot: name, kind: slotKind(name), label });
   }
-  result.push(...gymDueToday(state.gym, now));
+  result.push(...gymDueToday(state.gym, now, gymResults));
   return result.filter(r => !itemStopped(state, itemKey(r.slot), now) && !armedDuringSuspension(state, r.slot) && !slotSkipped(state, r.slot));
 }
 
 /** Read-only status metadata; gym deadlines bound the earliest possible lock. */
-function requirementTiming(state: GateState, requirement: Requirement, now: number) {
+function requirementTiming(state: GateState, requirement: Requirement, now: number, gymResults: PlanResult[]) {
   const name = requirement.slot;
   if (requirement.kind === "gym") {
-    const result = evaluateGym(state.gym, now).find(r => `gym/${r.plan.id}` === name);
+    const result = gymResults.find(r => `gym/${r.plan.id}` === name);
     return {
       day: result ? localTime(Date.parse(result.plan.start)).day : null,
       moved_to: null,
@@ -932,25 +932,33 @@ function requirementTiming(state: GateState, requirement: Requirement, now: numb
     day: name.split("/")[0],
     moved_to: move?.to ?? null,
     locks_at: locks ? new Date(effectiveDue(state, name, now)).toISOString() : null,
-    skip_after: move && enforced(state, name, Date.parse(move.to)) ? new Date(moveDeadline(move)).toISOString() : null,
+    skip_after: move && enforced(state, name, Date.parse(move.to)) && !itemStopped(state, itemKey(name), moveDeadline(move)) ? new Date(moveDeadline(move)).toISOString() : null,
   };
 }
 
 /** A clear gate with a pending MOVE or DELAY names the earliest possible lock. */
-export function clearUntil(state: GateState, now: number, pending: ReturnType<typeof timedDueToday>) {
-  // Checking Uplifting or an unfinished session can lock before a later photo promise.
-  if (pending.some(r => r.kind === "gym" && r.locks_at === null)) return null;
-  const future = pending.filter(r => r.locks_at !== null && Date.parse(r.locks_at) > now);
-  if (!future.some(r => r.moved_to !== null) && !delayActive(state, now)) return null;
+export function clearUntil(state: GateState, now: number, pending: ReturnType<typeof timedDueToday>, gymResults = evaluateGym(state.gym, now)) {
+  // Yesterday's plans can still lock, even when dueToday omits them or stale sync hides a miss.
+  // Without a failure time for an upcoming plan, suppress rather than promise past a possible lock.
+  if (gymResults.some(r => r.status === "in-progress" ||
+    (r.status === "missed" && missLocks(r, now)) ||
+    (r.status === "upcoming" && r.deadline <= now))) return null;
+  const photos = pending.filter(r => r.kind !== "gym" && r.locks_at !== null && Date.parse(r.locks_at) > now);
+  if (!photos.some(r => r.moved_to !== null) && !delayActive(state, now)) return null;
+  const future = [
+    ...photos.map(r => ({ slot: r.slot, locks_at: r.locks_at! })),
+    ...gymResults.filter(r => r.status === "upcoming" && r.deadline > now)
+      .map(r => ({ slot: `gym/${r.plan.id}`, locks_at: new Date(r.deadline).toISOString() })),
+  ];
   if (!future.length) return null;
-  const at = future.map(r => r.locks_at!).sort()[0];
+  const at = future.map(r => r.locks_at).sort()[0];
   const next = future.filter(r => r.locks_at === at);
   const labels = next.map(r => slotLabel(r.slot, state).replace(/ \([^()]*\)$/, ""));
   return { at, slots: next.map(r => r.slot), label: `Clear until ${clockLabel(Date.parse(at))} (${labels.join(", ")})` };
 }
 
-export function timedDueToday(state: GateState, now: number) {
-  return dueToday(state, now).map(r => ({ slot: r.slot, kind: r.kind, label: r.label, ...requirementTiming(state, r, now) }));
+export function timedDueToday(state: GateState, now: number, gymResults = evaluateGym(state.gym, now)) {
+  return dueToday(state, now, gymResults).map(r => ({ slot: r.slot, kind: r.kind, label: r.label, ...requirementTiming(state, r, now, gymResults) }));
 }
 
 // ---- MOVE / LATER: rescheduling within the day ----

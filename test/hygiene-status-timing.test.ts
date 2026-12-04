@@ -177,3 +177,45 @@ test("a travel-excused moved slot has no skip deadline", async () => {
   expect(s.due_today.find((r: any) => r.slot === morning)).toMatchObject({ moved_to: iso("14:00"), locks_at: null, skip_after: null });
   expect(s.clear_until).toBeNull();
 });
+function overnightGym(proof: "checkins" | "workout-tag", hour: number, syncedAt: string) {
+  move();
+  now = Date.parse(localISO(1));
+  state.moves![0].at = localISO(0, 30);
+  state.gym = { plans: [{ id: "overnight", start: `2026-12-03T${hour}:00:00-07:00`, graceMin: 30, proof, status: "planned", createdAt: "2026-12-03T12:00:00-07:00", log: [] }], sessions: [], checkins: [], syncedAt };
+}
+test("yesterday's workout-tag plan awaiting its failure time suppresses the night promise", async () => {
+  overnightGym("workout-tag", 21, localISO(1));
+  const s = await status();
+  expect(s.state).toBe("clear");
+  expect(s.due_today.some((r: any) => r.kind === "gym")).toBe(false);
+  expect(s.clear_until).toBeNull();
+});
+test("yesterday's check-in plan awaiting a post-deadline read suppresses the night promise", async () => {
+  overnightGym("checkins", 23, "2026-12-03T23:20:00-07:00");
+  const s = await status();
+  expect(s.state).toBe("clear");
+  expect(s.due_today.some((r: any) => r.kind === "gym")).toBe(false);
+  expect(s.clear_until).toBeNull();
+});
+test("a missed gym plan hidden by a stale read suppresses the night promise", async () => {
+  overnightGym("checkins", 23, "2026-12-03T23:40:00-07:00");
+  const s = await status();
+  expect(s.state).toBe("clear");
+  expect(s.due_today.some((r: any) => r.kind === "gym")).toBe(false);
+  expect(s.clear_until).toBeNull();
+});
+test("an unlisted plan whose grace crosses midnight bounds the night promise", async () => {
+  overnightGym("checkins", 23, localISO(1));
+  state.gym!.plans[0].graceMin = 150;
+  const s = await status();
+  expect(s.state).toBe("clear");
+  expect(s.due_today.some((r: any) => r.kind === "gym")).toBe(false);
+  expect(s.clear_until).toEqual({ at: localISO(1, 30), slots: ["gym/overnight"], label: "Clear until 01:30 (gym session)" });
+});
+test("a stop before the move deadline removes its skip promise", async () => {
+  move();
+  state.cancellations = { "night-teeth": { at: iso("10:30"), reason: "scheduled stop" } };
+  const s = await status();
+  expect(s.due_today.find((r: any) => r.slot === night)).toMatchObject({ moved_to: iso("10:00"), locks_at: iso("10:00"), skip_after: null });
+  expect(chargeBrokenMoves(state, Date.parse(iso("11:00")))).toEqual([]);
+});

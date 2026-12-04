@@ -1826,11 +1826,12 @@ export function gateStatus() {
   const now = deps.now();
   const disabled = gateDisabled();
   const state = loadState();
-  const due = outstanding(state, now);
+  const gymResults = evaluateGym(state.gym, now);
+  const due = outstanding(state, now, gymResults);
   const bypass = bypassActive(state, now);
   const gateState = disabled ? "disabled" : due.length === 0 ? "clear" : bypass ? "bypassed" : "armed";
   const travelEnd = travelDayEnd(now);
-  const pending = timedDueToday(state, now);
+  const pending = timedDueToday(state, now, gymResults);
   return {
     screen_time: screenTimeView(state, now),
     bedtime_free: bedtimeFreeStatus(state, now),
@@ -1850,7 +1851,7 @@ export function gateStatus() {
     startsAt: state.startsAt,
     outstanding: due.map(({ slot, kind, label }) => ({ slot, kind, label })),
     dueToday: pending,
-    clear_until: gateState === "clear" ? clearUntil(state, now, pending) : null,
+    clear_until: gateState === "clear" ? clearUntil(state, now, pending, gymResults) : null,
     bypass: { count: state.bypass.count, activeUntil: bypass ? state.bypass.until : null },
     delay: {
       active: delayActive(state, now),
