@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isLimitError, isLimited, listAccounts, markLimited, resetAccountState } from "../src/accounts";
@@ -128,9 +128,6 @@ test("a 429 status or a limit in errors[] marks the account; a rejected rate_lim
   expect(limitedNow("first")).toBe(true);
 });
 
-// Never answers and ignores SIGTERM, as a wedged CLI might.
-const wedged = `process.on("SIGTERM",()=>{});process.stdin.resume();setInterval(()=>{},1000)`;
-
 test("a try that times out moves to the next account", async () => {
   setup(["first", "second"]);
   process.env.HYGIENE_CLASSIFIER_TIMEOUT_MS = "300";
@@ -142,13 +139,38 @@ test("a try that times out moves to the next account", async () => {
 test("a child that ignores SIGTERM is killed and the call still ends", async () => {
   setup(["only"]);
   process.env.HYGIENE_CLASSIFIER_TIMEOUT_MS = "300";
-  const tokens = script([wedged, verdict]);
-  const started = Date.now();
+  // A wedged CLI: never answers and ignores SIGTERM. It says when its handler is in, and its launch is held until
+  // then, so the 0.3 s timer starts on a child that will ignore SIGTERM. Timed from that
+  // launch to the next account's: neither child's startup counts, since under load a
+  // bun startup alone can take seconds (Dec 4, Forge at load 15: 5.65 s end to end).
+  const ready = join(root, "ready");
+  const tokens = script([
+    `process.on("SIGTERM",()=>{});require("node:fs").writeFileSync(${JSON.stringify(ready)},"");process.stdin.resume();setInterval(()=>{},1000)`,
+    verdict,
+  ]);
+  const scripted = Bun.spawn;
+  const launches: { child: ReturnType<typeof Bun.spawn>; at: number }[] = [];
+  (Bun as any).spawn = (args: string[], options: any) => {
+    const child = scripted(args, options);
+    if (launches.length === 0) {
+      const deadline = Date.now() + 8_000;
+      while (!existsSync(ready) && Date.now() < deadline) Bun.sleepSync(5);
+      expect(existsSync(ready)).toBe(true);
+    }
+    launches.push({ child, at: Date.now() });
+    return child;
+  };
   expect((await claudeClassifier(image, { kinds: ["creatine"] })).kind).toBe("creatine");
-  // SIGTERM at 0.3 s, SIGKILL and give-up 2 s later, then the next account answers.
-  expect(Date.now() - started).toBeLessThan(5_000);
   expect(tokens[0]).toBe("fake-token-only");
   expect(tokens).toHaveLength(2);
+  const [stuck, next] = launches;
+  // It ignored SIGTERM and had to be killed.
+  await Promise.race([stuck.child.exited, Bun.sleep(2_000)]);
+  stuck.child.kill("SIGKILL"); // a no-op unless the check below fails
+  expect(stuck.child.signalCode).toBe("SIGKILL");
+  // SIGTERM at 0.3 s, SIGKILL and give-up 2 s later, then the next account is tried.
+  expect(next.at - stuck.at).toBeGreaterThanOrEqual(2_290);
+  expect(next.at - stuck.at).toBeLessThan(3_800);
 }, 10_000);
 
 test("a child that exits before reading its input is a retryable failure", async () => {

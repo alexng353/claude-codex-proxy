@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import { answerDigest, forkArgs, parseForkResult } from "../src/prediction-fork";
+import { flushUsage } from "../src/usage";
 
 test("a fork swaps every session flag of the worker for a resume that persists nothing", () => {
   const worker = [
@@ -140,6 +141,9 @@ test("a fork resumes the chat's parked session at its last answer and leaves no 
     const tools = [{ type: "function", name: "valid", parameters: { type: "object", properties: {} } }];
     await runClaude({ model: "sonnet", input: "do the thing", prompt_cache_key: thread, tools, reasoning: { effort: "high" } });
     const state = process.env.PROXY_STATE_DIR!;
+    // The chat's own usage row is written by the usage writer thread after runClaude
+    // returns; read the baseline only once it has landed.
+    expect(await flushUsage(10_000)).toBe(true);
     const usageBefore = await lines(join(state, "usage.jsonl"));
     const sessions = () =>
       (new Database(join(state, "sessions.sqlite"), { readonly: true }).query("SELECT session_id FROM sessions").all() as unknown[]).length;
@@ -168,6 +172,8 @@ test("a fork resumes the chat's parked session at its last answer and leaves no 
     expect(inputs.find((input) => input.fork).line).toContain("composer_prediction");
 
     // Invisible: no usage row, no stored session, no transcript, no turn on the worker.
+    // Flush first, so a row the fork queued would be on disk to be caught.
+    expect(await flushUsage(10_000)).toBe(true);
     expect(await lines(join(state, "usage.jsonl"))).toEqual(usageBefore);
     expect(sessions()).toBe(sessionsBefore);
     expect((await readdir(join(process.env.CLAUDE_CONFIG_DIR!, "projects", "probe"))).length).toBe(1);
