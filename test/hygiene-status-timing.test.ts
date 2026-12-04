@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chargeBrokenMoves, dueToday, emptyState, localTime, setZoneHistory, type GateState } from "../src/hygiene";
+import { chargeBrokenMoves, dueToday, emptyState, localTime, setZoneHistory, zonedTime, type GateState } from "../src/hygiene";
 import { gateStatus, resetGateCache, setGateDeps } from "../src/hygiene-gate";
 import { handleHygieneApi, setAuthenticator } from "../src/hygiene-api";
 
@@ -122,10 +122,58 @@ test("a disabled gate never claims clear until", async () => {
   const s = await status();
   expect(s.state).toBe("disabled"); expect(s.clear_until).toBeNull();
 });
-test("gym rows retain their plan date without inventing a photo deadline", async () => {
+test("gym rows expose their plan date and upcoming deadline", async () => {
   state.filled[night] = iso("08:40");
   state.gym = { plans: [{ id: "session", start: iso("17:00"), graceMin: 15, status: "planned", createdAt: iso("08:00"), log: [] }], sessions: [], checkins: [] };
   const s = await status();
-  expect(s.due_today.find((r: any) => r.slot === "gym/session")).toMatchObject({ day: "2026-12-04", moved_to: null, locks_at: null, skip_after: null });
+  expect(s.due_today.find((r: any) => r.slot === "gym/session")).toMatchObject({ day: "2026-12-04", moved_to: null, locks_at: iso("17:15"), skip_after: null });
+  expect(s.clear_until).toBeNull();
+});
+const localISO = (hour: number, minute = 0) => new Date(zonedTime("2026-12-04", hour * 60 + minute)).toISOString();
+function deferredWithGym(mode: "MOVE" | "DELAY") {
+  state.filled[night] = iso("08:40");
+  const startHour = mode === "MOVE" ? 17 : 7;
+  now = Date.parse(localISO(startHour - 1));
+  if (mode === "MOVE") {
+    move(morning);
+    state.moves![0].to = localISO(19);
+  } else {
+    state.delay = { day: "2026-12-04", until: localISO(8), count: 1, history: [localISO(6)] };
+  }
+  state.gym = { plans: [{ id: "session", start: localISO(startHour), graceMin: 15, status: "planned", createdAt: iso("08:00"), log: [] }], sessions: [], checkins: [] };
+  return startHour;
+}
+for (const mode of ["MOVE", "DELAY"] as const) {
+  test(`an earlier gym deadline bounds ${mode}`, async () => {
+    const hour = deferredWithGym(mode);
+    const s = await status();
+    expect(s.state).toBe("clear");
+    expect(s.clear_until).toEqual({ at: localISO(hour, 15), slots: ["gym/session"], label: `Clear until ${String(hour).padStart(2, "0")}:15 (gym session)` });
+    expect(s.due_today.find((r: any) => r.slot === "gym/session").locks_at).toBe(localISO(hour, 15));
+  });
+  test(`a past-deadline gym plan checking Uplifting suppresses ${mode}'s promise`, async () => {
+    const hour = deferredWithGym(mode);
+    now = Date.parse(localISO(hour, 16));
+    const s = await status();
+    expect(s.state).toBe("clear");
+    expect(s.due_today.find((r: any) => r.slot === "gym/session").label).toContain("checking Uplifting");
+    expect(s.clear_until).toBeNull();
+  });
+}
+test("an in-progress gym plan with no known failure time suppresses a later promise", async () => {
+  const hour = deferredWithGym("MOVE");
+  now = Date.parse(localISO(hour, 10));
+  state.gym!.checkins.push({ clientId: "active", kind: "start", at: localISO(hour), distanceM: 0, accuracyM: 5, receivedAt: localISO(hour) });
+  const s = await status();
+  expect(s.state).toBe("clear");
+  expect(s.due_today.find((r: any) => r.slot === "gym/session")).toMatchObject({ label: "gym session in progress (tap Finish in Uplifting)", locks_at: null });
+  expect(s.clear_until).toBeNull();
+});
+test("a travel-excused moved slot has no skip deadline", async () => {
+  state.filled[night] = iso("08:40");
+  move(morning, "14:00");
+  state.zones = [{ zone: "Asia/Tokyo", from: iso("08:00") }];
+  const s = await status();
+  expect(s.due_today.find((r: any) => r.slot === morning)).toMatchObject({ moved_to: iso("14:00"), locks_at: null, skip_after: null });
   expect(s.clear_until).toBeNull();
 });

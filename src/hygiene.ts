@@ -914,12 +914,17 @@ export function dueToday(state: GateState, now: number): Requirement[] {
   return result.filter(r => !itemStopped(state, itemKey(r.slot), now) && !armedDuringSuspension(state, r.slot) && !slotSkipped(state, r.slot));
 }
 
-/** Read-only status metadata; null lock times mean no unconditional photo lock. */
+/** Read-only status metadata; gym deadlines bound the earliest possible lock. */
 function requirementTiming(state: GateState, requirement: Requirement, now: number) {
   const name = requirement.slot;
   if (requirement.kind === "gym") {
-    const plan = state.gym?.plans.find(p => `gym/${p.id}` === name);
-    return { day: plan ? localTime(Date.parse(plan.start)).day : null, moved_to: null, locks_at: null, skip_after: null };
+    const result = evaluateGym(state.gym, now).find(r => `gym/${r.plan.id}` === name);
+    return {
+      day: result ? localTime(Date.parse(result.plan.start)).day : null,
+      moved_to: null,
+      locks_at: result?.status === "upcoming" && result.deadline > now ? new Date(result.deadline).toISOString() : null,
+      skip_after: null,
+    };
   }
   const move = lastMove(state, name, now);
   const locks = enforced(state, name, now) && slotOpen(state, name, now);
@@ -927,12 +932,14 @@ function requirementTiming(state: GateState, requirement: Requirement, now: numb
     day: name.split("/")[0],
     moved_to: move?.to ?? null,
     locks_at: locks ? new Date(effectiveDue(state, name, now)).toISOString() : null,
-    skip_after: move ? new Date(moveDeadline(move)).toISOString() : null,
+    skip_after: move && enforced(state, name, Date.parse(move.to)) ? new Date(moveDeadline(move)).toISOString() : null,
   };
 }
 
-/** A clear gate with a pending MOVE or DELAY names the next photo lock. */
+/** A clear gate with a pending MOVE or DELAY names the earliest possible lock. */
 export function clearUntil(state: GateState, now: number, pending: ReturnType<typeof timedDueToday>) {
+  // Checking Uplifting or an unfinished session can lock before a later photo promise.
+  if (pending.some(r => r.kind === "gym" && r.locks_at === null)) return null;
   const future = pending.filter(r => r.locks_at !== null && Date.parse(r.locks_at) > now);
   if (!future.some(r => r.moved_to !== null) && !delayActive(state, now)) return null;
   if (!future.length) return null;
