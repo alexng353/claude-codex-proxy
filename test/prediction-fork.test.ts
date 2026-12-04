@@ -55,7 +55,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 const argv = process.argv.slice(2);
 const fork = argv.includes("--no-session-persistence");
-const thinking = { disable: process.env.CLAUDE_CODE_DISABLE_THINKING ?? null, max: process.env.MAX_THINKING_TOKENS ?? null };
+const thinking = { disable: process.env.CLAUDE_CODE_DISABLE_THINKING ?? null, max: process.env.MAX_THINKING_TOKENS ?? null, capabilities: process.env.CLAUDE_CODE_MODEL_CAPABILITIES ?? null, adaptive: process.env.CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING ?? null };
 appendFileSync(${JSON.stringify(join(root, "launches.jsonl"))}, JSON.stringify({ argv, fork, thinking }) + "\\n");
 if (fork && existsSync(${JSON.stringify(join(root, "hang"))})) {
   appendFileSync(${JSON.stringify(join(root, "hang.pid"))}, String(process.pid));
@@ -189,7 +189,7 @@ test("a fork's thinking follows its own effective effort, never the proxy's envi
   await withProxyState({ text: "ok then", tool_calls: [] }, async (root) => {
     const { runClaude } = await import("../src/claude");
     const { forkPrediction } = await import("../src/prediction-fork");
-    const keys = ["CLAUDE_CODE_DISABLE_THINKING", "MAX_THINKING_TOKENS", "PREDICTION_FORK_EFFORT"];
+    const keys = ["CLAUDE_CODE_DISABLE_THINKING", "MAX_THINKING_TOKENS", "CLAUDE_CODE_MODEL_CAPABILITIES", "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "PREDICTION_FORK_EFFORT"];
     const saved = keys.map((key) => [key, process.env[key]] as const);
     const forkOf = async (effort: string) => {
       const thread = crypto.randomUUID();
@@ -202,19 +202,23 @@ test("a fork's thinking follows its own effective effort, never the proxy's envi
       for (const key of keys) delete process.env[key];
       // A none chat under a clean proxy: its fork has thinking off too, with no --effort.
       const none = await forkOf("none");
-      expect(none.thinking).toEqual({ disable: "1", max: "0" });
+      const source = (await lines(join(root, "launches.jsonl"))).filter((launch) => !launch.fork).at(-1);
+      expect(source.thinking).toEqual({ disable: null, max: "0", capabilities: "-rejects_disabled_thinking", adaptive: null });
+      expect(none.thinking).toEqual({ disable: null, max: "0", capabilities: "-rejects_disabled_thinking", adaptive: null });
       expect(none.argv).not.toContain("--effort");
       // A high chat (its fork capped at medium) under a proxy that carries the off
       // switches: the fork thinks, as its effort says.
       process.env.CLAUDE_CODE_DISABLE_THINKING = "1";
       process.env.MAX_THINKING_TOKENS = "0";
+      process.env.CLAUDE_CODE_MODEL_CAPABILITIES = "-rejects_disabled_thinking";
+      process.env.CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING = "1";
       const high = await forkOf("high");
-      expect(high.thinking).toEqual({ disable: null, max: null });
+      expect(high.thinking).toEqual({ disable: null, max: null, capabilities: null, adaptive: null });
       expect(high.argv[high.argv.indexOf("--effort") + 1]).toBe("medium");
       // The prediction override still wins: low on a none chat forks with thinking at low.
       process.env.PREDICTION_FORK_EFFORT = "low";
       const overridden = await forkOf("none");
-      expect(overridden.thinking).toEqual({ disable: null, max: null });
+      expect(overridden.thinking).toEqual({ disable: null, max: null, capabilities: null, adaptive: null });
       expect(overridden.argv[overridden.argv.indexOf("--effort") + 1]).toBe("low");
     } finally {
       for (const [key, value] of saved) {

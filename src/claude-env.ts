@@ -1,9 +1,15 @@
 /** Subscription subprocesses must not inherit API billing or another login. */
 export const STRIPPED_ENV = ["CLAUDECODE", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"];
 
-/** What turns Claude Code's thinking off: the CLI's --effort has no level for it. */
+/**
+ * CLI 2.1.302: MAX_THINKING_TOKENS selects disabled, but the model catalogue
+ * otherwise promotes it to adaptive (Ijs/tJe). The capability override permits
+ * the explicit disabled field. DISABLE_THINKING must be absent: it omits that
+ * field too, letting the server choose its default. Server acceptance of the
+ * override is a separate deployment check.
+ */
 export const THINKING_OFF_ENV: Record<string, string> = {
-  CLAUDE_CODE_DISABLE_THINKING: "1",
+  CLAUDE_CODE_MODEL_CAPABILITIES: "-rejects_disabled_thinking",
   MAX_THINKING_TOKENS: "0",
 };
 
@@ -18,6 +24,10 @@ export function withThinkingEnv(
   effort: string | undefined,
 ): Record<string, string | undefined> {
   const out = { ...env };
-  for (const key of Object.keys(THINKING_OFF_ENV)) delete out[key];
+  for (const key of [
+    ...Object.keys(THINKING_OFF_ENV),
+    "CLAUDE_CODE_DISABLE_THINKING",
+    "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING",
+  ]) delete out[key];
   return effort === "none" ? { ...out, ...THINKING_OFF_ENV } : out;
 }

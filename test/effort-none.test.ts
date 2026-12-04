@@ -2,14 +2,14 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { buildClaudeArgs, closeIdleWorkers, resolveEffort, runClaude, sessionKey } from "../src/claude";
+import { buildClaudeArgs, closeIdleWorkers, withThinkingEnv, resolveEffort, runClaude, sessionKey } from "../src/claude";
 
 // proxy-effort-none (prerequisite of Today's summary-haiku-switch): reasoning.effort
 // "none" runs Claude with thinking off. The Claude CLI has no --effort for that; its
-// switches are the child's CLAUDE_CODE_DISABLE_THINKING and MAX_THINKING_TOKENS.
-// A fake CLI records each process's argv and those two variables, so no quota is used.
+// MAX_THINKING_TOKENS=0 needs explicit disabled-thinking capability in CLI 2.1.302.
+// A fake CLI records the child environment; server acceptance is checked separately.
 
-const THINKING_ENV = ["CLAUDE_CODE_DISABLE_THINKING", "MAX_THINKING_TOKENS"];
+const THINKING_ENV = ["CLAUDE_CODE_DISABLE_THINKING", "MAX_THINKING_TOKENS", "CLAUDE_CODE_MODEL_CAPABILITIES", "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING"];
 let directory = "";
 let capture = "";
 const old: Record<string, string | undefined> = {};
@@ -40,9 +40,11 @@ for await (const input of createInterface({ input: process.stdin })) {
   process.env.CLAUDE_CONFIG_DIR = join(directory, "config");
   process.env.EFFORT_CAPTURE = capture;
   // The proxy's own environment carries them, with values no worker may get: a none
-  // worker must set its own (not inherit these), a thinking worker must get neither.
+  // worker must set its own (not inherit these), a thinking worker must get none.
   process.env.CLAUDE_CODE_DISABLE_THINKING = "parent-disable";
   process.env.MAX_THINKING_TOKENS = "4096";
+  process.env.CLAUDE_CODE_MODEL_CAPABILITIES = "rejects_disabled_thinking";
+  process.env.CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING = "1";
 });
 
 afterAll(async () => {
@@ -103,13 +105,13 @@ test("a none worker runs with thinking off and is never reused across thinking",
 
   const turns = await records();
   expect(turns.length).toBe(5);
-  const thinkingOff = { CLAUDE_CODE_DISABLE_THINKING: "1", MAX_THINKING_TOKENS: "0" };
-  const inherited = { CLAUDE_CODE_DISABLE_THINKING: null, MAX_THINKING_TOKENS: null };
+  const thinkingOff = { CLAUDE_CODE_DISABLE_THINKING: null, MAX_THINKING_TOKENS: "0", CLAUDE_CODE_MODEL_CAPABILITIES: "-rejects_disabled_thinking", CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING: null };
+  const inherited = Object.fromEntries(THINKING_ENV.map((key) => [key, null]));
   const [one, two, three, four, five] = turns;
   expect(one.env).toEqual(thinkingOff);
   expect(one.args).not.toContain("--effort");
   expect(two.pid).not.toBe(one.pid);
-  // A thinking worker gets neither variable, even though the proxy's environment has them.
+  // A thinking worker gets none of these variables, even though the proxy's environment has them.
   expect(two.env).toEqual(inherited);
   expect(three.pid).not.toBe(two.pid);
   expect(three.pid).not.toBe(one.pid);
@@ -118,7 +120,7 @@ test("a none worker runs with thinking off and is never reused across thinking",
   expect(five.pid).toBe(four.pid);
 });
 
-test("a none worker turns thinking off when the proxy's environment has neither variable", async () => {
+test("a none worker turns thinking off when the proxy's environment has no thinking controls", async () => {
   const saved = THINKING_ENV.map((key) => [key, process.env[key]] as const);
   for (const key of THINKING_ENV) delete process.env[key];
   try {
@@ -134,7 +136,7 @@ test("a none worker turns thinking off when the proxy's environment has neither 
     expect(turns.length).toBe(before + 1);
     const fresh = turns.at(-1)!;
     expect(turns.slice(0, before).map((turn) => turn.pid)).not.toContain(fresh.pid);
-    expect(fresh.env).toEqual({ CLAUDE_CODE_DISABLE_THINKING: "1", MAX_THINKING_TOKENS: "0" });
+    expect(fresh.env).toEqual({ CLAUDE_CODE_DISABLE_THINKING: null, MAX_THINKING_TOKENS: "0", CLAUDE_CODE_MODEL_CAPABILITIES: "-rejects_disabled_thinking", CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING: null });
     expect(fresh.args).not.toContain("--effort");
   } finally {
     for (const [key, value] of saved) {
@@ -142,4 +144,12 @@ test("a none worker turns thinking off when the proxy's environment has neither 
       else process.env[key] = value;
     }
   }
+});
+
+test("every non-none effort strips inherited thinking controls without mutating the parent", () => {
+  const parent = Object.fromEntries(THINKING_ENV.map((key) => [key, "1"]));
+  for (const effort of [undefined, "low", "medium", "high", "xhigh", "max"]) {
+    expect(withThinkingEnv({ ...parent, KEEP: "yes" }, effort)).toEqual({ KEEP: "yes" });
+  }
+  expect(Object.values(parent)).toEqual(THINKING_ENV.map(() => "1"));
 });
