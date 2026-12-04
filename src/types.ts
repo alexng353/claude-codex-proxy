@@ -86,4 +86,15 @@ export type ProxyOutput = {
   usage: { inputTokens: number; outputTokens: number; totalTokens: number };
   /** Name of the Claude account that answered. */
   account?: string;
+  /** Claude's real tokens over every worker turn of the request; absent when any turn's count is missing. */
+  realUsage?: RealUsage;
+};
+
+/** The x-proxy-usage header: integers only, never names or text. */
+export type RealUsage = {
+  input: number;
+  cache_read: number;
+  cache_write: number;
+  output: number;
+  thinking: number;
 };

@@ -74,6 +74,7 @@ import {
 import type {
   ClaudeResult,
   ProxyOutput,
+  RealUsage,
   ResponseInputItem,
   ResponsesRequest,
 } from "./types";
@@ -160,7 +161,44 @@ export type TurnContext = {
   pinnedGeneration?: number;
   /** The account that produced the latest result for this request. */
   account?: Account;
+  /** Real tokens of every worker turn of this request, shared across its failovers. */
+  tally?: UsageTally;
 };
+
+/** `runs` worker turns started, `counted` of them with a complete token count. */
+type UsageTally = RealUsage & { runs: number; counted: number };
+
+const newTally = (): UsageTally =>
+  ({ runs: 0, counted: 0, input: 0, cache_read: 0, cache_write: 0, output: 0, thinking: 0 });
+
+const count = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : undefined;
+
+/**
+ * Adds one result's tokens. A result without input, output or thinking counts is
+ * left uncounted (absent cache counts are 0), so the request reports nothing
+ * rather than a total that misses a turn or calls unknown thinking 0.
+ */
+function tallyUsage(tally: UsageTally, usage: Record<string, unknown> | undefined): void {
+  if (!usage) return;
+  const input = count(usage.input_tokens);
+  const output = count(usage.output_tokens);
+  const thinking = count((usage.output_tokens_details as Record<string, unknown> | undefined)?.thinking_tokens);
+  if (input === undefined || output === undefined || thinking === undefined) return;
+  tally.input += input;
+  tally.cache_read += count(usage.cache_read_input_tokens) ?? 0;
+  tally.cache_write += count(usage.cache_creation_input_tokens) ?? 0;
+  tally.output += output;
+  tally.thinking += thinking;
+  tally.counted++;
+}
+
+/** The request's real tokens, only when every worker turn it started was counted. */
+function realUsage(tally: UsageTally): RealUsage | undefined {
+  if (tally.runs === 0 || tally.counted !== tally.runs) return undefined;
+  const { input, cache_read, cache_write, output, thinking } = tally;
+  return { input, cache_read, cache_write, output, thinking };
+}
 
 export function buildClaudeArgs(
   request: ResponsesRequest,
@@ -414,6 +452,7 @@ class ClaudeWorker {
     if (this.pending)
       throw new Error("Claude CLI worker is already processing a turn");
     this.turn = turn;
+    if (turn.tally) turn.tally.runs++;
     turn.account = this.account;
     // The chat moved past its last answer (a new turn, a correction, a compaction):
     // no prediction may fork it any more until this worker parks a final answer again.
@@ -623,6 +662,7 @@ class ClaudeWorker {
       this.contextTokens = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
         .reduce((sum, key) => sum + (typeof last[key] === "number" ? (last[key] as number) : 0), 0);
     }
+    if (this.turn.tally) tallyUsage(this.turn.tally, usage);
     recordUsage(event, {
       requestId: this.turn.requestId,
       workerId: this.workerId,
@@ -960,8 +1000,10 @@ async function runClaudeRequest(
   const checkpoints = new Map<string, string | undefined>();
   // One Codex request's nudge caps, kept across failovers to other accounts.
   const nudges = newNudgeState();
+  // Every worker turn of the request, failovers included, adds to one tally.
+  const tally = newTally();
   for (;;) {
-    const turn: TurnContext = { requestId, threadId };
+    const turn: TurnContext = { requestId, threadId, tally };
     let output: ProxyOutput;
     try {
       output = await runClaudeTurn(request, turn, checkpoints, nudges);
@@ -981,7 +1023,7 @@ async function runClaudeRequest(
         console.error("Unable to save thread account:", (error as Error).message);
       }
     }
-    return { ...output, account: turn.account?.name };
+    return { ...output, account: turn.account?.name, realUsage: realUsage(tally) };
   }
 }
 

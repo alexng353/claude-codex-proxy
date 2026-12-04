@@ -233,6 +233,12 @@ export async function handleRequest(request: Request, peer?: string): Promise<Re
     const reply = body.stream ? streamResponse(response) : json(response);
     for (const [name, value] of Object.entries(usageHeaders(output.account)))
       reply.headers.set(name, value);
+    // Claude's real tokens for callers that account per call (Today's memory
+    // summaries); the body keeps its visible estimate. Non-streaming replies only:
+    // Codex reads streams and never needs it. Perpetual chats also run summary
+    // turns of their own that this request's tally does not hold, so none there.
+    if (!body.stream && !perpetual && output.realUsage)
+      reply.headers.set("x-proxy-usage", JSON.stringify(output.realUsage));
     return reply;
   } catch (cause) {
     const message = cause instanceof Error ? cause.message : String(cause);
