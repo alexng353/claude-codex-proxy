@@ -1385,6 +1385,7 @@ describe("Cairn API", () => {
     expect(body).toMatchObject({ state: "clear", outstanding: [], delay: { active: true } });
     expect(body.due_today).toContainEqual({
       slot: `${DAY}/morning-weight`, kind: "weight", label: "morning weigh-in photo (from 05:00)",
+      day: DAY, moved_to: null, locks_at: body.delay.expires_at, skip_after: null,
     });
     verdicts.push({ kind: "weight", confidence: 0.9, reason: "scale", reading: "160.2 lb" });
     const accepted = await (await submit("weight_morning", "delayed-scale")).json();

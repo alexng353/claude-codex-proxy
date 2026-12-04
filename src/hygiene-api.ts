@@ -123,6 +123,7 @@ function status(who: Device) {
     today: localTime(Date.parse(s.now)).day,
     outstanding: s.outstanding,
     due_today: s.dueToday,
+    clear_until: s.clear_until,
     bypass: { count: s.bypass.count, active_until: s.bypass.activeUntil },
     delay: s.delay,
     moves: s.moves,

@@ -54,6 +54,8 @@ import {
   delayActive,
   delayNoteText,
   dueToday,
+  timedDueToday,
+  clearUntil,
   emptyState,
   hasNote,
   imageMarker,
@@ -1828,6 +1830,7 @@ export function gateStatus() {
   const bypass = bypassActive(state, now);
   const gateState = disabled ? "disabled" : due.length === 0 ? "clear" : bypass ? "bypassed" : "armed";
   const travelEnd = travelDayEnd(now);
+  const pending = timedDueToday(state, now);
   return {
     screen_time: screenTimeView(state, now),
     bedtime_free: bedtimeFreeStatus(state, now),
@@ -1846,7 +1849,8 @@ export function gateStatus() {
     ...(travelEnd !== null ? { travelDayUntil: new Date(travelEnd).toISOString() } : {}),
     startsAt: state.startsAt,
     outstanding: due.map(({ slot, kind, label }) => ({ slot, kind, label })),
-    dueToday: dueToday(state, now).map(({ slot, kind, label }) => ({ slot, kind, label })),
+    dueToday: pending,
+    clear_until: gateState === "clear" ? clearUntil(state, now, pending) : null,
     bypass: { count: state.bypass.count, activeUntil: bypass ? state.bypass.until : null },
     delay: {
       active: delayActive(state, now),

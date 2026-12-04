@@ -914,6 +914,38 @@ export function dueToday(state: GateState, now: number): Requirement[] {
   return result.filter(r => !itemStopped(state, itemKey(r.slot), now) && !armedDuringSuspension(state, r.slot) && !slotSkipped(state, r.slot));
 }
 
+/** Read-only status metadata; null lock times mean no unconditional photo lock. */
+function requirementTiming(state: GateState, requirement: Requirement, now: number) {
+  const name = requirement.slot;
+  if (requirement.kind === "gym") {
+    const plan = state.gym?.plans.find(p => `gym/${p.id}` === name);
+    return { day: plan ? localTime(Date.parse(plan.start)).day : null, moved_to: null, locks_at: null, skip_after: null };
+  }
+  const move = lastMove(state, name, now);
+  const locks = enforced(state, name, now) && slotOpen(state, name, now);
+  return {
+    day: name.split("/")[0],
+    moved_to: move?.to ?? null,
+    locks_at: locks ? new Date(effectiveDue(state, name, now)).toISOString() : null,
+    skip_after: move ? new Date(moveDeadline(move)).toISOString() : null,
+  };
+}
+
+/** A clear gate with a pending MOVE or DELAY names the next photo lock. */
+export function clearUntil(state: GateState, now: number, pending: ReturnType<typeof timedDueToday>) {
+  const future = pending.filter(r => r.locks_at !== null && Date.parse(r.locks_at) > now);
+  if (!future.some(r => r.moved_to !== null) && !delayActive(state, now)) return null;
+  if (!future.length) return null;
+  const at = future.map(r => r.locks_at!).sort()[0];
+  const next = future.filter(r => r.locks_at === at);
+  const labels = next.map(r => slotLabel(r.slot, state).replace(/ \([^()]*\)$/, ""));
+  return { at, slots: next.map(r => r.slot), label: `Clear until ${clockLabel(Date.parse(at))} (${labels.join(", ")})` };
+}
+
+export function timedDueToday(state: GateState, now: number) {
+  return dueToday(state, now).map(r => ({ slot: r.slot, kind: r.kind, label: r.label, ...requirementTiming(state, r, now) }));
+}
+
 // ---- MOVE / LATER: rescheduling within the day ----
 
 /**
