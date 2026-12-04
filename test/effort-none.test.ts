@@ -39,9 +39,10 @@ for await (const input of createInterface({ input: process.stdin })) {
   process.env.PROXY_STATE_DIR = join(directory, "state");
   process.env.CLAUDE_CONFIG_DIR = join(directory, "config");
   process.env.EFFORT_CAPTURE = capture;
-  // The proxy's own environment carries them: a thinking worker must still not get them.
-  process.env.CLAUDE_CODE_DISABLE_THINKING = "1";
-  process.env.MAX_THINKING_TOKENS = "0";
+  // The proxy's own environment carries them, with values no worker may get: a none
+  // worker must set its own (not inherit these), a thinking worker must get neither.
+  process.env.CLAUDE_CODE_DISABLE_THINKING = "parent-disable";
+  process.env.MAX_THINKING_TOKENS = "4096";
 });
 
 afterAll(async () => {
@@ -115,4 +116,30 @@ test("a none worker runs with thinking off and is never reused across thinking",
   expect(three.env).toEqual(thinkingOff);
   expect(four.env).toEqual(thinkingOff);
   expect(five.pid).toBe(four.pid);
+});
+
+test("a none worker turns thinking off when the proxy's environment has neither variable", async () => {
+  const saved = THINKING_ENV.map((key) => [key, process.env[key]] as const);
+  for (const key of THINKING_ENV) delete process.env[key];
+  try {
+    const before = (await records()).length;
+    // Fresh: instructions no earlier worker had.
+    await runClaude({
+      model: "claude-haiku-5-5",
+      instructions: "effort-none-clean-parent",
+      reasoning: { effort: "none" },
+      input: [user("clean parent")],
+    });
+    const turns = await records();
+    expect(turns.length).toBe(before + 1);
+    const fresh = turns.at(-1)!;
+    expect(turns.slice(0, before).map((turn) => turn.pid)).not.toContain(fresh.pid);
+    expect(fresh.env).toEqual({ CLAUDE_CODE_DISABLE_THINKING: "1", MAX_THINKING_TOKENS: "0" });
+    expect(fresh.args).not.toContain("--effort");
+  } finally {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
 });

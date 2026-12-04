@@ -1,5 +1,5 @@
 import { withAgentIdentity } from "./agent-identity";
-import { STRIPPED_ENV } from "./claude-env";
+import { STRIPPED_ENV, THINKING_OFF_ENV, withThinkingEnv } from "./claude-env";
 import { authIncidentId, credentialStatus, recordCredentialObservation } from "./auth-health";
 import { normalizeContext } from "./context.mjs";
 import {
@@ -128,25 +128,7 @@ export function resolveEffort(request: ResponsesRequest): string | undefined {
   return effort;
 }
 
-/** What turns Claude Code's thinking off: the CLI's --effort has no level for it. */
-export const THINKING_OFF_ENV: Record<string, string> = {
-  CLAUDE_CODE_DISABLE_THINKING: "1",
-  MAX_THINKING_TOKENS: "0",
-};
-
-/**
- * The child environment for `effort`: thinking off for "none" (Today's memory
- * summaries), and for every other effort without those variables, so a value the
- * proxy itself inherited never turns thinking off for a request that asked for it.
- */
-export function withThinkingEnv(
-  env: Record<string, string | undefined>,
-  effort: string | undefined,
-): Record<string, string | undefined> {
-  const out = { ...env };
-  for (const key of Object.keys(THINKING_OFF_ENV)) delete out[key];
-  return effort === "none" ? { ...out, ...THINKING_OFF_ENV } : out;
-}
+export { THINKING_OFF_ENV, withThinkingEnv };
 
 /** A fresh session, or a fork of a persisted one (`--resume` + `--fork-session`
  * so concurrent continuations of one history never share a transcript). */
@@ -531,6 +513,8 @@ class ClaudeWorker {
           ? {
               bin: this.bin,
               args: this.launchArgs,
+              // "none" has no flag in args: the fork needs it to turn thinking off too.
+              effort: this.effort,
               sessionId: this.sessionId,
               account: this.account,
               answer: lastTurn.text,

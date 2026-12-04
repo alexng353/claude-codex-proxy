@@ -19,7 +19,7 @@ import { readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { accountEnv, isUnavailable, type Account } from "./accounts";
-import { STRIPPED_ENV } from "./claude-env";
+import { STRIPPED_ENV, withThinkingEnv } from "./claude-env";
 import { stateDir, threadParkSession } from "./sessions";
 
 export const FORK_PREDICTION_PROMPT = `<composer_prediction>
@@ -52,6 +52,8 @@ export function predictionSource(): PredictionSource {
 export type ForkSource = {
   bin: string;
   args: readonly string[];
+  /** The worker's resolved effort. "none" has no flag in `args`. */
+  effort?: string;
   sessionId: string;
   account: Account;
   /** The final answer the worker parked with, as Codex received it. */
@@ -133,7 +135,10 @@ export function forkArgs(
     ...(checkpoint ? ["--resume-session-at", checkpoint] : []));
   if (effort) {
     const flag = args.indexOf("--effort");
-    if (flag >= 0) args[flag + 1] = effort;
+    // None has no CLI level: thinking goes off through the environment instead.
+    if (effort === "none") {
+      if (flag >= 0) args.splice(flag, 2);
+    } else if (flag >= 0) args[flag + 1] = effort;
     else args.push("--effort", effort);
   }
   return args;
@@ -198,12 +203,11 @@ const maxContextTokens = () => Number(process.env.PREDICTION_FORK_MAX_CONTEXT_TO
  * on Forge 2026-11-02 (n=45 warm forks): medium p50 2.7 s / p90 3.7 s; high p50 6.6 s /
  * p90 9.4 s; forced low p50 2.5 s / p90 7.9 s, with the two worst outliers.
  */
-function forkEffort(workerArgs: readonly string[]): string | undefined {
+function forkEffort(source: ForkSource): string | undefined {
   const override = process.env.PREDICTION_FORK_EFFORT;
   if (override) return override;
-  const at = workerArgs.indexOf("--effort");
-  const chat = at >= 0 ? workerArgs[at + 1] : undefined;
-  return chat && ["high", "xhigh", "max"].includes(chat) ? "medium" : undefined;
+  const chat = source.effort;
+  return chat && ["high", "xhigh", "max"].includes(chat) ? "medium" : chat;
 }
 
 /** Bytes read from a transcript's end for the checkpoint; the answer is its last entries. */
@@ -341,16 +345,18 @@ async function runFork(
 ): Promise<ForkOutcome> {
   let child: Bun.Subprocess<"pipe", "pipe", "ignore">;
   try {
+    const effort = forkEffort(source);
     const { CLAUDE_CODE_EFFORT_LEVEL: _effort, ...inherited } = process.env;
     const env: Record<string, string | undefined> = { ...inherited };
     for (const key of STRIPPED_ENV) delete env[key];
-    child = Bun.spawn([source.bin, ...forkArgs(source.args, source.sessionId, checkpoint, forkEffort(source.args))], {
+    child = Bun.spawn([source.bin, ...forkArgs(source.args, source.sessionId, checkpoint, effort)], {
       stdin: "pipe",
       stdout: "pipe",
       stderr: "ignore",
       // Claude Code keys saved sessions by working directory: resume where the worker ran.
       cwd: process.env.CLAUDE_CWD || process.cwd(),
-      env: { ...env, ...accountEnv(source.account) },
+      // The fork's own effort decides thinking, never the chat's launch or the proxy's env.
+      env: { ...withThinkingEnv(env, effort), ...accountEnv(source.account) },
     });
   } catch {
     return { kind: "failed", reason: "spawn" };
