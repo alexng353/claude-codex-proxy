@@ -1745,6 +1745,16 @@ const WRAPPER_OPENER = new RegExp(
     .join("|"),
 );
 
+const REPORT_LINE_OPENER = new RegExp(`(?:^|\\n)[ \\t]*(?:${STAMP})?(?:${WRAPPER_OPENER.source})`);
+
+/** Held prose may mention a wrapper literally before a later, real report. */
+export function heldHumanText(text: string): { text: string; report: boolean } {
+  const opener = text.search(REPORT_LINE_OPENER);
+  return opener < 0
+    ? { text, report: false }
+    : { text: text.slice(0, opener).replace(TRAILING_STAMP, "").trim(), report: true };
+}
+
 /**
  * Decides whether this request starts a turn Alex typed.
  *

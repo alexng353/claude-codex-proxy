@@ -822,6 +822,53 @@ test("intake off keeps the base quick reply for ASK-shaped text during a photo c
 
 // Switch-on blockers: first captured red on landed 5bd9baaf.
 describe("switch-on blockers", () => {
+  test("J-M4 exhausted handoff reaches Bubble through the real locked classifier before its ACK", async () => {
+    let delivery = await job();
+    for (let generation = 1; generation <= 4; generation++) {
+      expect((await api("finish", { deliveryId: delivery.deliveryId, failure: "binding" })).status).toBe(200);
+      if (generation < 4) {
+        clock += [60_000, 120_000, 240_000][generation - 1];
+        delivery = (await api("jobs?machine=forge")).body.jobs[0];
+      }
+    }
+    const handoff = (await api("jobs?machine=forge")).body.handoffs[0];
+    expect(handoff.text).toBe(`ASK ${delivery.askId} ${SLOT}`);
+    expect(disk().asks[0].handoff.deliveredAt).toBeUndefined();
+    const ordinary = req(handoff.text, { prompt_cache_key: OWNER });
+    expect((await gateRequest(ordinary)).action).toBe("respond");
+    expect((await gateRequest(req(`Explain this literal <codex_delegation> ${handoff.text}`, { prompt_cache_key: OWNER }))).action).toBe("respond");
+    const before = JSON.stringify(disk());
+    const heldPath = join(process.env.PROXY_STATE_DIR!, "hygiene-held.json");
+    const heldBefore = readFileSync(heldPath, "utf8");
+    process.env.HYGIENE_ASK_INTAKE = "0";
+    // Today validates MCP provenance and this exact authority-issued handoff
+    // before constructing a standalone operational report.
+    const envelope = `<codex_delegation><source_thread_id>script:hygiene-ask-handoff</source_thread_id><input>${handoff.text}</input></codex_delegation>`;
+    const request = req(envelope, { prompt_cache_key: OWNER });
+    const gate = await gateRequest(request);
+    expect(gate.action).toBe("forward");
+    expect(readFileSync(heldPath, "utf8")).toBe(heldBefore);
+    expect(JSON.stringify(disk())).toBe(before);
+    expect((await api("jobs?machine=forge")).body.handoffs).toHaveLength(1);
+    expect((await api("delivery", { deliveryId: handoff.deliveryId, result: "uncertain" })).status).toBe(200);
+    expect(disk().asks[0].handoff.deliveredAt).toBeUndefined();
+    const response = await handleRequest(new Request("http://localhost:3456/v1/responses", { method: "POST", headers: { authorization: "Bearer ask-test-key", "content-type": "application/json" }, body: JSON.stringify(request) }), "127.0.0.1");
+    expect(response.status).toBe(200);
+    expect(JSON.stringify(await response.json())).toContain("forbidden provider prose");
+    const providerInput = readFileSync(join(ROOT, "provider-inputs"), "utf8");
+    expect(providerInput).toContain(handoff.text);
+    expect(providerInput).not.toContain("I am ill");
+    expect(providerInput).not.toContain("Explain this literal");
+    expect(readFileSync(heldPath, "utf8")).toBe(heldBefore);
+    expect(JSON.stringify(disk())).toBe(before);
+    for (let retry = 0; retry < 2; retry++)
+      expect((await api("delivery", { deliveryId: handoff.deliveryId, result: "delivered" })).status).toBe(200);
+    expect((await api("jobs?machine=forge")).body.handoffs).toHaveLength(0);
+    expect(disk().asks[0].state).toBe("ruling-failed");
+    expect(disk().asks[0].generation).toBe(4);
+    expect(disk().asks).toHaveLength(1);
+    expect(disk().bypass.count).toBe(0);
+  });
   test("S-M1 duplicate index failure before claim cannot finish the owning request", async () => {
     const { binding, token, delivery } = await bound();
     expect((await api("claim", { binding })).status).toBe(200); // Request A owns this run.
@@ -839,12 +886,15 @@ describe("switch-on blockers", () => {
     expect(disk().asks[0].generation).toBe(1);
     expect(disk().asks[0].deliveries[0].failedAt).toBeUndefined();
   });
-  for (const layout of ["single", "multipart", "with-report"] as const) test(`S-M2 preserves literal delegation sibling text (${layout}) in held storage and release`, async () => {
+  for (const layout of ["single", "multipart", "with-report", "joined-report", "stamped-joined-report", "inline-stamped-joined-report"] as const) test(`S-M2 preserves literal delegation sibling text (${layout}) in held storage and release`, async () => {
     const literal = "Explain why this parser rejects <codex_delegation> in the fixture";
     const lead = "A separate part of my question";
     const report = "<codex_delegation><source_thread_id>script:report</source_thread_id><input>SECRET_REPORT_BODY</input></codex_delegation>";
     const sibling = text(literal);
-    if (layout !== "single") sibling.content = [{ type: "input_text", text: lead }, { type: "input_text", text: literal }, ...(layout === "with-report" ? [{ type: "input_text", text: report }] : [])];
+    const hasReport = layout.endsWith("report");
+    const stamp = layout.startsWith("inline-stamped") ? "[06:00 PDT Thu Oct 8] " : layout.startsWith("stamped") ? "[06:00 PDT Thu Oct 8]\n" : "";
+    if (layout.includes("joined")) sibling.content = [{ type: "input_text", text: `${lead}\n${literal}\n${stamp}${report}` }];
+    else if (layout !== "single") sibling.content = [{ type: "input_text", text: lead }, { type: "input_text", text: literal }, ...(hasReport ? [{ type: "input_text", text: report }] : [])];
     expect(reply(await gateRequest(req("", { input: [sibling, text(`ASK ${SLOT} excuse: I am ill`)] })))).toContain("Ask queued");
     const ask = disk().asks[0];
     const heldPath = join(process.env.PROXY_STATE_DIR!, "hygiene-held.json");
@@ -852,7 +902,7 @@ describe("switch-on blockers", () => {
     const expected = layout === "single" ? literal : `${lead}\n${literal}`;
     expect(held.some((h: any) => h.text === expected)).toBe(true);
     const pointers = held.filter((h: any) => h.key.endsWith("/report"));
-    expect(pointers).toHaveLength(layout === "with-report" ? 1 : 0);
+    expect(pointers).toHaveLength(hasReport ? 1 : 0);
     expect(held.some((h: any) => h.text.includes("SECRET_REPORT_BODY"))).toBe(false);
     const reservation = await api("reserve", { deliveryId: ask.deliveries[0].id, generation: 1, owner: OWNER, machine: "forge" });
     const authorized = await api("authorize", { reservationToken: reservation.body.reservationToken, promptCacheKey: ENGINE, threadId: ENGINE, turnId: "literal-sibling" });
@@ -860,7 +910,7 @@ describe("switch-on blockers", () => {
     const released = JSON.parse(readFileSync(heldPath, "utf8")).wakes.map((w: any) => w.text ?? "").join("\n");
     expect(released).toContain(literal);
     if (layout !== "single") expect(released).toContain(lead);
-    expect(released.includes("(not from Alex) An agent or script report arrived")).toBe(layout === "with-report");
+    expect(released.includes("(not from Alex) An agent or script report arrived")).toBe(hasReport);
     expect(released).not.toContain("SECRET_REPORT_BODY");
   });
 });
