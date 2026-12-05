@@ -1451,7 +1451,7 @@ function checkingReply(
   state: GateState,
   origin: GateOrigin,
 ): GateDecision | null {
-  if (turn.images.length || parseAsk(newestAskText(request, turn.newest)) || isBypassAttempt(turn.own) || isDelayText(turn.own) || parseMoveText(turn.own)) return null;
+  if (turn.images.length || (askIntakeEnabled(deps.now()) && parseAsk(newestAskText(request, turn.newest))) || isBypassAttempt(turn.own) || isDelayText(turn.own) || parseMoveText(turn.own)) return null;
   const now = deps.now();
   if (!armed(state, now) || !photoChecking(statePath())) return null;
   const key = messageKeys(request.input as ResponseInputItem[]).get(turn.newest) ?? "";

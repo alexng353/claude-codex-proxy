@@ -807,3 +807,15 @@ test("adapter distinguishes manual handoff from reserve-retry states using exist
   expect((await moveRequest({ items: ["morning-teeth"], gym: false, time: new Date(clock + 60_000).toISOString(), otherDay: false }, "fixture")).ok).toBe(true);
   expect((await api("pending")).body.pending).toHaveLength(0);
 });
+
+test("intake off keeps the base quick reply for ASK-shaped text during a photo check", async () => {
+  process.env.HYGIENE_ASK_INTAKE = "0";
+  const marker = join(process.env.PROXY_STATE_DIR!, "hygiene-checking.json");
+  writeFileSync(marker, JSON.stringify({ pid: process.pid, until: Date.now() + 60_000 }));
+  try {
+    const decision = await gateRequest(req(`ASK ${SLOT} excuse: I am ill`));
+    expect(decision).toEqual({ action: "respond", text: "📸 photo received, checking. This message is held; the chat wakes on its own once the gate unlocks." });
+    expect(disk().asks).toBeUndefined();
+    await flushWakes();
+  } finally { rmSync(marker, { force: true }); }
+});
