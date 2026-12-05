@@ -1,6 +1,6 @@
 import { todayThreadOwner } from "./pins";
 import { readAskIndex, registerAskDenial, noteAskIncomplete, forgetAskIncomplete } from "./hygiene-ask-index";
-import { ASK_OWNER, admitAsk, askCapability, askDelivery, askEligibility, askInstructions, askIntakeEnabled, askJobs, askPending, askReceipt, askStatusText, authorizeAsk, boundAsk, deliveryResult, finishAsk, parseAsk, recentAskStatus, reconcileAsks, reserveAsk, retryAsk, type AskBinding, type ItemAsk } from "./hygiene-ask";
+import { ASK_OWNER, isAskSideRequest, admitAsk, askCapability, askDelivery, askEligibility, askInstructions, askIntakeEnabled, askJobs, askPending, askReceipt, askStatusText, authorizeAsk, boundAsk, deliveryResult, finishAsk, parseAsk, recentAskStatus, reconcileAsks, reserveAsk, retryAsk, type AskBinding, type ItemAsk } from "./hygiene-ask";
 /**
  * Hygiene gate: state, decisions and HTTP routes. See hygiene.ts for the
  * rules and README "Hygiene gate" for the operator view.
@@ -152,6 +152,7 @@ import {
   flushWakes as flushWakeQueue,
   heldNoteText,
   holdMessage,
+  linkAskFallback,
   queueAskWake,
   photoChecking,
   releaseHeld,
@@ -601,10 +602,10 @@ export function startWakeRetries(intervalMs = 30_000): () => Promise<void> {
  * chats get a wake, `current` gets the list back for a note on its own turn.
  */
 function release(state: GateState, now: number, reason: string, current?: string) {
-  if (armed(state, now)) return null;
   const before = JSON.stringify(state.asks);
   reconcileAsks(state, now);
   if (JSON.stringify(state.asks) !== before) saveState(state);
+  if (armed(state, now)) return null;
   const replacements = new Map((state.asks ?? []).filter(a => a.state === "ruled" && a.receipt).map(a => [`${a.origin.thread}/${a.fallbackKey}`, a.receipt!]));
   const released = releaseHeld(statePath(), now, reason, current, replacements);
   if (released?.woke) kickWakes();
@@ -1546,7 +1547,7 @@ async function decideHumanTurn(
   }
 
   const due = outstanding(state, now);
-  if (askCommand && (askCommand.kind !== "submit" || (locked && askIntakeEnabled(now)))) {
+  if (askCommand && askIntakeEnabled(now) && !bypassActive(state, now) && (askCommand.kind !== "submit" || locked)) {
     try {
       // Checked holds precede both the admission reservation and its outbox entry.
       holdAskBatch(request, turn.newest, origin, state, now);
@@ -1557,10 +1558,11 @@ async function decideHumanTurn(
       else {
         const result = admitAsk(state, askCommand, { thread, ...(origin.machine ? { machine: origin.machine } : {}) }, keys.get(turn.newest) ?? "", now);
         answer = result.text;
+        if (result.ask) linkAskFallback(statePath(), thread, keys.get(turn.newest) ?? "", result.ask.id);
       }
       saveState(state);
       for (const ask of state.asks ?? []) if (askPending(ask)) queueAskWake(statePath(), ask, ASK_OWNER);
-      release(state, now, "photo accepted");
+      release(state, now, "item ask");
       return { action: "respond", text: [...lines, answer].join("\n") };
     } catch {
       return { action: "respond", text: "Item ask could not be confirmed. Use ASK STATUS before retrying. Still locked.", restrictedAsk: true };
@@ -2521,7 +2523,7 @@ function holdAskBatch(request: ResponsesRequest, newest: number, origin: GateOri
   if (!Array.isArray(request.input)) return;
   const keys = messageKeys(request.input);
   let start = newest;
-  while (start > 0 && request.input[start - 1]?.role === "user") start--;
+  while (start > 0 && ["user", "developer", "system"].includes(request.input[start - 1]?.role ?? "")) start--;
   for (let i = start; i < request.input.length; i++) {
     const item = request.input[i];
     if (item?.role !== "user") continue;
@@ -2534,7 +2536,11 @@ function holdAskBatch(request: ResponsesRequest, newest: number, origin: GateOri
       const decoded = decodeDataUrl(p.image_url);
       return !decoded || !state.images.some(r => r.sha256 === sha256(decoded.bytes) && isWithheld(r));
     }).length;
-    holdMessage(statePath(), { thread: request.prompt_cache_key ?? "", machine: origin.machine, key: keys.get(i) ?? "", at: new Date(now).toISOString(), text: one.type === "human" ? one.own || one.text : BATCHED_NOTE, attachments: attachmentCount }, true);
+    const held = { thread: request.prompt_cache_key ?? "", machine: origin.machine, key: keys.get(i) ?? "", at: new Date(now).toISOString() };
+    holdMessage(statePath(), { ...held, text: one.type === "human" ? one.own : BATCHED_NOTE, attachments: attachmentCount }, true);
+    // A separate pointer survives replacing the ASK fallback with its saved receipt.
+    if (one.type === "human" && one.own !== one.text)
+      holdMessage(statePath(), { ...held, key: `${held.key}/report`, text: BATCHED_NOTE, attachments: 0 }, true);
   }
 }
 export type AskOperationReply = { status: number; body: any };
@@ -2594,7 +2600,7 @@ export async function askOperation(operation: string, body: any = {}, machine = 
       const active = state.asks?.find(a => a.deliveries.some(d => d.reservation?.binding?.engineId === body.engineId));
       if (matching) {
         const delivery = matching.deliveries.find(d => ids.includes(d.id))!;
-        if (delivery.generation === matching.generation && askPending(matching)) finishAsk(state, delivery.id, "binding", now);
+        if (delivery.generation === matching.generation && askPending(matching) && !delivery.reservation?.binding && body.sideRequest !== true) finishAsk(state, delivery.id, "binding", now);
         result = ok({ matched: true, text: matching.receipt ?? `Ask ${matching.id} about ${matching.slot} is pending a ruling. Still locked.` });
       } else if (active) result = ok({ matched: true, text: active.receipt ?? "Item ask side request refused; pending a ruling. Still locked." });
       else result = ok({ matched: false });
@@ -2666,10 +2672,15 @@ export async function fenceAskRequest(request: ResponsesRequest): Promise<string
     try { if (!loadState().asks?.some(a => a.deliveries.some(d => d.reservation?.binding?.engineId === engineId))) return null; }
     catch { return null; } // Ordinary gate retains its existing outage behavior.
   }
-  const result = await askOperation("fence", { deliveryIds, engineId });
+  const sideRequest = isAskSideRequest(request);
+  let result: AskOperationReply;
+  try { result = await askOperation("fence", { deliveryIds, engineId, sideRequest }); }
+  catch { result = { status: 503, body: {} }; }
   if (result.body?.matched) return result.body.text;
   if (local || (result.status >= 400 && deliveryIds.length)) {
-    if (local && deliveryIds.includes(local.deliveryId) && result.status >= 400) noteAskIncomplete(statePath(), local.deliveryId);
+    if (!sideRequest && local && deliveryIds.includes(local.deliveryId) && result.status >= 400) {
+      try { noteAskIncomplete(statePath(), local.deliveryId); } catch { /* Still refuse when the observation cannot be saved. */ }
+    }
     return "Item ask pending a ruling; authority unavailable. Still locked.";
   }
   return null;
@@ -2677,7 +2688,7 @@ export async function fenceAskRequest(request: ResponsesRequest): Promise<string
 async function flushAskObservations(): Promise<void> {
   try {
     for (const deliveryId of readAskIndex(statePath()).incomplete) {
-      const result = await askOperation("finish", { deliveryId, failure: "binding" });
+      const result = await askOperation("fence", { deliveryIds: [deliveryId] });
       if (result.status === 200) forgetAskIncomplete(statePath(), deliveryId);
     }
   } catch { /* Keep observations durably for the next timer pass. */ }

@@ -13,7 +13,7 @@
 import { closeSync, fsyncSync, openSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
-import { messageKeys, imageMarker, isWithheld, partsOf, type GateState } from "./hygiene";
+import { classifyTurn, messageKeys, imageMarker, isWithheld, partsOf, type GateState } from "./hygiene";
 import type { GateDecision } from "./hygiene-gate";
 import { decodeDataUrl, sha256 } from "./hygiene-proof";
 import { tryLock, unlock, withLock } from "./filelock";
@@ -318,6 +318,7 @@ export function deliverForOutage(request: ResponsesRequest, now = Date.now(), de
   const store = updateStore(uncheckedPath(), (store) => {
     for (const [index, item] of input.entries()) {
       if (item?.role !== "user") continue;
+      const own = classifyTurn({ ...request, input: [item] });
       for (const part of partsOf(item)) {
         if (part.type !== "input_image" || typeof part.image_url !== "string") continue;
         const key = imageKey(part.image_url);
@@ -325,7 +326,7 @@ export function deliverForOutage(request: ResponsesRequest, now = Date.now(), de
         if (delivered) store.keys.add(key);
         const context: ImageContext = {
           version: 2, origin: (request.prompt_cache_key ?? "unknown").slice(0, 160), messageKey: keys.get(index), target: null,
-          caption: partsOf(item).some(p => typeof p.text === "string" && p.text.trim() && !p.text.startsWith("[hygiene-gate:")) ? "captioned" : "image-only",
+          caption: own.type === "human" && !!own.own ? "captioned" : "image-only",
         };
         const checkKey = sha256(Buffer.from(JSON.stringify({ hash: key, context })));
         if (index >= freshStart && !store.checked.has(checkKey) && !store.dropped.has(checkKey) && !store.pending[checkKey])

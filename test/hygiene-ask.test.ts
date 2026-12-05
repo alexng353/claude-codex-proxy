@@ -1,3 +1,4 @@
+import { executeReservedAsk } from "../src/hygiene-ask-executor";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -5,9 +6,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleRequest } from "../src/app";
 import { closeIdleWorkers } from "../src/claude";
-import { gateRequest, resetGateCache, setGateDeps, loadState, flushWakes } from "../src/hygiene-gate";
+import { gateRequest, resetGateCache, setGateDeps, loadState, flushWakes, moveRequest } from "../src/hygiene-gate";
 import { Database } from "bun:sqlite";
 import { callHygieneTool, setHygieneFetcher } from "../src/hygiene-mcp";
+import { deliverForOutage } from "../src/hygiene-remote";
 import { DEFAULT_GYM_SETTINGS } from "../src/gym";
 import { zonedTime } from "../src/hygiene";
 import type { ResponsesRequest, ResponseInputItem } from "../src/types";
@@ -596,4 +598,212 @@ test("a changed gym occurrence goes stale and cannot retarget its saved ruling",
   expect(disk().asks[0].state).toBe("stale");
   expect(disk().gym.plans[0].skipped).toBeUndefined();
   expect((await api("jobs?machine=forge")).body.jobs).toHaveLength(0);
+});
+
+
+// Build round 2: each Medium is first run against signed head 8bcb1b81.
+describe("build round 2", () => {
+  test("E-M1 marked side compaction cannot finish a claimed ruling", async () => {
+    const { delivery, binding, token } = await bound();
+    expect((await api("claim", { binding })).status).toBe(200);
+    const side = req("", { prompt_cache_key: ENGINE, input: [text(delivery.marker), { type: "compaction_trigger" }], client_metadata: {} });
+    expect((await gateRequest(side)).action).toBe("respond");
+    expect(disk().asks[0].state).toBe("delivered");
+    expect(disk().asks[0].deliveries[0].failedAt).toBeUndefined();
+    const reservation = disk().asks[0].deliveries[0].reservation;
+    // Also test the real header-bearing executor entry while the ruling is active.
+    const next = await executeReservedAsk(side, token);
+    expect(next).toMatch(/pending|refused/);
+    expect(disk().asks[0].deliveries[0].reservation).toEqual(reservation);
+    expect(disk().asks[0].deliveries[0].failedAt).toBeUndefined();
+    expect(existsSync(join(ROOT, "provider-inputs"))).toBe(false);
+    expect((await api("rule", { binding, id: delivery.askId, verdict: "refuse", reason: "no grounds" })).status).toBe(200);
+  });
+  for (const claimed of [false, true]) test(`E-M2 superseded token preserves its ${claimed ? "claimed" : "unused"} replacement`, async () => {
+    const delivery = await job();
+    const body = { deliveryId: delivery.deliveryId, generation: 1, owner: OWNER, machine: "forge" };
+    const first = await api("reserve", body);
+    const second = await api("reserve", body);
+    let binding: any;
+    if (claimed) {
+      binding = (await api("authorize", { reservationToken: second.body.reservationToken, promptCacheKey: ENGINE, threadId: ENGINE, turnId: "replacement" })).body.binding;
+      expect((await api("claim", { binding })).status).toBe(200);
+    }
+    const before = JSON.stringify(disk());
+    const response = await handleRequest(new Request("http://localhost:3456/v1/responses", { method: "POST", headers: { authorization: "Bearer ask-test-key", "content-type": "application/json", "x-hygiene-ask-reservation": first.body.reservationToken }, body: JSON.stringify(req(delivery.marker, { prompt_cache_key: ENGINE, client_metadata: { thread_id: ENGINE, turn_id: "superseded" } })) }), "127.0.0.1");
+    expect(response.status).toBe(200);
+    expect(JSON.stringify(disk())).toBe(before);
+    expect(existsSync(join(ROOT, "provider-inputs"))).toBe(false);
+    if (!claimed) {
+      const authorized = await api("authorize", { reservationToken: second.body.reservationToken, promptCacheKey: ENGINE, threadId: ENGINE, turnId: "replacement" });
+      expect(authorized.status).toBe(200); binding = authorized.body.binding;
+    }
+    expect((await api("rule", { binding, id: delivery.askId, verdict: "refuse", reason: "no grounds" })).status).toBe(200);
+  });
+  for (const joined of [false, true]) test(`E-M3 preserves ${joined ? "joined" : "separate-part"} report pointers and context-separated siblings on release`, async () => {
+    const own = `ASK ${SLOT} excuse: I am ill`;
+    const report = "<codex_delegation><source_thread_id>script:report</source_thread_id><input>SECRET_REPORT_BODY</input></codex_delegation>";
+    const askMessage = text(own);
+    askMessage.content = joined ? [{ type: "input_text", text: `${own}\n${report}` }] : [{ type: "input_text", text: own }, { type: "input_text", text: report }];
+    expect(reply(await gateRequest(req("", { input: [text("context-separated sibling"), { role: "developer", content: "current context" }, askMessage] })))).toContain("Ask queued");
+    const ask = disk().asks[0];
+    const reservation = await api("reserve", { deliveryId: ask.deliveries[0].id, generation: 1, owner: OWNER, machine: "forge" });
+    const auth = await api("authorize", { reservationToken: reservation.body.reservationToken, promptCacheKey: ENGINE, threadId: ENGINE, turnId: "release-reports" });
+    expect((await api("rule", { binding: auth.body.binding, id: ask.id, verdict: "excuse", reason: "ill" })).status).toBe(200);
+    const held = JSON.parse(readFileSync(join(process.env.PROXY_STATE_DIR!, "hygiene-held.json"), "utf8"));
+    const released = held.wakes.map((w: any) => w.text ?? "").join("\n");
+    expect(released).toContain("context-separated sibling");
+    expect(released).toContain("(not from Alex) An agent or script report arrived");
+    expect(released).toContain(`Ask ${ask.id}: excused`);
+    expect(released).not.toContain("SECRET_REPORT_BODY");
+  });
+  test("E-M4 photo move version fences the old binding after the new due time without polling", async () => {
+    put({ ...disk(), weighInStartsAt: new Date(clock - 2 * 3_600_000).toISOString() });
+    const { delivery, binding } = await bound();
+    expect((await api("claim", { binding })).status).toBe(200);
+    expect((await moveRequest({ items: ["morning-teeth"], gym: false, time: new Date(clock + 10_000).toISOString(), otherDay: false }, "fixture")).ok).toBe(true);
+    clock += 10_001;
+    expect((await api("rule", { binding, id: delivery.askId, verdict: "excuse", reason: "old ruling" })).status).toBe(409);
+    expect(disk().asks[0].state).toBe("stale");
+    expect(disk().filled[SLOT]).toBeUndefined();
+  });
+  test("E-M5 invalid authority JSON returns fixed receipts on both HTTP entry points", async () => {
+    const delivery = await job();
+    expect((await api("index", { deliveryId: delivery.deliveryId, engineId: ENGINE })).status).toBe(200);
+    writeFileSync(stateFile, "invalid JSON"); resetGateCache();
+    for (const intake of ["1", "0"]) for (const path of ["/v1/responses", "/hygiene/gate"]) for (const header of [false, true]) {
+      process.env.HYGIENE_ASK_INTAKE = intake;
+      const response = await handleRequest(new Request(`http://localhost:3456${path}`, { method: "POST", headers: { authorization: "Bearer ask-test-key", "content-type": "application/json", ...(header ? { "x-hygiene-ask-reservation": "invalid" } : {}) }, body: JSON.stringify(req(delivery.marker, { prompt_cache_key: ENGINE, client_metadata: {} })) }), "127.0.0.1");
+      expect(response.status).toBe(200);
+      expect(JSON.stringify(await response.json())).toMatch(/pending|refused/);
+      expect(existsSync(join(ROOT, "provider-inputs"))).toBe(false);
+    }
+  });
+  test("E-M6 wrapper-only and stamp-only outage photos retain image-only proof intent", async () => {
+    for (const [i, stamp] of ["<image>", "[06:00 MST Thu Oct 8]"].entries()) {
+      const message = { role: "user", content: [{ type: "input_text", text: stamp }, image(`wrapped-${i}`), ...(i === 0 ? [{ type: "input_text", text: "</image>" }] : [])] };
+      deliverForOutage(req("", { input: [message] }), clock);
+      const pending = Object.values(JSON.parse(readFileSync(join(process.env.PROXY_STATE_DIR!, "hygiene-unchecked.json"), "utf8")).pending) as any[];
+      const photo = pending.find(p => p.url === image(`wrapped-${i}`).image_url);
+      expect(photo.context.caption).toBe("image-only");
+      const response = await handleRequest(new Request("http://localhost:3456/hygiene/recheck/v2", { method: "POST", headers: { authorization: "Bearer ask-test-key", "content-type": "application/json" }, body: JSON.stringify(photo) }), "127.0.0.1");
+      expect(response.status).toBe(200);
+      expect(disk().images).toHaveLength(i + 1);
+      expect(disk().images[i].verdict).toBe("rejected");
+    }
+  });
+  test("C-M1 moved photo admits a new occurrence while DELAY preserves its unchanged ask", async () => {
+    const first = await admitted();
+    expect((await moveRequest({ items: ["morning-teeth"], gym: false, time: new Date(clock + 60_000).toISOString(), otherDay: false }, "fixture")).ok).toBe(true);
+    clock += 60_001;
+    expect(reply(await gateRequest(req(`ASK ${SLOT} excuse: revised circumstances`)))).toContain("Ask queued");
+    expect(disk().asks[1].id).not.toBe(first.id);
+  });
+  test("C-M1 DELAY does not burn an unchanged occurrence's pending ask", async () => {
+    const first = await admitted();
+    expect(reply(await gateRequest(req("DELAY")))).toContain("delay");
+    await api("pending");
+    expect(disk().asks[0].state).not.toBe("stale");
+    clock = Date.parse(disk().delay.until) + 1;
+    expect(reply(await gateRequest(req(`ASK ${SLOT} excuse: I am ill`)))).toContain("pending");
+    expect(disk().asks).toHaveLength(1);
+    expect(disk().asks[0].id).toBe(first.id);
+  });
+  test("C-M2 an unused delivered reservation expires into bounded recovery after reload", async () => {
+    const delivery = await job();
+    await api("delivery", { deliveryId: delivery.deliveryId, result: "delivered" });
+    await api("reserve", { deliveryId: delivery.deliveryId, generation: 1, owner: OWNER, machine: "forge" });
+    clock += 120_001; resetGateCache();
+    await api("pending");
+    expect(disk().asks[0].state).toBe("ruling-incomplete");
+    expect(disk().asks[0].deliveries[0].failure).toBe("binding");
+    clock += 60_000;
+    expect((await api("jobs?machine=forge")).body.jobs[0].generation).toBe(2);
+    expect(disk().asks).toHaveLength(1);
+  });
+});
+
+// Additional required review regressions, captured before production changes.
+describe("build round 2 low regressions", () => {
+  test("C-L1 intake-off STATUS and bypassed batches keep ordinary delivery", async () => {
+    await admitted();
+    process.env.HYGIENE_ASK_INTAKE = "0";
+    put({ ...disk(), filled: { [SLOT]: new Date(clock).toISOString() } });
+    expect((await gateRequest(req("ASK STATUS"))).action).toBe("forward");
+    process.env.HYGIENE_ASK_INTAKE = "1";
+    put({ ...disk(), filled: {}, bypass: { ...disk().bypass, until: new Date(clock + 60_000).toISOString() } });
+    const response = await gateRequest(req("", { input: [text("unblocked sibling"), text("ASK STATUS")] }));
+    expect(response.action).toBe("forward");
+    const path = join(process.env.PROXY_STATE_DIR!, "hygiene-held.json");
+    expect(existsSync(path) ? JSON.parse(readFileSync(path, "utf8")).held : []).toHaveLength(0);
+  });
+  test("C-L3 bound token missing metadata and explicit side request never spend attempts", async () => {
+    const { binding, token, delivery } = await bound();
+    await api("claim", { binding });
+    const response = await api("authorize", { reservationToken: token });
+    expect(response.status).toBe(409);
+    expect(disk().asks[0].state).toBe("delivered");
+    expect(disk().asks[0].deliveries[0].failedAt).toBeUndefined();
+    expect((await api("rule", { binding, id: delivery.askId, verdict: "refuse", reason: "no grounds" })).status).toBe(200);
+  });
+  test("C-L5 reason is scrubbed at admission before storage and job export", async () => {
+    const secret = "sk-" + "a".repeat(48);
+    expect(reply(await gateRequest(req(`ASK ${SLOT} excuse: medical ${secret}`)))).toContain("Ask queued");
+    expect(readFileSync(stateFile, "utf8")).not.toContain(secret);
+    expect(JSON.stringify((await api("jobs?machine=forge")).body)).not.toContain(secret);
+  });
+  test("C-L6 fallback holds carry the immutable ask id", async () => {
+    const ask = await admitted();
+    const held = JSON.parse(readFileSync(join(process.env.PROXY_STATE_DIR!, "hygiene-held.json"), "utf8")).held;
+    expect(held.find((h: any) => h.key === ask.fallbackKey).askId).toBe(ask.id);
+  });
+  test("C-L8 a provider turn without tools is recorded as bad-call", async () => {
+    const { token } = await bound();
+    await executeReservedAsk(req("", { prompt_cache_key: ENGINE, client_metadata: { thread_id: ENGINE, turn_id: "turn-1" } }), token);
+    expect(disk().asks[0].deliveries[0].failure).toBe("bad-call");
+  });
+});
+
+
+test("DELAY adapter contract keeps an unreserved pending generation and creates no reservation", async () => {
+  const delivery = await job();
+  expect(reply(await gateRequest(req("DELAY")))).toContain("delay");
+  const until = Date.parse(disk().delay.until);
+  for (const at of [clock, Math.floor((clock + until) / 2), until - 1]) {
+    clock = at;
+    const pending = (await api("pending")).body.pending;
+    expect(pending).toContainEqual({ askId: delivery.askId, slot: SLOT, state: "queued", generation: 1 });
+    const before = JSON.stringify(disk().asks[0]);
+    expect((await api("reserve", { deliveryId: delivery.deliveryId, generation: 1, owner: OWNER, machine: "forge" })).status).toBe(409);
+    expect(JSON.stringify(disk().asks[0])).toBe(before);
+    expect(disk().asks[0].deliveries[0].reservation).toBeUndefined();
+    expect((await api("jobs?machine=forge")).body.jobs).toHaveLength(0);
+  }
+  clock = until + 1;
+  expect((await api("jobs?machine=forge")).body.jobs[0].deliveryId).toBe(delivery.deliveryId);
+  expect((await api("reserve", { deliveryId: delivery.deliveryId, generation: 1, owner: OWNER, machine: "forge" })).status).toBe(200);
+});
+
+test("adapter distinguishes manual handoff from reserve-retry states using existing pending state", async () => {
+  const delivery = await job();
+  let current = delivery;
+  for (let generation = 1; generation <= 4; generation++) {
+    expect((await api("finish", { deliveryId: current.deliveryId, failure: "binding" })).status).toBe(200);
+    if (generation < 4) {
+      const incomplete = (await api("pending")).body.pending[0];
+      expect(incomplete.state).toBe("ruling-incomplete");
+      clock += [60_000, 120_000, 240_000][generation - 1];
+      current = (await api("jobs?machine=forge")).body.jobs[0];
+      expect(current.generation).toBe(generation + 1);
+    }
+  }
+  expect((await api("pending")).body.pending).toContainEqual({ askId: delivery.askId, slot: SLOT, state: "ruling-failed", generation: 4 });
+  const before = JSON.stringify(disk().asks[0]);
+  expect((await api("reserve", { deliveryId: current.deliveryId, generation: 4, owner: OWNER, machine: "forge" })).status).toBe(409);
+  expect(JSON.stringify(disk().asks[0])).toBe(before);
+  expect((await api("jobs?machine=forge")).body.jobs).toHaveLength(0);
+  expect((await api("jobs?machine=forge")).body.handoffs).toHaveLength(1);
+  // A true occurrence change is absent from pending, not eligible for manual ruling.
+  expect((await moveRequest({ items: ["morning-teeth"], gym: false, time: new Date(clock + 60_000).toISOString(), otherDay: false }, "fixture")).ok).toBe(true);
+  expect((await api("pending")).body.pending).toHaveLength(0);
 });

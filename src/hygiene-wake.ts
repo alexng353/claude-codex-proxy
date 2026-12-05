@@ -149,6 +149,15 @@ export function holdMessage(statePath: string, message: HeldMessage, checked = f
   }
 }
 
+/** Link the already durable fallback before acknowledging an ASK admission. */
+export function linkAskFallback(statePath: string, thread: string, key: string, askId: string): void {
+  update(storePath(statePath), store => {
+    const held = store.held.find(h => h.thread === thread && h.key === key);
+    if (!held) throw new Error("ASK fallback missing");
+    held.askId = askId;
+  }, true);
+}
+
 /** Typed entries are consumed by the compatible Today adapter, never the old flusher. */
 export function queueAskWake(statePath: string, ask: { id: string; generation: number; deliveries: Array<{ id: string; generation: number; at: string }> }, owner: string): void {
   update(storePath(statePath), store => {

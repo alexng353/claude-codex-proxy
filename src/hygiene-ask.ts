@@ -2,7 +2,15 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { outstanding, slotLabel, type GateState } from "./hygiene";
+import { isSidePrompt, outstanding, slotLabel, turnMetadata, type GateState } from "./hygiene";
+
+import { scrubText } from "./scrub.mjs";
+import type { ResponsesRequest } from "./types";
+
+export function isAskSideRequest(request: ResponsesRequest): boolean {
+  const kind = turnMetadata(request).requestKind;
+  return isSidePrompt(request) || (!!kind && kind !== "turn") || (Array.isArray(request.input) && request.input.some(item => item?.type === "compaction_trigger"));
+}
 
 export const ASK_OWNER = "0b7c3073-04a4-404f-87d1-50e7f6359ba1";
 export const ASK_HEADER = "x-hygiene-ask-reservation";
@@ -14,7 +22,7 @@ const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 export type AskState = "queued" | "delivery-uncertain" | "delivered" | "delivery-failed" | "ruling-incomplete" | "ruling-failed" | "ruled" | "stale";
 export type AskFailure = "provider" | "binding" | "budget" | "bad-call" | "interrupted";
 export type AskBinding = { version: 1; askId: string; deliveryId: string; generation: number; owner: string; engineId: string; turnId: string };
-export type AskDelivery = { id: string; generation: number; at: string; result?: "delivered" | "uncertain" | "failed"; nextAttemptAt?: number; failedAt?: string; completedAt?: string; failure?: AskFailure; reservation?: { hash: string; expiresAt: number; binding?: AskBinding; running?: boolean; leaseUntil?: number } };
+export type AskDelivery = { id: string; generation: number; at: string; result?: "delivered" | "uncertain" | "failed"; nextAttemptAt?: number; failedAt?: string; completedAt?: string; failure?: AskFailure; retiredReservationHashes?: string[]; reservation?: { hash: string; expiresAt: number; binding?: AskBinding; running?: boolean; leaseUntil?: number } };
 export type ItemAsk = {
   id: string; slot: string; label: string; occurrence: string; verb: "cancel" | "move" | "excuse"; reason: string;
   at: string; origin: { thread: string; machine?: string }; state: AskState; generation: number; deliveries: AskDelivery[];
@@ -78,7 +86,8 @@ function occurrence(state: GateState, slot: string): string {
     return hash(JSON.stringify(plan && { id: plan.id, start: plan.start, createdAt: plan.createdAt, log: plan.log }));
   }
   if (slot.startsWith("penance/")) return state.debts.find(d => `penance/${d.id}` === slot)?.ruledAt ?? "";
-  return slot;
+  const moves = (state.moves ?? []).filter(move => move.slot === slot);
+  return moves.length ? `${slot}/${hash(JSON.stringify(moves))}` : slot;
 }
 export function askEligibility(state: GateState, slot: string, now: number): string | null {
   if (slot.startsWith("penance/")) {
@@ -95,14 +104,15 @@ export function admitAsk(state: GateState, command: Extract<AskCommand, { kind: 
   if (!UUID.test(origin.thread)) return { text: "An item ask requires a known originating chat; no ask allowance used." };
   const ineligible = askEligibility(state, command.slot, now);
   if (ineligible) return { text: ineligible };
-  const same = state.asks?.find(a => a.slot === command.slot && a.occurrence === occurrence(state, command.slot));
-  if (same) return { ask: same, text: same.reason === command.reason && same.verb === command.verb ? askReceipt(same) : `Ask ${same.id} is immutable; use ASK STATUS. No additional allowance used.` };
+  const reason = scrubText(command.reason);
+  const same = state.asks?.find(a => a.state !== "stale" && a.slot === command.slot && a.occurrence === occurrence(state, command.slot));
+  if (same) return { ask: same, text: same.reason === reason && same.verb === command.verb ? askReceipt(same) : `Ask ${same.id} is immutable; use ASK STATUS. No additional allowance used.` };
   const recent = (state.asks ?? []).filter(a => now - Date.parse(a.at) < 600_000);
   const last = recent.reduce((max, a) => Math.max(max, Date.parse(a.at)), 0);
   const retryAt = Math.max(last + 60_000, recent.length >= 3 ? Date.parse(recent[recent.length - 3].at) + 600_000 : 0);
   if (retryAt > now) return { text: `Item ask limit; retry at ${iso(retryAt)}. Message remains held; no ask allowance used.` };
   const id = randomUUID();
-  const ask: ItemAsk = { id, slot: command.slot, label: slotLabel(command.slot, state), occurrence: occurrence(state, command.slot), verb: command.verb, reason: command.reason, at: iso(now), origin, state: "queued", generation: 1, deliveries: [], fallbackKey: key };
+  const ask: ItemAsk = { id, slot: command.slot, label: slotLabel(command.slot, state), occurrence: occurrence(state, command.slot), verb: command.verb, reason, at: iso(now), origin, state: "queued", generation: 1, deliveries: [], fallbackKey: key };
   ask.deliveries.push(newDelivery(ask, now));
   (state.asks ??= []).push(ask);
   return { ask, text: `Ask queued for Bubble about ${ask.label} (${ask.id}). Still locked; no bypass used.` };
@@ -135,10 +145,14 @@ export function finishAsk(state: GateState, deliveryId: string, failure: AskFail
 export function reconcileAsks(state: GateState, now: number): void {
   for (const ask of state.asks ?? []) {
     if (!askPending(ask)) continue;
-    if (askEligibility(state, ask.slot, now) || ask.occurrence !== occurrence(state, ask.slot)) {
+    // DELAY pauses a still-required photo; MOVE changes its identity permanently.
+    // Remove only DELAY for the requiredness check, retaining proof/skip/stop rules.
+    const requiredState = state.delay?.until ? { ...state, delay: { ...state.delay, until: null } } : state;
+    if (askEligibility(requiredState, ask.slot, now) || ask.occurrence !== occurrence(state, ask.slot)) {
       ask.state = "stale"; ask.outcome = "stale"; ask.decidedAt = iso(now); ask.receipt = `Ask ${ask.id} for ${ask.slot} is stale; occurrence changed or no longer eligible.`; continue;
     }
     const delivery = askDelivery(ask);
+    if (delivery.reservation && !delivery.reservation.binding && delivery.reservation.expiresAt <= now) finishAsk(state, delivery.id, "binding", now);
     if (delivery.reservation?.leaseUntil && delivery.reservation.leaseUntil <= now) finishAsk(state, delivery.id, "interrupted", now);
     if (ask.state === "delivered" && !delivery.reservation?.binding && now - Date.parse(delivery.at) > 86_400_000) finishAsk(state, delivery.id, "binding", now);
     if (ask.state === "ruling-incomplete" && ask.nextRunAt! <= now) {
@@ -147,7 +161,7 @@ export function reconcileAsks(state: GateState, now: number): void {
   }
 }
 export function askJobs(state: GateState, now: number, machine: string) {
-  const jobs = machine !== "forge" ? [] : (state.asks ?? []).filter(a => askPending(a) && ["queued", "delivery-uncertain"].includes(a.state) && (askDelivery(a).nextAttemptAt ?? 0) <= now).map(a => ({ deliveryId: askDelivery(a).id, askId: a.id, generation: a.generation, owner: ASK_OWNER, slot: a.slot, label: a.label, verb: a.verb, reason: a.reason, origin: a.origin, marker: `[hygiene-ask-delivery:${askDelivery(a).id}]` }));
+  const jobs = machine !== "forge" ? [] : (state.asks ?? []).filter(a => askPending(a) && !askEligibility(state, a.slot, now) && ["queued", "delivery-uncertain"].includes(a.state) && (askDelivery(a).nextAttemptAt ?? 0) <= now).map(a => ({ deliveryId: askDelivery(a).id, askId: a.id, generation: a.generation, owner: ASK_OWNER, slot: a.slot, label: a.label, verb: a.verb, reason: a.reason, origin: a.origin, marker: `[hygiene-ask-delivery:${askDelivery(a).id}]` }));
   const handoffs = machine !== "forge" ? [] : (state.asks ?? []).filter(a => a.state === "ruling-failed" && a.handoff && !a.handoff.deliveredAt).map(a => ({ deliveryId: a.handoff!.id, owner: ASK_OWNER, text: `ASK ${a.id} ${a.slot}` }));
   return { version: 1, jobs, handoffs };
 }
@@ -175,7 +189,8 @@ export function reserveAsk(state: GateState, body: any, now: number) {
   const ask = state.asks?.find(a => askDelivery(a).id === body.deliveryId);
   if (!ask || !askPending(ask) || !["queued", "delivered", "delivery-uncertain"].includes(ask.state) || body.generation !== ask.generation || body.owner !== ASK_OWNER || body.machine !== "forge") return null;
   const delivery = askDelivery(ask);
-  if (delivery.reservation?.binding) return null;
+  if (delivery.reservation?.binding || askEligibility(state, ask.slot, now)) return null;
+  if (delivery.reservation) (delivery.retiredReservationHashes ??= []).push(delivery.reservation.hash);
   const reservationToken = randomBytes(32).toString("base64url");
   const expiresAt = now + 120_000;
   delivery.reservation = { hash: hash(reservationToken), expiresAt };
@@ -184,13 +199,13 @@ export function reserveAsk(state: GateState, body: any, now: number) {
 export function authorizeAsk(state: GateState, body: any, now: number): { ask?: ItemAsk; binding?: AskBinding; error?: string } {
   if (typeof body.reservationToken !== "string" || !/^[a-zA-Z0-9_-]{43}$/.test(body.reservationToken)) return { error: "Item ask pending; invalid reservation." };
   const digest = hash(body.reservationToken);
-  const ask = state.asks?.find(a => a.deliveries.some(d => d.reservation?.hash === digest));
+  const ask = state.asks?.find(a => a.deliveries.some(d => d.reservation?.hash === digest || d.retiredReservationHashes?.includes(digest)));
   if (!ask) return { error: "Item ask pending; invalid reservation." };
   const delivery = askDelivery(ask);
   const reservation = delivery.reservation;
   if (!askPending(ask) || !reservation || reservation.hash !== digest || delivery.failedAt || delivery.completedAt) return { ask, error: askReceipt(ask) };
-  if (reservation.expiresAt <= now) { finishAsk(state, delivery.id, "binding", now); return { ask, error: askReceipt(ask) }; }
-  if (!UUID.test(body.threadId ?? "") || body.promptCacheKey !== body.threadId || typeof body.turnId !== "string" || !ID.test(body.turnId)) { finishAsk(state, delivery.id, "binding", now); return { ask, error: askReceipt(ask) }; }
+  if (reservation.expiresAt <= now) { if (!reservation.binding) finishAsk(state, delivery.id, "binding", now); return { ask, error: askReceipt(ask) }; }
+  if (!UUID.test(body.threadId ?? "") || body.promptCacheKey !== body.threadId || typeof body.turnId !== "string" || !ID.test(body.turnId)) { if (!reservation.binding) finishAsk(state, delivery.id, "binding", now); return { ask, error: askReceipt(ask) }; }
   const binding: AskBinding = { version: 1, askId: ask.id, deliveryId: delivery.id, generation: ask.generation, owner: ASK_OWNER, engineId: body.threadId, turnId: body.turnId };
   if (reservation.binding && JSON.stringify(reservation.binding) !== JSON.stringify(binding)) return { ask, error: askReceipt(ask) };
   reservation.binding ??= binding;

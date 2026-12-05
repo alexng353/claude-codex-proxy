@@ -377,10 +377,17 @@ restricted ruling job. It grants no bypass or chat access. There is one submissi
 per occurrence, at most one globally per minute and three per ten minutes. Bubble
 can excuse or refuse the stored occurrence; the verb is a hint and cannot reschedule
 a session. Refusal cannot be amended. `ASK STATUS` shows saved status;
-`ASK RETRY <id>` resends only a proven non-delivery, using the same request and
+With intake off, these commands follow ordinary gate behavior; administrative API
+status/recovery remain available for accepted work. `ASK RETRY <id>` resends only a proven non-delivery, using the same request and
 allowance. A delivered job ending without a ruling gets three automatic reruns
 (1/2/4 minute backoff), then a single ID-and-slot handoff for Bubble to finish manually.
 Only canonical receipts reach the client. Siblings remain held while any lock remains.
+Moving an item fences its old occurrence; DELAY pauses dispatch without burning the
+unchanged ask. Expired unused reservations recover after 120 seconds. Side-request
+refusal never spends an active ruling attempt; actual termination uses finish/lease recovery.
+An unused reservation issued before DELAY can expire during the pause and consume
+one bounded rerun. Dispatch then pauses, limiting that loss to one rerun per DELAY;
+the immutable ask and submission allowance remain unchanged.
 
 **Enablement barrier.** Keep `HYGIENE_ASK_INTAKE` unset until the Today adapter is live
 on Forge and Arch and the complete adapter → Codex → proxy harness passes. Set a
@@ -413,14 +420,18 @@ verifies `/index` against Forge through its existing authority tunnel at Arch's
 `127.0.0.1:3466`; unreachable verification refuses registration without a local write.
 Missing or expired receipts refuse intake. Native metadata grants no authority;
 the reserved per-engine header token does. Ordinary Bubble engines never get it.
-The same-UID/API-key trust boundary remains. An unregistered, unmarked engine during
+The same-UID/API-key trust boundary remains. The administrative manual-rule HTTP
+route trusts API-key operators, including their `by` field; only MCP derives its caller
+stamp independently. Copied markers grant denial only and cannot finish a bound ruling. An unregistered, unmarked engine during
 an authority outage cannot be distinguished from an ordinary chat: adapter preflight
 and summary/compaction fences enforce the boundary before startup.
 
 The single instruction file is `src/hygiene-ask-ruling.txt` (override path:
 `HYGIENE_ASK_RULES_FILE`), with the exact approved SHA256 shown above. Startup checks
 its bytes; changed bytes refuse startup and cannot enable intake. Any edit needs a
-new approval through the build lane and an updated pinned hash. Outcome context
+new approval through the build lane and an updated pinned hash. Deploy and rollback
+the complete git revision, including this tracked `.txt`; copying only TypeScript
+files cannot produce a valid release. The proxy handoff uses immutable git worktrees. Outcome context
 contains at most ten structured rows from the last day, without previous reasons.
 Today retains the bounded current reason for later ordinary Bubble turns; this
 feature does not close existing history-reading channels.

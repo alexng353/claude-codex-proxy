@@ -1,6 +1,6 @@
 /** The ASK path never enters normal enrichment, sessions, tools or response logging. */
 import { runIsolatedClaude } from "./claude";
-import { askInstructions, type AskBinding, type ItemAsk } from "./hygiene-ask";
+import { askInstructions, isAskSideRequest, type AskBinding, type ItemAsk } from "./hygiene-ask";
 import { askOperation, fenceAskRequest } from "./hygiene-gate";
 import { requestTools, toolDescriptors } from "./request";
 import type { ResponseInputItem, ResponsesRequest, ResponseTool } from "./types";
@@ -26,6 +26,7 @@ function providerRequest(ask: ItemAsk, snapshot: unknown, history: ResponseInput
   return request;
 }
 export async function executeReservedAsk(request: ResponsesRequest, reservationToken: string, signal?: AbortSignal): Promise<string> {
+  if (isAskSideRequest(request)) return await fenceAskRequest(request) ?? pending;
   let binding: AskBinding | undefined;
   let failure: "provider" | "binding" | "budget" | "bad-call" | "interrupted" = "binding";
   const timeout = AbortSignal.timeout(90_000);
@@ -51,7 +52,7 @@ export async function executeReservedAsk(request: ResponsesRequest, reservationT
       // No normal worker lookup, native resume, plate, skills, identity or memory enrichment.
       const output = await runIsolatedClaude(providerRequest(ask, snapshot, history), abort);
       abort.throwIfAborted();
-      if (!output.toolCalls.length) break;
+      if (!output.toolCalls.length) { failure = "bad-call"; break; }
       if (output.toolCalls.length > 2) { failure = "bad-call"; break; }
       for (const call of output.toolCalls) {
         if (!["hygiene_status", "hygiene_ask_rule"].includes(call.name)) { failure = "bad-call"; break; }
