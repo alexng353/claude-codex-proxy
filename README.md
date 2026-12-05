@@ -361,7 +361,87 @@ The file is re-read when it changes, so no restart is needed to change scope. A 
 
 Alex asked for this: agents refuse to work until he sends a photo proving he brushed his teeth, showered or weighed himself. It covers every chat through this proxy, on both the Claude path and the GPT path through the Codex model router.
 
-**Kill switch.** `touch ~/.local/share/claude-codex-proxy/hygiene-gate/disabled` turns the gate fully off at once, with no restart. Delete the file to turn it back on. While it exists, the gate changes nothing: no locks, no notes, no photo rewriting.
+**Kill switch.** `touch ~/.local/share/claude-codex-proxy/hygiene-gate/disabled` turns the gate fully off at once, with no restart. Delete the file to turn it back on. While it exists, ordinary turns have no locks, notes or photo rewriting. Previously accepted ASK jobs and their isolation fences continue.
+
+### Asking Bubble about one locked item
+
+Intake is **off by default**. When enabled, the lock lists copyable commands:
+`ASK <exact-slot> <cancel|move|excuse>: <reason>`. The newest human message must match
+that whole command, name an outstanding dated occurrence and contain at most 500
+characters of reason. Photos are checked first. A captioned real proof still counts;
+a captioned image classified as non-proof is held as an attachment without a failed
+hygiene score. Image-only submissions and Cairn proofs keep their proof checks.
+
+The gate holds the rest of the batch and queues only the immutable ask to Bubble's
+restricted ruling job. It grants no bypass or chat access. There is one submission
+per occurrence, at most one globally per minute and three per ten minutes. Bubble
+can excuse or refuse the stored occurrence; the verb is a hint and cannot reschedule
+a session. Refusal cannot be amended. `ASK STATUS` shows saved status;
+`ASK RETRY <id>` resends only a proven non-delivery, using the same request and
+allowance. A delivered job ending without a ruling gets three automatic reruns
+(1/2/4 minute backoff), then a single ID-and-slot handoff for Bubble to finish manually.
+Only canonical receipts reach the client. Siblings remain held while any lock remains.
+
+**Enablement barrier.** Keep `HYGIENE_ASK_INTAKE` unset until the Today adapter is live
+on Forge and Arch and the complete adapter → Codex → proxy harness passes. Set a
+shared `PROXY_API_KEY`, `HYGIENE_ASK_APPROVED_SHA256` to the approved hash below,
+`HYGIENE_ASK_REQUIRED_CONSUMERS` to the full comma-separated inventory (including
+`forge/today`, `arch/today` and every accepting proxy slot), and
+`HYGIENE_ASK_ROLLOUT_FILE` to a private reviewed receipt. Only then set
+`HYGIENE_ASK_INTAKE=1`. The receipt shape is:
+
+```json
+{
+  "version": 1,
+  "promptSha256": "f4e38aa1aea63f4c56729c2b12fb6e2f15a7b6494cf307edd025e683a8af50b2",
+  "e2e": true,
+  "expiresAt": "<UTC expiry>",
+  "consumers": [
+    {"id": "forge/proxy-a", "machine": "forge", "url": "http://127.0.0.1:3456", "capability": "restricted-ask-v1", "carrier": "reservation-header-v2"}
+  ]
+}
+```
+
+The example has an intentionally incomplete inventory and cannot enable intake.
+Every required consumer must have an entry. Proxy URLs are machine-local loopback
+endpoints; the capability route supplies these to Today for denial-index preflight.
+Each URL is reached from the named machine's Today daemon and must be its own
+`http://127.0.0.1:3456` proxy. Each adapter registers every local consumer and pins
+the dedicated ASK provider to that endpoint; it never sends registration across
+hosts. Before turn/start, require every **local** registration ACK. The Arch follower
+verifies `/index` against Forge through its existing authority tunnel at Arch's
+`127.0.0.1:3466`; unreachable verification refuses registration without a local write.
+Missing or expired receipts refuse intake. Native metadata grants no authority;
+the reserved per-engine header token does. Ordinary Bubble engines never get it.
+The same-UID/API-key trust boundary remains. An unregistered, unmarked engine during
+an authority outage cannot be distinguished from an ordinary chat: adapter preflight
+and summary/compaction fences enforce the boundary before startup.
+
+The single instruction file is `src/hygiene-ask-ruling.txt` (override path:
+`HYGIENE_ASK_RULES_FILE`), with the exact approved SHA256 shown above. Startup checks
+its bytes; changed bytes refuse startup and cannot enable intake. Any edit needs a
+new approval through the build lane and an updated pinned hash. Outcome context
+contains at most ten structured rows from the last day, without previous reasons.
+Today retains the bounded current reason for later ordinary Bubble turns; this
+feature does not close existing history-reading channels.
+
+**Flag-off and downgrade are separate procedures.** Remove `HYGIENE_ASK_INTAKE=1`
+to stop new submissions. Existing jobs, retries, rulings and denial fences continue.
+For a proxy binary downgrade, stop adapter dispatch, drain running executions and
+resolve all uncertain delivery ACKs before replacing the binary. Keep the compatible
+Today adapter and durable denial index for late requests. Unsent jobs retain ordinary
+held-message fallbacks readable by the old proxy; a ruled fallback releases its saved
+receipt. Never downgrade across active or uncertain execution. Today adapter rollback
+must refuse while `/hygiene/asks/v1/pending` is nonempty or unavailable, including
+failed-delivery and manual-ruling states. A fully terminal downgrade still requires
+queued inputs drained and retained late-ID fences. The gate kill switch also leaves
+ASK isolation and previously accepted work intact.
+
+Follower outage queues persist versioned caption/origin intent per image and retry
+only `/hygiene/recheck/v2`; an old authority gets retries with backoff, never a legacy
+fallback. Legacy images with unknown intent can still earn real proof credit, while
+classified non-proof images stay neutral. Authority receipt time still determines
+eligibility; a follower timestamp cannot backdate a proof into an old slot.
 
 ### Daily rules (America/Vancouver)
 

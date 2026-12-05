@@ -378,6 +378,7 @@ class ClaudeWorker {
     account: Account,
     resumeFrom?: string,
     resumeAt?: string,
+    ephemeral = false,
   ) {
     this.account = account;
     const credentials = credentialStatus(account);
@@ -390,9 +391,9 @@ class ClaudeWorker {
     this.instructions = request.instructions;
     this.agentIdentity = request.agentIdentity;
     this.key = sessionKey(request);
-    maybePrune();
+    if (!ephemeral) maybePrune();
     try {
-      registerSession(this.sessionId, this.key);
+      if (!ephemeral) registerSession(this.sessionId, this.key);
     } catch (error) {
       // The map only saves cache; a broken database must not block inference.
       console.error("Unable to register Claude session:", (error as Error).message);
@@ -400,7 +401,7 @@ class ClaudeWorker {
     const { CLAUDE_CODE_EFFORT_LEVEL: _effortLevel, ...env } = process.env;
     for (const key of STRIPPED_ENV) delete env[key];
     this.bin = process.env.CLAUDE_BIN ?? "claude";
-    this.launchArgs = buildClaudeArgs(request, {
+    this.launchArgs = buildClaudeArgs(request, ephemeral ? undefined : {
       id: this.sessionId,
       resumeFrom,
       resumeAt: resumeFrom ? resumeAt : undefined,
@@ -557,11 +558,16 @@ class ClaudeWorker {
     } catch {}
   }
 
-  private abort(): void {
+  abort(): void {
     this.close();
     try {
       this.subprocess.kill();
     } catch {}
+  }
+
+  cancelIsolated(): void {
+    this.fail(new Error("Isolated ruling cancelled"));
+    try { this.subprocess.kill("SIGKILL"); } catch {}
   }
 
   private fail(cause: unknown): void {
@@ -949,6 +955,28 @@ const inFlight = new Map<string, number>();
 /** Threads with a request running in this process (not the other handoff slot's). */
 export function threadsInFlight(): ReadonlySet<string> {
   return new Set(inFlight.keys());
+}
+
+/** Fresh, nonpersistent transport for bounded server-owned ruling requests. */
+export async function runIsolatedClaude(request: ResponsesRequest, signal: AbortSignal): Promise<ProxyOutput> {
+  signal.throwIfAborted();
+  const worker = new ClaudeWorker(request, availableAccount(), undefined, undefined, true);
+  const abort = () => worker.cancelIsolated();
+  signal.addEventListener("abort", abort, { once: true });
+  let prepared: Awaited<ReturnType<typeof prepareClaudePrompt>> | undefined;
+  try {
+    prepared = await prepareClaudePrompt(conversationRequest(request));
+    signal.throwIfAborted();
+    const turn: TurnContext = { requestId: crypto.randomUUID(), tally: newTally() };
+    const result = await worker.run(prepared.content, turn, 1);
+    signal.throwIfAborted();
+    const output = parseStructuredOutput(result);
+    return { text: "", toolCalls: output.tool_calls.map(call => ({ ...call, callId: `call_${crypto.randomUUID().replaceAll("-", "")}` })), usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 } };
+  } finally {
+    signal.removeEventListener("abort", abort);
+    await prepared?.cleanup();
+    worker.cancelIsolated();
+  }
 }
 
 export async function runClaude(

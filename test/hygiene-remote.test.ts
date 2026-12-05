@@ -172,3 +172,35 @@ test("a native preparation during a follower outage queues the image without mar
   expect(JSON.stringify(replay)).not.toContain(photo);
   expect(JSON.stringify(replay)).toContain("withheld");
 });
+
+
+test("outage recovery persists per-image intent and never falls back to the legacy endpoint", async () => {
+  const req = request(url("captioned"));
+  req.prompt_cache_key = "outage-engine";
+  (req.input as any[])[0].content.unshift({ type: "input_text", text: "look at this screenshot" });
+  deliverForOutage(req, 123);
+  const pending: any = Object.values(JSON.parse(fs.readFileSync(path(), "utf8")).pending)[0];
+  expect(pending.context).toMatchObject({ version: 2, origin: "outage-engine", caption: "captioned" });
+  const seen: string[] = [];
+  server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: req => { seen.push(new URL(req.url).pathname); return new Response(null, { status: 404 }); } });
+  await retryUnchecked(String(server.url));
+  expect(seen).toEqual(["/hygiene/recheck/v2"]);
+  expect(Object.keys(JSON.parse(fs.readFileSync(path(), "utf8")).pending)).toHaveLength(1);
+});
+
+test("neutral outage recovery is scoped to its caption and origin, not a global SHA verdict", async () => {
+  const photo = url("shared-bytes");
+  const captioned = request(photo);
+  captioned.prompt_cache_key = "first-engine";
+  (captioned.input as any[])[0].content.unshift({ type: "input_text", text: "screenshot context" });
+  deliverForOutage(captioned);
+  server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json({ checked: true }) });
+  await retryUnchecked(String(server.url));
+  expect(Object.keys(JSON.parse(fs.readFileSync(path(), "utf8")).pending)).toHaveLength(0);
+  const explicit = request(photo);
+  explicit.prompt_cache_key = "second-engine";
+  deliverForOutage(explicit);
+  const pending = Object.values(JSON.parse(fs.readFileSync(path(), "utf8")).pending) as any[];
+  expect(pending).toHaveLength(1);
+  expect(pending[0].context).toMatchObject({ origin: "second-engine", caption: "image-only", target: null });
+});

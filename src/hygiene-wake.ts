@@ -58,6 +58,7 @@ export type HeldMessage = {
   key: string;
   at: string;
   text: string;
+  askId?: string;
   /** Images or files that were not proof photos. */
   attachments: number;
 };
@@ -80,6 +81,7 @@ export type Wake = {
    * wake, refuses the notice id and marks it failed (comb, Nov 5: deploy handoff).
    */
   notice?: Notice;
+  ask?: { askId: string; generation: number };
 };
 
 export type NoticeEvent = { kind: "credited" | "rejected"; text: string };
@@ -104,21 +106,23 @@ const MAX_TEXT = 1500;
 
 export const storePath = (statePath: string) => join(dirname(statePath), "hygiene-held.json");
 
-function read(path: string): Store {
+function read(path: string, checked = false): Store {
   if (!existsSync(path)) return { held: [], wakes: [] };
   try {
     const raw = JSON.parse(readFileSync(path, "utf8")) as Partial<Store>;
+    if (checked && (!raw || !Array.isArray(raw.held) || !Array.isArray(raw.wakes))) throw new Error("invalid held-message store shape");
     return { held: Array.isArray(raw.held) ? raw.held : [], wakes: Array.isArray(raw.wakes) ? raw.wakes : [] };
   } catch (error) {
+    if (checked) throw error;
     console.error("hygiene-gate: held-message store unreadable; starting empty:", (error as Error).message);
     return { held: [], wakes: [] };
   }
 }
 
-function update<T>(path: string, edit: (store: Store) => T): T {
+function update<T>(path: string, edit: (store: Store) => T, checked = false): T {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   return withLock(`${path}.lock`, () => {
-    const store = read(path);
+    const store = read(path, checked);
     const result = edit(store);
     const temporary = `${path}.${process.pid}.tmp`;
     writeFileSync(temporary, `${JSON.stringify(store, null, 2)}\n`, { mode: 0o600 });
@@ -128,7 +132,7 @@ function update<T>(path: string, edit: (store: Store) => T): T {
 }
 
 /** Records a message the gate answered with its lock text instead of the model. */
-export function holdMessage(statePath: string, message: HeldMessage): void {
+export function holdMessage(statePath: string, message: HeldMessage, checked = false): void {
   if (!THREAD_ID.test(message.thread) || !message.key || (!message.text && !message.attachments)) return;
   const machine = remoteMachine(message.machine);
   try {
@@ -137,11 +141,20 @@ export function holdMessage(statePath: string, message: HeldMessage): void {
       // The router path reaches the gate unscrubbed; the wake must not carry a secret back out.
       const { machine: _, ...rest } = message;
       store.held.push({ ...rest, ...(machine ? { machine } : {}), text: scrubText(message.text).slice(0, MAX_TEXT) });
-    });
+    }, checked);
   } catch (error) {
+    if (checked) throw error;
     // Losing the wake must never break the gate's reply.
     console.error("hygiene-gate: could not record a held message:", (error as Error).message);
   }
+}
+
+/** Typed entries are consumed by the compatible Today adapter, never the old flusher. */
+export function queueAskWake(statePath: string, ask: { id: string; generation: number; deliveries: Array<{ id: string; generation: number; at: string }> }, owner: string): void {
+  update(storePath(statePath), store => {
+    const delivery = ask.deliveries.find(d => d.generation === ask.generation)!;
+    if (!store.wakes.some(w => w.id === delivery.id)) store.wakes.push({ id: delivery.id, thread: owner, at: delivery.at, ask: { askId: ask.id, generation: ask.generation } });
+  }, true);
 }
 
 const stamp = (at: string) => {
@@ -197,6 +210,7 @@ export function releaseHeld(
   now: number,
   reason: string,
   current?: string,
+  replacements: ReadonlyMap<string, string> = new Map(),
 ): { note: HeldMessage[]; noteDropped: number; woke: number } | null {
   const path = storePath(statePath);
   // Most turns pass a clear gate with nothing held: skip the lock.
@@ -207,7 +221,7 @@ export function releaseHeld(
       const chat = (h: { thread: string; machine?: string }) => `${h.machine ?? ""}/${h.thread}`;
       const dropped = new Map<string, number>();
       for (const h of store.held.filter((h) => !isFresh(h))) dropped.set(chat(h), (dropped.get(chat(h)) ?? 0) + 1);
-      const fresh = store.held.filter(isFresh);
+      const fresh = store.held.filter(isFresh).map(h => replacements.has(`${h.thread}/${h.key}`) ? { ...h, text: replacements.get(`${h.thread}/${h.key}`)! } : h);
       store.held = [];
       store.wakes = store.wakes.filter((w) => !(w.sentAt || w.failedAt) || now - Date.parse(w.at) <= RECEIPT_KEEP_MS);
       // A chat whose held messages all aged out gets no wake; say so in the log.

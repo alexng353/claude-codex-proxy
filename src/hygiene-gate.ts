@@ -1,3 +1,6 @@
+import { todayThreadOwner } from "./pins";
+import { readAskIndex, registerAskDenial, noteAskIncomplete, forgetAskIncomplete } from "./hygiene-ask-index";
+import { ASK_OWNER, admitAsk, askCapability, askDelivery, askEligibility, askInstructions, askIntakeEnabled, askJobs, askPending, askReceipt, askStatusText, authorizeAsk, boundAsk, deliveryResult, finishAsk, parseAsk, recentAskStatus, reconcileAsks, reserveAsk, retryAsk, type AskBinding, type ItemAsk } from "./hygiene-ask";
 /**
  * Hygiene gate: state, decisions and HTTP routes. See hygiene.ts for the
  * rules and README "Hygiene gate" for the operator view.
@@ -149,6 +152,7 @@ import {
   flushWakes as flushWakeQueue,
   heldNoteText,
   holdMessage,
+  queueAskWake,
   photoChecking,
   releaseHeld,
   todayWake,
@@ -285,7 +289,7 @@ const RETAIN_MS = 400 * 86_400_000;
 
 // Exhaustive so new schema fields stop being treated as opaque handoff data.
 const stateFields: Record<keyof GateState, true> = {
-  version: true, startsAt: true, weighInStartsAt: true, creatineStartsAt: true,
+  asks: true, contextualImages: true, version: true, startsAt: true, weighInStartsAt: true, creatineStartsAt: true,
   walkStartsAt: true, cancellations: true, skips: true, suspensions: true,
   images: true, filled: true, bypass: true, delay: true, moves: true, debts: true,
   notes: true, extraGatedTriggers: true, zones: true, gym: true, shieldBypasses: true,
@@ -306,6 +310,7 @@ function saveState(state: GateState): void {
   }
   const cutoff = deps.now() - RETAIN_MS;
   state.images = state.images.filter((image) => Date.parse(image.at) >= cutoff);
+  if (state.contextualImages) state.contextualImages = state.contextualImages.filter(image => Date.parse(image.at) >= cutoff).slice(-1000);
   state.bypass.history = state.bypass.history.filter((at) => Date.parse(at) >= cutoff);
   if (state.bypass.hygieneHistory) state.bypass.hygieneHistory = state.bypass.hygieneHistory.filter((at) => Date.parse(at) >= cutoff);
   if (state.moves) state.moves = state.moves.filter((m) => Date.parse(m.at) >= cutoff);
@@ -539,7 +544,7 @@ export function reapply(request: ResponsesRequest, state: GateState): ResponsesR
 
 export type GateDecision =
   | { action: "forward"; request: ResponsesRequest; gateUnavailable?: boolean; deliveryTicket?:string }
-  | { action: "respond"; text: string };
+  | { action: "respond"; text: string; restrictedAsk?: boolean };
 
 export const CHECKING_TEXT =
   "📸 photo received, checking. This message is held; the chat wakes on its own once the gate unlocks.";
@@ -552,6 +557,12 @@ const armed = (state: GateState, now: number) => outstanding(state, now).length 
 /** Sends queued wakes now; the server's timer retries any that fail. */
 export async function flushWakes(): Promise<void> {
   if (!remoteGate()) {
+    if (loadState().asks?.length) await serialized(async () => {
+      const state = structuredClone(loadState());
+      reconcileAsks(state, deps.now());
+      saveState(state);
+      for (const ask of state.asks ?? []) if (askPending(ask)) queueAskWake(statePath(), ask, ASK_OWNER);
+    });
     await refreshFaults();
     if (loadState().bedtime?.requests.some(r => r.status === "pending" && !r.notificationQueuedAt && Date.parse(r.at) + BEDTIME_MS > deps.now()))
       await serialized(async () => { queueBedtimeRequests(structuredClone(loadState())); });
@@ -573,9 +584,10 @@ function kickWakes(): void {
 /** Retry wakes that could not be sent (Today down, daemon restarting). */
 export function startWakeRetries(intervalMs = 30_000): () => Promise<void> {
   const timer = setInterval(() => {
+    void flushAskObservations();
     if (remoteGate()) return;
     if (!gateDisabled()) kickWakes();
-    else void flushLockNotices().catch((error) => console.error("hygiene-gate: settings-lock notice flush failed:", (error as Error).message));
+    else void Promise.all([flushLockNotices(), loadState().asks?.some(askPending) ? flushWakes() : Promise.resolve()]).catch((error) => console.error("hygiene-gate: settings-lock notice flush failed:", (error as Error).message));
   }, intervalMs);
   timer.unref();
   return async () => {
@@ -590,7 +602,11 @@ export function startWakeRetries(intervalMs = 30_000): () => Promise<void> {
  */
 function release(state: GateState, now: number, reason: string, current?: string) {
   if (armed(state, now)) return null;
-  const released = releaseHeld(statePath(), now, reason, current);
+  const before = JSON.stringify(state.asks);
+  reconcileAsks(state, now);
+  if (JSON.stringify(state.asks) !== before) saveState(state);
+  const replacements = new Map((state.asks ?? []).filter(a => a.state === "ruled" && a.receipt).map(a => [`${a.origin.thread}/${a.fallbackKey}`, a.receipt!]));
+  const released = releaseHeld(statePath(), now, reason, current, replacements);
   if (released?.woke) kickWakes();
   return released;
 }
@@ -612,11 +628,12 @@ async function checkImageRecorded(
   now: number,
   only?: ProofTarget,
   sentAt?: number,
+  contextual = false,
 ): Promise<ImageOutcome> {
   // A gym photo also goes through the hygiene check: a shower photo at the gym is still a shower photo.
   const gym = only ? null : await gymPhoto(state, url, now);
   const before = state.images.length;
-  const outcome = await whileChecking(statePath(), () => checkImage(state, url, source, now, only, sentAt));
+  const outcome = await whileChecking(statePath(), () => checkImage(state, url, source, now, only, sentAt, contextual));
   // Only a record this call added is news; a retried message returns its first verdict silently.
   const added = state.images.length > before ? state.images.at(-1) : undefined;
   // "No hygiene proof visible" on a gym photo is not shown in the chat either.
@@ -724,6 +741,7 @@ async function checkImage(
   only?: ProofTarget,
   /** When Alex pressed send, already bounded by `sendTime`; the EXIF age is measured from it. */
   sentAt?: number,
+  contextual = false,
 ): Promise<ImageOutcome> {
   const decoded = decodeDataUrl(url);
   if (!decoded) return { line: null };
@@ -748,22 +766,26 @@ async function checkImage(
     locked: outstanding(state, now).length > 0 && !bypassActive(state, now),
     ...(sentAt !== undefined ? { sentAt: new Date(sentAt).toISOString() } : {}),
   };
-  // Only passed proofs count: a retake right after a rejected photo must not collide with it.
-  // A gym-only photo never proved hygiene, so it can't make a later photo a copy.
-  const proofs = state.images.filter((r) => (r.verdict === "accepted" || r.verdict === "unneeded") && !r.gymOnly);
-  if (proofs.some((r) => r.sha256 === hash)) {
-    state.images.push({ ...record, verdict: "duplicate", reason: "exact copy of an earlier photo" });
-    return { line: "❌ photo rejected: it is a copy of an earlier proof photo." };
-  }
+  // A known proof remains a proof even when a later caption describes it differently.
+  const proofs = state.images.filter(r => (r.verdict === "accepted" || r.verdict === "unneeded") && !r.gymOnly);
+  const exact = proofs.some(r => r.sha256 === hash);
   record.dhash = await deps.dhash(decoded.bytes);
-  if (record.dhash) {
-    const near = proofs.find(
-      (r) => r.dhash && hammingDistance(r.dhash, record.dhash!) <= NEAR_DUPLICATE_BITS,
-    );
-    if (near) {
-      state.images.push({ ...record, verdict: "duplicate", reason: "near-copy of an earlier photo" });
-      return { line: "❌ photo rejected: it is a near-copy of an earlier proof photo." };
+  const near = record.dhash && proofs.some(r => r.dhash && hammingDistance(r.dhash, record.dhash!) <= NEAR_DUPLICATE_BITS);
+  let contextualVerdict: Awaited<ReturnType<Classifier>> | undefined;
+  if (contextual && !only && !exact && !near) {
+    if (state.contextualImages?.some(r => r.sha256 === hash && r.source.thread === source.thread && r.source.key === source.key)) return { line: null };
+    try {
+      const penance = state.debts.find(d => `penance/${d.id}` === slotsFor("penance")[0]);
+      contextualVerdict = await deps.classify(decoded, { kinds, penance: kinds.includes("penance") ? penance?.penance?.description : undefined });
+    } catch { return { line: "⚠️ couldn't check the photo (classifier error). Send it again.", retry: true }; }
+    if (contextualVerdict.kind === "none") {
+      (state.contextualImages ??= []).push({ sha256: hash, source, at: new Date(now).toISOString() });
+      return { line: null };
     }
+  }
+  if (exact || near) {
+    state.images.push({ ...record, verdict: "duplicate", reason: exact ? "exact copy of an earlier photo" : "near-copy of an earlier photo" });
+    return { line: exact ? "❌ photo rejected: it is a copy of an earlier proof photo." : "❌ photo rejected: it is a near-copy of an earlier proof photo." };
   }
   const taken = await deps.captureTime(decoded.bytes);
   // Fresh at the moment Alex sent it: a proof that waited in Cairn's queue while the gate was
@@ -779,7 +801,7 @@ async function checkImage(
   const penance = state.debts.find(d => `penance/${d.id}` === penanceSlot);
   let verdict;
   try {
-    verdict = await deps.classify(decoded, {
+    verdict = contextualVerdict ?? await deps.classify(decoded, {
       kinds,
       penance: kinds.includes("penance") ? penance?.penance?.description : undefined,
     });
@@ -1365,6 +1387,8 @@ export async function chargeMoves(): Promise<void> {
 export type GateOrigin = { machine?: string; deferOutageDelivery?: boolean };
 
 export async function gateRequest(request: ResponsesRequest, origin: GateOrigin = {}): Promise<GateDecision> {
+  const askFence = await fenceAskRequest(request);
+  if (askFence) return { action: "respond", text: askFence, restrictedAsk: true };
   if (gateDisabled()) return forward(request);
   const remote = remoteGate();
   if (remote) {
@@ -1426,7 +1450,7 @@ function checkingReply(
   state: GateState,
   origin: GateOrigin,
 ): GateDecision | null {
-  if (turn.images.length || isBypassAttempt(turn.own) || isDelayText(turn.own) || parseMoveText(turn.own)) return null;
+  if (turn.images.length || parseAsk(newestAskText(request, turn.newest)) || isBypassAttempt(turn.own) || isDelayText(turn.own) || parseMoveText(turn.own)) return null;
   const now = deps.now();
   if (!armed(state, now) || !photoChecking(statePath())) return null;
   const key = messageKeys(request.input as ResponseInputItem[]).get(turn.newest) ?? "";
@@ -1506,11 +1530,15 @@ async function decideHumanTurn(
     return { action: "respond", text };
   }
 
+  const askCommand = parseAsk(newestAskText(request, turn.newest));
   const lines: string[] = [];
   let attachments = 0;
   for (const image of turn.images) {
     const before = state.images.length;
-    const outcome = await checkImageRecorded(state, image.url, { thread, key: keys.get(image.item) ?? "" }, now);
+    const attachmentsBefore = state.contextualImages?.length ?? 0;
+    const captioned = !!newestAskText(request, image.item);
+    const outcome = await checkImageRecorded(state, image.url, { thread, key: keys.get(image.item) ?? "" }, now, undefined, undefined, captioned);
+    if ((state.contextualImages?.length ?? 0) !== attachmentsBefore) dirty = true;
     if (outcome.line) lines.push(outcome.line);
     if (!outcome.record || !isWithheld(outcome.record)) attachments++;
     if (state.images.length !== before || outcome.gym) dirty = true;
@@ -1518,6 +1546,26 @@ async function decideHumanTurn(
   }
 
   const due = outstanding(state, now);
+  if (askCommand && (askCommand.kind !== "submit" || (locked && askIntakeEnabled(now)))) {
+    try {
+      // Checked holds precede both the admission reservation and its outbox entry.
+      holdAskBatch(request, turn.newest, origin, state, now);
+      reconcileAsks(state, now);
+      let answer: string;
+      if (askCommand.kind === "status") answer = askStatusText(state);
+      else if (askCommand.kind === "retry") answer = retryAsk(state, askCommand.id, now);
+      else {
+        const result = admitAsk(state, askCommand, { thread, ...(origin.machine ? { machine: origin.machine } : {}) }, keys.get(turn.newest) ?? "", now);
+        answer = result.text;
+      }
+      saveState(state);
+      for (const ask of state.asks ?? []) if (askPending(ask)) queueAskWake(statePath(), ask, ASK_OWNER);
+      release(state, now, "photo accepted");
+      return { action: "respond", text: [...lines, answer].join("\n") };
+    } catch {
+      return { action: "respond", text: "Item ask could not be confirmed. Use ASK STATUS before retrying. Still locked.", restrictedAsk: true };
+    }
+  }
   if (due.length && !bypassActive(state, now)) {
     const { words, changed } = lockPhrase(state, due, now);
     if (dirty || changed) saveState(state);
@@ -1529,7 +1577,7 @@ async function decideHumanTurn(
       text: turn.text,
       attachments,
     });
-    return { action: "respond", text: lockedText(due, lines, words, now) };
+    return { action: "respond", text: lockedText(due, lines, words, now) + (askIntakeEnabled(now) ? "\nAsk Bubble about one item: " + due.map(item => `ASK ${item.slot} excuse: <reason>`).join("\n") : "") };
   }
   // The gate is open: this lock's phrase is spent, and the next lock gets new words.
   if (!due.length && retire(state.bypass)) dirty = true;
@@ -2146,12 +2194,7 @@ function noSuchDebt(id: string): string {
  * penance was what held it. Nov 3: a ruling was withdrawn after new facts (sunrise 08:03, a
  * cough) but resolve refuses a ruled debt, so Alex stayed locked under it.
  */
-export async function reviseDebt(
-  id: string,
-  body: { verdict?: unknown; reason?: unknown; skip?: unknown },
-): Promise<{ status: number; body: unknown }> {
-  return serialized(async () => {
-    const state = structuredClone(loadState());
+function reviseDebtInState(state: GateState, id: string, body: { verdict?: unknown; reason?: unknown; skip?: unknown }, now: number): { status: number; body: any } {
     const debt = state.debts.find((d) => d.id === id);
     if (!debt) return { status: 404, body: { error: noSuchDebt(id) } };
     if (body.verdict !== "justified")
@@ -2162,7 +2205,6 @@ export async function reviseDebt(
     if (debt.penance?.paidAt) return { status: 409, body: { error: "the penance is already paid" } };
     const skipItems = skipChoice(debt, body.skip);
     if (!Array.isArray(skipItems)) return { status: 422, body: skipItems };
-    const now = deps.now();
     const ruled = Date.parse(debt.ruledAt ?? "");
     if (!Number.isFinite(ruled) || now - ruled > REVISE_WINDOW_MS)
       return { status: 409, body: { error: "a ruling can only be revised within 12 h of it" } };
@@ -2188,19 +2230,37 @@ export async function reviseDebt(
       debt.retiredPenances = [...new Set([...(debt.retiredPenances ?? []), ...retired])];
       console.error(`hygiene-gate: revision of ${id} retired ${retired.join(", ")}`);
     }
+    return { status: 200, body: { ok: true, debt, ...(settled.notSkipped.length ? { notSkipped: settled.notSkipped, notSkippedWhy: settled.notSkippedWhy } : {}) } };
+}
+
+export async function reviseDebt(
+  id: string,
+  body: { verdict?: unknown; reason?: unknown; skip?: unknown },
+): Promise<{ status: number; body: unknown }> {
+  return serialized(async () => {
+    const state = structuredClone(loadState());
+    const now = deps.now();
+    const result = reviseDebtInState(state, id, body, now);
+    if (result.status !== 200) return result;
     saveState(state);
-    console.error(`hygiene-gate: debt ${id} revised to justified: ${reason.slice(0, 120)}`);
     release(state, now, "ruling revised");
-    return {
-      status: 200,
-      body: { ok: true, debt, ...(settled.notSkipped.length ? { notSkipped: settled.notSkipped, notSkippedWhy: settled.notSkippedWhy } : {}) },
-    };
+    return result;
   });
 }
 
 /** /hygiene/* routes. Returns null for paths that are not ours. */
 export async function handleHygieneRoute(request: Request, url: URL): Promise<Response | null> {
   if (!url.pathname.startsWith("/hygiene/")) return null;
+  if (url.pathname.startsWith("/hygiene/asks/v1/")) {
+    const operation = url.pathname.slice("/hygiene/asks/v1/".length);
+    const get = ["capability", "jobs", "pending"].includes(operation);
+    if (request.method !== (get ? "GET" : "POST")) return Response.json({ error: "Method not allowed" }, { status: 405 });
+    let body = {};
+    if (!get) { try { const raw = await request.text(); if (raw.length > 16_384) return Response.json({ error: "ASK body too large" }, { status: 413 }); body = JSON.parse(raw); } catch { return Response.json({ error: "Invalid ASK JSON" }, { status: 400 }); } }
+    if (!body || typeof body !== "object" || Array.isArray(body)) return Response.json({ error: "Invalid ASK object" }, { status: 400 });
+    const reply = await askOperation(operation, body, url.searchParams.get("machine") ?? "forge");
+    return Response.json(reply.body, { status: reply.status, headers: { "cache-control": "no-store" } });
+  }
   const remote = remoteGate();
   if (remote) return passThrough(remote, request, url);
   if (url.pathname === "/hygiene/gym" || url.pathname.startsWith("/hygiene/gym/")) {
@@ -2232,11 +2292,16 @@ export async function handleHygieneRoute(request: Request, url: URL): Promise<Re
   // The whole state, for proxies that follow this gate (hygiene-remote.ts). Local callers only.
   if (url.pathname === "/hygiene/state" && request.method === "GET") return Response.json(loadState());
   // Local-only like /state; retries use a stable source so a lost ACK cannot spend a proof twice.
-  if (url.pathname === "/hygiene/recheck" && request.method === "POST") {
-    let body: { url?: unknown; at?: unknown };
+  if (["/hygiene/recheck", "/hygiene/recheck/v2"].includes(url.pathname) && request.method === "POST") {
+    let body: { url?: unknown; at?: unknown; context?: { version?: unknown; origin?: unknown; messageKey?: unknown; caption?: unknown; target?: unknown } };
     try { body = await request.json(); } catch { return Response.json({ error: "invalid JSON" }, { status: 400 }); }
     if (typeof body?.url !== "string" || typeof body.at !== "number" || !Number.isFinite(body.at) || body.at < 0 || body.at > deps.now() + EXIF_FUTURE_SLACK_MS)
       return Response.json({ error: "invalid queued photo" }, { status: 400 });
+    const v2 = url.pathname.endsWith("/v2");
+    const context = body.context;
+    if (v2 && (!context || context.version !== 2 || typeof context.origin !== "string" || context.origin.length > 160 || !["captioned", "image-only", "unknown"].includes(String(context.caption)) || (context.target !== undefined && context.target !== null) || (context.messageKey !== undefined && (typeof context.messageKey !== "string" || context.messageKey.length > 160))))
+      return Response.json({ error: "invalid queued photo context" }, { status: 400 });
+    const contextual = !v2 || context?.caption !== "image-only";
     const photoUrl = body.url;
     const sentAt = body.at;
     return serialized(async () => {
@@ -2247,7 +2312,7 @@ export async function handleHygieneRoute(request: Request, url: URL): Promise<Re
       const hash = sha256(decoded.bytes);
       // A follower timestamp is not evidence of freshness or entitlement to a past slot.
       const now = deps.now();
-      const outcome = await checkImageRecorded(state, photoUrl, { thread: "outage", key: hash }, now);
+      const outcome = await checkImageRecorded(state, photoUrl, { thread: v2 ? `outage:${context!.origin}` : "outage", key: v2 && typeof context!.messageKey === "string" ? context!.messageKey : hash }, now, undefined, undefined, contextual);
       if (outcome.record && outcome.record.receivedAt === undefined && Math.abs(now - sentAt) <= 5 * 60_000)
         outcome.record.receivedAt = new Date(sentAt).toISOString();
       if (JSON.stringify(state) !== JSON.stringify(loadState())) saveState(state);
@@ -2443,4 +2508,177 @@ export function noticeTail(state: GateState, now: number): string {
   if (due.length) parts.push(`still due: ${due.map((r) => r.label).join(", ")}${open}`);
   if (later.length) parts.push(`later: ${later.map((r) => r.label).join(", ")}`);
   return parts.length ? parts.join("; ") : "nothing outstanding";
+}
+
+// ---- Restricted item asks ----
+
+function newestAskText(request: ResponsesRequest, newest: number): string {
+  if (!Array.isArray(request.input)) return "";
+  const one = classifyTurn({ ...request, input: [request.input[newest]] }, loadState().extraGatedTriggers);
+  return one.type === "human" ? one.own : "";
+}
+function holdAskBatch(request: ResponsesRequest, newest: number, origin: GateOrigin, state: GateState, now: number): void {
+  if (!Array.isArray(request.input)) return;
+  const keys = messageKeys(request.input);
+  let start = newest;
+  while (start > 0 && request.input[start - 1]?.role === "user") start--;
+  for (let i = start; i < request.input.length; i++) {
+    const item = request.input[i];
+    if (item?.role !== "user") continue;
+    const parts = partsOf(item);
+    const raw = parts.map(p => p.text ?? "").join("\n");
+    if (/^\s*<(?:environment_context|INSTRUCTIONS|permissions instructions)>/.test(raw)) continue;
+    const one = classifyTurn({ ...request, input: [item] }, state.extraGatedTriggers);
+    const attachmentCount = parts.filter(p => {
+      if (p.type !== "input_image" || typeof p.image_url !== "string") return false;
+      const decoded = decodeDataUrl(p.image_url);
+      return !decoded || !state.images.some(r => r.sha256 === sha256(decoded.bytes) && isWithheld(r));
+    }).length;
+    holdMessage(statePath(), { thread: request.prompt_cache_key ?? "", machine: origin.machine, key: keys.get(i) ?? "", at: new Date(now).toISOString(), text: one.type === "human" ? one.own || one.text : BATCHED_NOTE, attachments: attachmentCount }, true);
+  }
+}
+export type AskOperationReply = { status: number; body: any };
+/** Administrative state operations stay at the authority, even for a follower executor. */
+export async function askOperation(operation: string, body: any = {}, machine = "forge"): Promise<AskOperationReply> {
+  if (operation === "index") {
+    const proof = await askOperation("index-proof", body);
+    if (proof.status !== 200) return proof;
+    registerAskDenial(statePath(), proof.body.entry);
+    return { status: 200, body: { ok: true } };
+  }
+  const remote = remoteGate();
+  if (remote) {
+    try {
+      const reply = await fetch(`${remote}/hygiene/asks/v1/${operation}${operation === "jobs" ? `?machine=${encodeURIComponent(machine)}` : ""}`, { method: ["jobs", "pending", "capability"].includes(operation) ? "GET" : "POST", headers: { "content-type": "application/json", ...(process.env.PROXY_API_KEY ? { authorization: `Bearer ${process.env.PROXY_API_KEY}` } : {}) }, ...(["jobs", "pending", "capability"].includes(operation) ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(5000), redirect: "error" });
+      return { status: reply.status, body: await reply.json() };
+    } catch { return { status: 503, body: { error: "Item ask authority unavailable; pending a ruling. Still locked." } }; }
+  }
+  return serialized(async () => {
+    const state = structuredClone(loadState());
+    const before = JSON.stringify(state);
+    const now = deps.now();
+    reconcileAsks(state, now);
+    let result: AskOperationReply = { status: 404, body: { error: "Unknown item ask operation" } };
+    const ok = (value: any): AskOperationReply => ({ status: 200, body: value });
+    const deny = (message = "Item ask pending a ruling. Still locked."): AskOperationReply => ({ status: 409, body: { error: message } });
+    if (operation === "capability") result = ok(askCapability(now));
+    else if (operation === "jobs") result = ok(askJobs(state, now, machine));
+    else if (operation === "pending") result = ok({ version: 1, pending: (state.asks ?? []).filter(askPending).map(a => ({ askId: a.id, slot: a.slot, state: a.state, generation: a.generation })) });
+    else if (operation === "delivery" && ["delivered", "uncertain", "failed"].includes(body.result)) result = deliveryResult(state, body.deliveryId, body.result, now) ? ok({ ok: true }) : deny();
+    else if (operation === "manual-rule") {
+      const chat = typeof body.by === "string" && body.by.startsWith("chat:") ? body.by.slice(5) : "";
+      const owner = todayThreadOwner(chat);
+      const ask = state.asks?.find(a => a.id === body.id);
+      if (owner !== ASK_OWNER) result = { status: 403, body: { error: "Only verified Bubble may rule on an item ask" } };
+      else if (!ask) result = deny();
+      else if (ask.state === "ruled") result = ask.outcome === body.verdict && ask.auditReason === body.reason?.trim() ? ok({ ok: true, receipt: ask.receipt }) : deny("Conflicting item ruling");
+      else if (!askPending(ask)) result = deny(askReceipt(ask));
+      else result = applyAskRuling(state, ask, body, now);
+    }
+    else if (operation === "index-proof") {
+      const ask = state.asks?.find(a => a.deliveries.some(d => d.id === body.deliveryId));
+      const delivery = ask?.deliveries.find(d => d.id === body.deliveryId);
+      if (!ask || !delivery || !/^[a-f0-9-]{36}$/i.test(body.engineId ?? "")) result = deny();
+      else result = ok({ entry: { deliveryId: delivery.id, askId: ask.id, slot: ask.slot, generation: delivery.generation, engineId: body.engineId } });
+    }
+    else if (operation === "reserve") { const value = reserveAsk(state, body, now); result = value ? ok(value) : deny(); }
+    else if (operation === "authorize") {
+      const value = authorizeAsk(state, body, now);
+      result = value.binding ? ok({ version: 1, binding: value.binding, ask: value.ask, snapshot: recentAskStatus(state, value.ask!, now), promptSha256: askInstructions().sha256 }) : { status: 409, body: { error: value.error, recognitionNeeded: !value.ask } };
+    } else if (operation === "finish" && ["provider", "binding", "budget", "bad-call", "interrupted"].includes(body.failure)) {
+      const ask = finishAsk(state, body.deliveryId, body.failure, now);
+      result = ask ? ok({ ok: true, receipt: askReceipt(ask) }) : deny();
+    } else if (operation === "fence") {
+      const ids = Array.isArray(body.deliveryIds) ? body.deliveryIds.filter((v: unknown) => typeof v === "string").slice(0, 20) : [];
+      const matching = state.asks?.find(a => a.deliveries.some(d => ids.includes(d.id)));
+      const active = state.asks?.find(a => a.deliveries.some(d => d.reservation?.binding?.engineId === body.engineId));
+      if (matching) {
+        const delivery = matching.deliveries.find(d => ids.includes(d.id))!;
+        if (delivery.generation === matching.generation && askPending(matching)) finishAsk(state, delivery.id, "binding", now);
+        result = ok({ matched: true, text: matching.receipt ?? `Ask ${matching.id} about ${matching.slot} is pending a ruling. Still locked.` });
+      } else if (active) result = ok({ matched: true, text: active.receipt ?? "Item ask side request refused; pending a ruling. Still locked." });
+      else result = ok({ matched: false });
+    } else if (["status", "claim", "rule"].includes(operation)) {
+      const ask = boundAsk(state, body.binding);
+      const decided = operation === "rule" ? state.asks?.find(a => a.id === body.id && a.state === "ruled" && a.deliveries.some(d => JSON.stringify(d.reservation?.binding) === JSON.stringify(body.binding))) : undefined;
+      if (decided && decided.outcome === body.verdict && decided.auditReason === body.reason?.trim()) result = ok({ ok: true, receipt: decided.receipt });
+      else if (!ask) result = deny();
+      else if (operation === "status") result = ok(recentAskStatus(state, ask, now));
+      else if (operation === "claim") {
+        const reservation = askDelivery(ask).reservation!;
+        if (reservation.running || reservation.expiresAt <= now) result = deny(askReceipt(ask));
+        else { reservation.running = true; result = ok({ binding: body.binding, ask, snapshot: recentAskStatus(state, ask, now) }); }
+      } else result = applyAskRuling(state, ask, body, now);
+    }
+    if (JSON.stringify(state) !== before) saveState(state);
+    for (const ask of state.asks ?? []) if (askPending(ask)) queueAskWake(statePath(), ask, ASK_OWNER);
+    return result;
+  });
+}
+function applyAskRuling(state: GateState, ask: ItemAsk, body: any, now: number): AskOperationReply {
+  const verdict = body.verdict;
+  const reason = typeof body.reason === "string" ? body.reason.trim() : "";
+  if (!["excuse", "refuse"].includes(verdict) || !reason || reason.length > 300 || body.id !== ask.id) return { status: 422, body: { error: "An exact ask id, excuse/refuse and reason (1–300 characters) are required" } };
+  if (askEligibility(state, ask.slot, now)) return { status: 409, body: { error: "Ask occurrence is no longer eligible" } };
+  if (verdict === "excuse") {
+    if (ask.slot.startsWith("penance/")) {
+      const revision = reviseDebtInState(state, ask.slot.slice("penance/".length), { verdict: "justified", reason, skip: false }, now);
+      if (revision.status !== 200) return revision;
+    } else if (ask.slot.startsWith("gym/")) {
+      const skipped = skipPlan(state.gym!, ask.slot.slice(4), { by: `chat:${ASK_OWNER}`, reason }, now);
+      if (!skipped.ok) return { status: 409, body: { error: skipped.error } };
+    } else {
+      const skipped = skipItem(state, ask.slot, { by: `chat:${ASK_OWNER}`, reason }, now);
+      if (!skipped.ok) return { status: 409, body: { error: skipped.error } };
+    }
+  }
+  ask.state = "ruled"; ask.outcome = verdict; ask.decidedAt = new Date(now).toISOString(); ask.auditReason = reason;
+  askDelivery(ask).completedAt = ask.decidedAt;
+  const locks = outstanding(state, now).map(s => s.slot);
+  ask.receipt = `Ask ${ask.id}: ${verdict === "excuse" ? "excused" : "refused"} ${ask.slot}. ${locks.length ? `Still locked: ${locks.join(", ")}.` : "Gate clear."}`;
+  // Save the effect + canonical receipt before any release or response can be observed.
+  saveState(state);
+  release(state, now, "Bubble item ruling");
+  return { status: 200, body: { ok: true, receipt: ask.receipt } };
+}
+function freshAskMarkers(request: ResponsesRequest): string[] {
+  if (!Array.isArray(request.input)) return [];
+  const ids: string[] = [];
+  for (let i = request.input.length - 1; i >= 0; i--) {
+    const item = request.input[i];
+    if (item?.type === "compaction_trigger") continue;
+    if (item?.role !== "user" && item?.role !== "developer" && item?.role !== "system") break;
+    if (item.role !== "user") continue;
+    for (const part of partsOf(item)) if (typeof part.text === "string") for (const m of part.text.matchAll(/\[hygiene-ask-delivery:([a-zA-Z0-9_-]{1,160})\]/g)) ids.push(m[1]);
+  }
+  return ids;
+}
+export async function fenceAskRequest(request: ResponsesRequest): Promise<string | null> {
+  const deliveryIds = freshAskMarkers(request);
+  const engineId = request.prompt_cache_key;
+  let local;
+  try { local = readAskIndex(statePath()).entries.find(e => deliveryIds.includes(e.deliveryId) || e.engineId === engineId); }
+  catch { return "Item ask denial index unavailable; request refused."; }
+  // The adapter registers every dedicated engine at every consumer before turn/start.
+  // An unmarked, unregistered follower turn retains ordinary outage behavior.
+  if (!deliveryIds.length && !local && remoteGate()) return null;
+  if (!deliveryIds.length && !local && !remoteGate()) {
+    try { if (!loadState().asks?.some(a => a.deliveries.some(d => d.reservation?.binding?.engineId === engineId))) return null; }
+    catch { return null; } // Ordinary gate retains its existing outage behavior.
+  }
+  const result = await askOperation("fence", { deliveryIds, engineId });
+  if (result.body?.matched) return result.body.text;
+  if (local || (result.status >= 400 && deliveryIds.length)) {
+    if (local && deliveryIds.includes(local.deliveryId) && result.status >= 400) noteAskIncomplete(statePath(), local.deliveryId);
+    return "Item ask pending a ruling; authority unavailable. Still locked.";
+  }
+  return null;
+}
+async function flushAskObservations(): Promise<void> {
+  try {
+    for (const deliveryId of readAskIndex(statePath()).incomplete) {
+      const result = await askOperation("finish", { deliveryId, failure: "binding" });
+      if (result.status === 200) forgetAskIncomplete(statePath(), deliveryId);
+    }
+  } catch { /* Keep observations durably for the next timer pass. */ }
 }

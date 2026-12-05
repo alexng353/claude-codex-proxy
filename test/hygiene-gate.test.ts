@@ -281,9 +281,9 @@ describe("gate decisions", () => {
     expect((await decide(request([env, user({ photo: "recent" })]))).action).toBe("forward");
   });
 
-  test("a non-proof photo stays locked and is not withheld", async () => {
+  test("a captioned non-proof attachment stays neutral and is released after proof", async () => {
     const decision = await decide(request([env, user("look", { photo: "screenshot" })]));
-    expect(text(decision)).toStartWith("❌ photo not accepted: no person\n🪥 gate armed");
+    expect(text(decision)).toStartWith("🪥 gate armed");
     verdicts.push({ kind: "teeth", confidence: 0.4, reason: "blurry" });
     expect(text(await decide(request([env, user({ photo: "blurry" })])))).toStartWith("❌ photo not clear enough to accept: blurry");
     verdicts.push({ kind: "teeth", confidence: 0.9, reason: "ok" });
@@ -1872,7 +1872,10 @@ describe("following another machine's gate", () => {
     stop();
     const decision = await decide(request([env, user({ photo: "legacy-proof" })]));
     expect(JSON.stringify(decision)).toContain(photo("legacy-proof"));
-    expect(JSON.parse(await readFile(path, "utf8")).pending[key]?.url).toBe(photo("legacy-proof"));
+    const recovered = JSON.parse(await readFile(path, "utf8"));
+    expect(recovered.keys).toContain(key);
+    expect(Object.values(recovered.pending).map((entry: any) => entry.url)).toContain(photo("legacy-proof"));
+    expect(Object.values(recovered.pending).map((entry: any) => entry.context.caption)).toEqual(["image-only"]);
   });
 
   test("chat delivery does not drain the recovery queue inline", async () => {

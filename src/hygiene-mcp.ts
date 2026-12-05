@@ -29,6 +29,7 @@ const DAY_TARGET = /^(\d{4}-\d{2}-\d{2})\/([a-z-]+)$/;
 /** The only gate routes these tools may reach. */
 export const ROUTES = {
   status: { method: "GET", path: "/hygiene/status" },
+  askRule: { method: "POST", path: "/hygiene/asks/v1/manual-rule" },
   skip: { method: "POST", path: "/hygiene/skip" },
   unskip: { method: "POST", path: "/hygiene/unskip" },
   bedtimeApprove: { method: "POST", path: "/hygiene/bedtime/approve" },
@@ -47,6 +48,11 @@ const TARGET_PROPS = {
 } as const;
 
 export const HYGIENE_TOOLS = [
+  {
+    name: "hygiene_ask_rule",
+    description: "Bubble only: excuse or refuse one immutable held item ask. Uses its exact stored occurrence; never reschedules, creates a bypass or excuses siblings.",
+    inputSchema: { type: "object", properties: { id: { type: "string" }, verdict: { type: "string", enum: ["excuse", "refuse"] }, reason: { type: "string", minLength: 1, maxLength: 300 } }, required: ["id", "verdict", "reason"], additionalProperties: false },
+  },
   ...["approve", "deny"].map(action => ({
     name: `bedtime_unlock_${action}`,
     description: `Bubble only: ${action} a pending Cairn bedtime permission request by id. Approval grants 15 minutes from now and is logged as a bypass with an open debt; denial grants nothing. Requests expire after 15 minutes.`,
@@ -283,6 +289,14 @@ export async function callHygieneTool(name: string, args: Record<string, unknown
   };
   try {
     switch (name) {
+      case "hygiene_ask_rule": {
+        if (!chat || typeof args.id !== "string" || !/^[a-zA-Z0-9_-]{1,96}$/.test(args.id) || !["excuse", "refuse"].includes(String(args.verdict)) || typeof args.reason !== "string" || !args.reason.trim() || args.reason.trim().length > 300)
+          return done({ text: "A calling chat, ask id, excuse/refuse and reason (1–300 chars) are required", isError: true });
+        target = args.id;
+        // The authority resolves the stamped engine to its stable Today owner, never an argument.
+        const r = await fetcher("askRule", { id: args.id, verdict: args.verdict, reason: args.reason.trim(), by });
+        return done({ text: r.body?.receipt ?? r.body?.error ?? "Item ruling unavailable", isError: r.status !== 200 });
+      }
       case "bedtime_unlock_approve":
       case "bedtime_unlock_deny": {
         if (chat !== BEDTIME_OWNER) return done({ text: "only Bubble may decide a bedtime request", isError: true });

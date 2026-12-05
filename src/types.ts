@@ -41,6 +41,8 @@ export type ResponseInputItem = {
 };
 
 export type ResponsesRequest = {
+  /** Native Codex metadata; it carries no ASK authority without a reservation header. */
+  client_metadata?: Record<string, unknown>;
   model: string;
   instructions?: string;
   input: string | ResponseInputItem[];

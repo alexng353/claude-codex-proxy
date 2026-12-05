@@ -13,7 +13,7 @@
 import { closeSync, fsyncSync, openSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
-import { imageMarker, isWithheld, partsOf, type GateState } from "./hygiene";
+import { messageKeys, imageMarker, isWithheld, partsOf, type GateState } from "./hygiene";
 import type { GateDecision } from "./hygiene-gate";
 import { decodeDataUrl, sha256 } from "./hygiene-proof";
 import { tryLock, unlock, withLock } from "./filelock";
@@ -104,12 +104,13 @@ export async function remoteGateRequest(
     const body = (await reply.json()) as {
       action?: string;
       text?: unknown;
+      restrictedAsk?: unknown;
       request?: unknown;
       gateUnavailable?: unknown;
       deliveryTicket?: unknown;
     };
     if (body.action === "respond" && typeof body.text === "string")
-      return { action: "respond", text: body.text };
+      return { action: "respond", text: body.text, ...(body.restrictedAsk === true ? { restrictedAsk: true } : {}) };
     // No request back means the authority left it unchanged.
     if (body.action === "forward")
       return {
@@ -183,7 +184,8 @@ function imageKey(url: string): string {
   return decoded ? sha256(decoded.bytes) : `url:${sha256(Buffer.from(url))}`;
 }
 
-type PendingPhoto = { url: string; at: number; attempts?: number; nextAttemptAt?: number };
+type ImageContext = { version: 2; origin: string; messageKey?: string; caption: "captioned" | "image-only" | "unknown"; target: null };
+type PendingPhoto = { url: string; at: number; context?: ImageContext; attempts?: number; nextAttemptAt?: number };
 type PhotoStore = { keys: Set<string>; checked: Set<string>; dropped: Set<string>; pending: Record<string, PendingPhoto>; withheld: Record<string, string> };
 const memory = new Map<string, PhotoStore>();
 const unsaved = new Set<string>();
@@ -310,6 +312,7 @@ export function wasDelivered(url: string): boolean {
 export function deliverForOutage(request: ResponsesRequest, now = Date.now(), delivered = true): ResponsesRequest {
   if (!Array.isArray(request.input)) return request;
   const input = request.input as ResponseInputItem[];
+  const keys = messageKeys(input);
   let freshStart = input.length;
   while (freshStart > 0 && input[freshStart - 1]?.role === "user") freshStart--;
   const store = updateStore(uncheckedPath(), (store) => {
@@ -320,8 +323,13 @@ export function deliverForOutage(request: ResponsesRequest, now = Date.now(), de
         const key = imageKey(part.image_url);
         if (store.withheld[key] && !store.keys.has(key)) continue;
         if (delivered) store.keys.add(key);
-        if (index >= freshStart && !store.checked.has(key) && !store.dropped.has(key) && !store.pending[key])
-          store.pending[key] = { url: part.image_url, at: now };
+        const context: ImageContext = {
+          version: 2, origin: (request.prompt_cache_key ?? "unknown").slice(0, 160), messageKey: keys.get(index), target: null,
+          caption: partsOf(item).some(p => typeof p.text === "string" && p.text.trim() && !p.text.startsWith("[hygiene-gate:")) ? "captioned" : "image-only",
+        };
+        const checkKey = sha256(Buffer.from(JSON.stringify({ hash: key, context })));
+        if (index >= freshStart && !store.checked.has(checkKey) && !store.dropped.has(checkKey) && !store.pending[checkKey])
+          store.pending[checkKey] = { url: part.image_url, at: now, context };
       }
     }
   });
@@ -441,10 +449,10 @@ export function retryUnchecked(base: string, path = uncheckedPath(), now = Date.
       for (const [key, photo] of Object.entries(store.pending)) {
         if ((photo.nextAttemptAt ?? 0) > now) continue;
         try {
-          const reply = await fetch(`${base}/hygiene/recheck`, {
+          const reply = await fetch(`${base}/hygiene/recheck/v2`, {
             method: "POST",
             headers: { "content-type": "application/json", ...authorityHeaders() },
-            body: JSON.stringify({ url: photo.url, at: photo.at }),
+            body: JSON.stringify({ url: photo.url, at: photo.at, context: photo.context ?? { version: 2, origin: "unknown", caption: "unknown", target: null } }),
             signal: AbortSignal.timeout(DECISION_TIMEOUT_MS),
           });
           if (!reply.ok) {

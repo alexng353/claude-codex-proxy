@@ -1,3 +1,6 @@
+import { fenceAskRequest } from "./hygiene-gate";
+import { ASK_HEADER } from "./hygiene-ask";
+import { executeReservedAsk } from "./hygiene-ask-executor";
 import { handleNativeRoute } from "./native-route";
 import { handlePredictionRoute } from "./prediction-route";
 import { accountStatus, usageHeaders } from "./accounts";
@@ -101,13 +104,17 @@ async function hygieneGateEndpoint(request: Request, deferred = false): Promise<
       !authorized(request))
   )
     return error("Authenticated gate-only hop required", 403);
+  if (request.headers.has(ASK_HEADER)) {
+    await fenceAskRequest(body);
+    return json({ action: "respond", response: responseObject({ model: body.model, input: [] }, syntheticOutput("Item ask pending; this consumer cannot execute restricted rulings. Still locked.")), text: "Item ask pending; this consumer cannot execute restricted rulings. Still locked." });
+  }
   const decision = await gateRequest(body, { machine, deferOutageDelivery: deferred });
   // Another proxy following this gate asks for the decision alone; it preloads its own skills
   // and keeps its own copy of the request when nothing changed.
   if (request.headers.has(GATE_ONLY_HEADER))
     return json(
       decision.action === "respond"
-        ? { action: "respond", text: decision.text }
+        ? { action: "respond", text: decision.text, ...(decision.restrictedAsk ? { restrictedAsk: true } : {}) }
         : {
             action: "forward",
             ...(decision.request === body ? {} : { request: decision.request }),
@@ -116,7 +123,7 @@ async function hygieneGateEndpoint(request: Request, deferred = false): Promise<
           },
     );
   if (decision.action === "respond")
-    return json({ action: "respond", response: responseObject(body, syntheticOutput(decision.text)) });
+    return json({ action: "respond", response: responseObject(decision.restrictedAsk ? { model: body.model, input: [] } : body, syntheticOutput(decision.text)) });
   try {
     // GPT turns get a named chat's identity line in their instructions here (agent-identity.ts).
     const prepared = withAgentInstructions(preloadSkills(decision.request));
@@ -148,6 +155,10 @@ export async function handleRequest(request: Request, peer?: string): Promise<Re
   const prediction = await handlePredictionRoute(request, url, peer);
   if (prediction) return prediction;
   if (!authorized(request)) return error("Invalid API key", 401);
+  if (url.pathname.startsWith("/hygiene/asks/v1/")) {
+    if (!process.env.PROXY_API_KEY) return error("ASK administration requires a configured API key", 403);
+    if (request.headers.has("origin")) return error("ASK administration refuses browser requests", 403);
+  }
   if (["/hygiene/native-delivery", "/hygiene/native-gate"].includes(url.pathname)) {
     if (process.env.PROXY_NATIVE_ENGINE !== "1") return error("Not found", 404);
     const refusal = refuseNonlocal(request, url, peer, "Native hygiene authority", true);
@@ -205,10 +216,16 @@ export async function handleRequest(request: Request, peer?: string): Promise<Re
     // Redact before anything else sees the request: prompts, cache hashes,
     // stored sessions, and Claude itself.
     const body = scrubRequest(validateRequest(await request.json()));
+    const reservation = request.headers.get(ASK_HEADER);
+    if (reservation !== null) {
+      const receipt = await executeReservedAsk(body, reservation, request.signal);
+      const response = responseObject({ model: body.model, input: [] }, syntheticOutput(receipt));
+      return body.stream ? streamResponse(response) : json(response);
+    }
     // Locked hygiene gate: answer here and never start Claude.
     const gate = await gateRequest(body);
     if (gate.action === "respond") {
-      const response = responseObject(body, syntheticOutput(gate.text));
+      const response = responseObject(gate.restrictedAsk ? { model: body.model, input: [] } : body, syntheticOutput(gate.text));
       return body.stream ? streamResponse(response) : json(response);
     }
     // Counts Claude children told their encrypted task is unreadable. Without one

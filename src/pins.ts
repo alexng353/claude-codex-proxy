@@ -191,6 +191,12 @@ function todayThreads(): Map<string, TodayRow> {
   return map;
 }
 
+/** Current trusted Today ownership, including persisted engine replacements. */
+export function todayThreadOwner(engineId: string): string | null {
+  const row = todayThreads().get(engineId);
+  return row && !row.archived ? row.thread_id : null;
+}
+
 type LastTurn = { ts: number; account: string | null };
 
 /** Each thread's newest turn. `strict` turns an unreadable history into a 503 instead of "never used". */

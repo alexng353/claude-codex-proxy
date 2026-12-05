@@ -186,7 +186,7 @@ describe("tools reach only their fixed local routes", () => {
 
   test("the route table separates hygiene from bedtime decisions", () => {
     expect(Object.values(ROUTES).map((r) => `${r.method} ${r.path}`)).toEqual([
-      "GET /hygiene/status", "POST /hygiene/skip", "POST /hygiene/unskip", "POST /hygiene/bedtime/approve", "POST /hygiene/bedtime/deny",
+      "GET /hygiene/status", "POST /hygiene/asks/v1/manual-rule", "POST /hygiene/skip", "POST /hygiene/unskip", "POST /hygiene/bedtime/approve", "POST /hygiene/bedtime/deny",
       "POST /hygiene/screen-time/change/approve", "POST /hygiene/screen-time/change/deny", "POST /hygiene/screen-time/set",
       "POST /hygiene/screen-time/passcode/reset", "GET /hygiene/screen-time/lock",
     ]);

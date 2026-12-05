@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { askInstructions } from "./hygiene-ask";
 import { startWeightWorker } from "./weight-worker";
 import { startAuthWarnings } from "./auth-health";
 import { handleRequest } from "./app";
@@ -13,6 +14,9 @@ import { drainPerpetual, perpetualBusy } from "./perpetual";
 import { startUsageProbe } from "./usage-probe";
 import { drainUsage } from "./usage";
 import { startZoneCheck } from "./zone-check";
+
+// Refuse startup on changed/unapproved ruling bytes, even while intake is disabled.
+askInstructions();
 
 const hostname = process.env.HOST ?? "127.0.0.1";
 const port = Number(process.env.PORT ?? 3456);

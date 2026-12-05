@@ -1,3 +1,4 @@
+import type { ItemAsk } from "./hygiene-ask";
 /**
  * Hygiene gate: the pure half. Time windows, requirement bookkeeping, turn
  * classification and every user-visible string live here so they can be
@@ -185,6 +186,8 @@ export type Debt = {
 export type HiddenNote = { thread: string; key: string; debtId: string; text: string };
 
 export type GateState = {
+  asks?: ItemAsk[];
+  contextualImages?: Array<{ sha256: string; source: { thread: string; key: string }; at: string }>;
   version: 1;
   /** Requirements whose arm moment precedes this instant are never enforced. */
   startsAt: string;
