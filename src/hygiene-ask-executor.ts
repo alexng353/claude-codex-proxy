@@ -28,6 +28,7 @@ function providerRequest(ask: ItemAsk, snapshot: unknown, history: ResponseInput
 export async function executeReservedAsk(request: ResponsesRequest, reservationToken: string, signal?: AbortSignal): Promise<string> {
   if (isAskSideRequest(request)) return await fenceAskRequest(request) ?? pending;
   let binding: AskBinding | undefined;
+  let ownsRun = false;
   let failure: "provider" | "binding" | "budget" | "bad-call" | "interrupted" = "binding";
   const timeout = AbortSignal.timeout(90_000);
   const abort = signal ? AbortSignal.any([signal, timeout]) : timeout;
@@ -43,6 +44,7 @@ export async function executeReservedAsk(request: ResponsesRequest, reservationT
     if (indexed.status !== 200) throw new Error("ASK denial index unavailable");
     const claimed = await askOperation("claim", { binding });
     if (claimed.status !== 200) return claimed.body?.error ?? pending;
+    ownsRun = true;
     const ask = claimed.body.ask as ItemAsk;
     let snapshot = claimed.body.snapshot;
     const history: ResponseInputItem[] = [];
@@ -74,7 +76,7 @@ export async function executeReservedAsk(request: ResponsesRequest, reservationT
     if (timeout.aborted) failure = "budget";
     else if (signal?.aborted) failure = "interrupted";
   }
-  if (binding) {
+  if (binding && ownsRun) {
     const result = await askOperation("finish", { deliveryId: binding.deliveryId, failure });
     return result.body?.receipt ?? result.body?.error ?? pending;
   }

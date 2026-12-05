@@ -71,6 +71,7 @@ import {
   onlyMorningDue,
   outstanding,
   partsOf,
+  isSyntheticUserMessage,
   slotLabel,
   travelDayEnd,
   travelExcused,
@@ -2537,9 +2538,17 @@ function holdAskBatch(request: ResponsesRequest, newest: number, origin: GateOri
       return !decoded || !state.images.some(r => r.sha256 === sha256(decoded.bytes) && isWithheld(r));
     }).length;
     const held = { thread: request.prompt_cache_key ?? "", machine: origin.machine, key: keys.get(i) ?? "", at: new Date(now).toISOString() };
-    holdMessage(statePath(), { ...held, text: one.type === "human" ? one.own : BATCHED_NOTE, attachments: attachmentCount }, true);
+    // Command extraction is conservative about literal wrapper names. Preserve each
+    // human part's fallback text, while keeping actual embedded reports as pointers.
+    const segments = one.type === "human" ? parts.map(part => {
+      const message = { ...item, content: [part] };
+      return { turn: classifyTurn({ ...request, input: [message] }, state.extraGatedTriggers), report: isSyntheticUserMessage(message) };
+    }) : [];
+    const heldText = one.type === "human" ? segments.flatMap(({ turn }) => turn.type === "human" ? [turn.own || turn.text] : []).join("\n").trim() : BATCHED_NOTE;
+    const embeddedReport = segments.some(({ turn, report }) => report || (turn.type === "human" && !!turn.own && turn.own !== turn.text));
+    holdMessage(statePath(), { ...held, text: heldText, attachments: attachmentCount }, true);
     // A separate pointer survives replacing the ASK fallback with its saved receipt.
-    if (one.type === "human" && one.own !== one.text)
+    if (embeddedReport)
       holdMessage(statePath(), { ...held, key: `${held.key}/report`, text: BATCHED_NOTE, attachments: 0 }, true);
   }
 }

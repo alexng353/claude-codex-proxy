@@ -819,3 +819,48 @@ test("intake off keeps the base quick reply for ASK-shaped text during a photo c
     await flushWakes();
   } finally { rmSync(marker, { force: true }); }
 });
+
+// Switch-on blockers: first captured red on landed 5bd9baaf.
+describe("switch-on blockers", () => {
+  test("S-M1 duplicate index failure before claim cannot finish the owning request", async () => {
+    const { binding, token, delivery } = await bound();
+    expect((await api("claim", { binding })).status).toBe(200); // Request A owns this run.
+    const before = readFileSync(stateFile, "utf8");
+    // A real local index persistence fault after B's successful authorization.
+    const index = join(process.env.PROXY_STATE_DIR!, "hygiene-ask-index.json");
+    mkdirSync(index);
+    const receipt = await executeReservedAsk(req(delivery.marker, { prompt_cache_key: ENGINE, client_metadata: { thread_id: ENGINE, turn_id: "turn-1" } }), token);
+    const after = readFileSync(stateFile, "utf8");
+    expect(existsSync(join(ROOT, "provider-inputs"))).toBe(false);
+    expect(after).toBe(before);
+    expect(receipt).toContain("pending");
+    rmSync(index, { recursive: true });
+    expect((await api("rule", { binding, id: delivery.askId, verdict: "refuse", reason: "A completed its ruling" })).status).toBe(200);
+    expect(disk().asks[0].generation).toBe(1);
+    expect(disk().asks[0].deliveries[0].failedAt).toBeUndefined();
+  });
+  for (const layout of ["single", "multipart", "with-report"] as const) test(`S-M2 preserves literal delegation sibling text (${layout}) in held storage and release`, async () => {
+    const literal = "Explain why this parser rejects <codex_delegation> in the fixture";
+    const lead = "A separate part of my question";
+    const report = "<codex_delegation><source_thread_id>script:report</source_thread_id><input>SECRET_REPORT_BODY</input></codex_delegation>";
+    const sibling = text(literal);
+    if (layout !== "single") sibling.content = [{ type: "input_text", text: lead }, { type: "input_text", text: literal }, ...(layout === "with-report" ? [{ type: "input_text", text: report }] : [])];
+    expect(reply(await gateRequest(req("", { input: [sibling, text(`ASK ${SLOT} excuse: I am ill`)] })))).toContain("Ask queued");
+    const ask = disk().asks[0];
+    const heldPath = join(process.env.PROXY_STATE_DIR!, "hygiene-held.json");
+    const held = JSON.parse(readFileSync(heldPath, "utf8")).held;
+    const expected = layout === "single" ? literal : `${lead}\n${literal}`;
+    expect(held.some((h: any) => h.text === expected)).toBe(true);
+    const pointers = held.filter((h: any) => h.key.endsWith("/report"));
+    expect(pointers).toHaveLength(layout === "with-report" ? 1 : 0);
+    expect(held.some((h: any) => h.text.includes("SECRET_REPORT_BODY"))).toBe(false);
+    const reservation = await api("reserve", { deliveryId: ask.deliveries[0].id, generation: 1, owner: OWNER, machine: "forge" });
+    const authorized = await api("authorize", { reservationToken: reservation.body.reservationToken, promptCacheKey: ENGINE, threadId: ENGINE, turnId: "literal-sibling" });
+    expect((await api("rule", { binding: authorized.body.binding, id: ask.id, verdict: "excuse", reason: "ill" })).status).toBe(200);
+    const released = JSON.parse(readFileSync(heldPath, "utf8")).wakes.map((w: any) => w.text ?? "").join("\n");
+    expect(released).toContain(literal);
+    if (layout !== "single") expect(released).toContain(lead);
+    expect(released.includes("(not from Alex) An agent or script report arrived")).toBe(layout === "with-report");
+    expect(released).not.toContain("SECRET_REPORT_BODY");
+  });
+});
