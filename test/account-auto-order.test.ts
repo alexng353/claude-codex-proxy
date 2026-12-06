@@ -124,8 +124,9 @@ test("benching the base is a real flip with a notice, and coming back is one too
   const state: OrderState = { lead: "default", base: "work", since: T0, reason: "unavailable", from: "work" };
   // Still benched: stays.
   expect(decideLead([fresh("work", 50, false), fresh("default", 17)], state, T0 + 60_000)).toEqual({ lead: "default" });
-  // Back, inside the dwell: returns at once, as its own flip.
-  const back = decideLead([fresh("work", 50), fresh("default", 17)], state, T0 + 60_000);
+  // Back: inside the dwell it waits (followup item 2), then returns as its own flip.
+  expect(decideLead([fresh("work", 50), fresh("default", 17)], state, T0 + 60_000)).toEqual({ lead: "default" });
+  const back = decideLead([fresh("work", 50), fresh("default", 17)], state, T0 + MIN_DWELL_MS);
   expect(back.lead).toBe("work");
   expect(back.flip).toMatchObject({ from: "default", to: "work", reason: "available" });
 });
