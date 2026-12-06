@@ -495,8 +495,12 @@ like the other switches (Alex, 01:09 MST Dec 6: "I want to disable the screen ti
 locks we've set up in cairn"). Before that change it could only be turned on.
 Turning it off is not a pause: the phone removes its enable-once marker and clears
 the filter until the switch is turned on again. A 15-minute pause is still only the
-counted BYPASS above. A Cairn build from before the off switch reports an approved
-turn-off as `failed` ("This build can't make that change."), which wakes Bubble.
+counted BYPASS above. A Cairn build from before the off switch drops an approved
+adult-filter turn-off silently: it never takes it as a grant, so it reports no
+result, the change just expires after 24 hours, and nothing wakes Bubble. Install
+the new build first, then send the turn-off, and confirm it by `phone: applied` in
+`screen_time_lock_status` and `adult_filter_enabled: false` in the phone's next
+Screen Time report.
 Code: `src/hygiene-settings-lock.ts`.
 
 `GET /status` adds `screen_time_lock`:
@@ -564,18 +568,26 @@ While paused:
 - Bedtime BYPASS, the `cairn-bedtime` shield Emergency, a bedtime request Bubble
   approves, and the adult-filter BYPASS each grant 15 minutes with no phrase, no
   bypass count and no debt; the reply says the locks are paused. The shield tap
-  returns `debt_id: null`. The adult filter's 00:00-to-wake window is paused too.
+  returns `debt_id: null`.
+- The adult filter's 00:00-to-wake window is not paused: Cairn enforces it on the
+  phone until the filter's off switch reaches it. In the window (or with no phone
+  clock) the adult BYPASS is refused as before, and the reply adds that the locks
+  are paused, that it counts nothing, and that the phone keeps the block until the
+  off switch lands. A grant before 00:00 still ends at 00:00.
 - The free bedtime unlock grants 15 minutes and is not spent.
 - `screen_time_set` and `screen_time_change_approve` refuse `bedtime_enabled`,
   `gate_enabled` or `adult_filter_enabled` -> `true` (`409`). Turning a switch off,
   the wake time, app picks and denials work as before. Pausing marks an approved
-  turn-on the phone has not applied as `superseded`, so it leaves `changes`.
+  turn-on as `superseded`, so it leaves `changes`. A Cairn build with the off
+  switch also drops a turn-on it took but has not applied once a newer status no
+  longer lists it; an older build may still apply one it already took.
 
 The pause changes no setting on the phone: Bubble turns each lock off with
 `screen_time_set`, and the picks and wake time stay, so one switch restores each
 lock once the pause is lifted. The hygiene photo gate, its shield taps, bypasses
-and debts, and the model-router gate are not paused. An offline passcode use on
-the phone can still turn a switch on; it is reported as before.
+and debts, and the model-router gate are not paused. The offline passcode is
+Alex's own channel and stays allowed while paused: a passcode session can turn a
+switch back on, and the use is reported to Bubble as before.
 
 ### POST /screen-time/change/result
 

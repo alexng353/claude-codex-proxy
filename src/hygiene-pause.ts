@@ -5,8 +5,11 @@
  *
  * While paused, bedtime and adult-filter unlocks are granted without a phrase, a bypass or a
  * debt, and no switch (bedtime_enabled, gate_enabled, adult_filter_enabled) can be turned back on
- * from here until the pause is lifted. The hygiene photo gate, its bypasses and debts, and the
- * model-router gate are not paused. The phone's own switches are not changed by the pause.
+ * from here until the pause is lifted. The adult filter's 00:00-to-wake window still holds: Cairn
+ * enforces it on the phone until the off switch lands, so the reply says that instead. The
+ * hygiene photo gate, its bypasses and debts, and the model-router gate are not paused. The
+ * phone's own switches are not changed by the pause, and the offline passcode (Alex's own
+ * channel) can still turn one back on.
  */
 import type { GateState } from "./hygiene";
 

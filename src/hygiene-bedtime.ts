@@ -57,7 +57,7 @@ export function requestBedtime(state: GateState, input: { id?: unknown; reason?:
 export function bypassBedtime(state: GateState, phrase: unknown, now: number, words: () => string): BedtimeResult {
   if (typeof phrase !== "string" || !phrase.trim() || phrase.length > 200) return fail(400, "phrase must be 1-200 characters");
   const active = bedtimeUnlockUntil(state, now);
-  if (active) return { ok: true, granted: true, message: `Bedtime unlocked until ${active}.` };
+  if (active) return { ok: true, granted: true, message: `Bedtime unlocked until ${active}.${locksPaused(state) ? ` ${PAUSED_NOTE}` : ""}` };
   const b = bedtimeState(state);
   // Paused: no phrase to type, since nothing is counted.
   if (locksPaused(state)) {

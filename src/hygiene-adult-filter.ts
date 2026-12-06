@@ -41,33 +41,37 @@ export function adultHardBlock(state: GateState, now: number): string | null {
   return inHardWindow(now, clock) ? `Adult sites stay blocked until ${hhmm(clock.wake)}.` : null;
 }
 
-/** A stored grant, cut at the next 00:00 and never handed out inside the window (unless paused). */
+/**
+ * A stored grant, cut at the next 00:00 and never handed out inside the window. Bubble's pause
+ * doesn't lift the window: Cairn enforces it on the phone until the filter's off switch lands.
+ */
 export function adultFilterUnlockUntil(state: GateState, now: number): string | undefined {
   const until = state.adultFilter?.unlockUntil;
   const end = Date.parse(until ?? "");
-  if (!until || !(end > now)) return undefined;
-  if (locksPaused(state)) return until;
-  if (adultHardBlock(state, now)) return undefined;
+  if (!until || !(end > now) || adultHardBlock(state, now)) return undefined;
   const cut = hardWindowStart(now, end, phoneClock(state)!);
   return cut === undefined ? until : new Date(cut).toISOString();
 }
 
+const PAUSED_BLOCK_NOTE =
+  "Screen Time locks are paused and this counts nothing, but Cairn keeps this block on the phone until the adult filter's off switch reaches it.";
+
 export function bypassAdultFilter(state: GateState, phrase: unknown, now: number, words: () => string) {
   if (typeof phrase !== "string" || !phrase.trim() || phrase.length > 200)
     return { ok: false as const, statusCode: 400, error: "phrase must be 1-200 characters" };
-  // Paused by Bubble: the midnight window is paused too, and nothing is minted or counted.
-  if (locksPaused(state)) {
-    const filter = state.adultFilter ??= {};
-    const active = adultFilterUnlockUntil(state, now);
-    if (!active) filter.unlockUntil = new Date(now + 15 * MIN).toISOString();
-    return { ok: true as const, granted: true, message: `Adult filter unlocked until ${active ?? filter.unlockUntil}. ${PAUSED_NOTE}` };
-  }
+  const paused = locksPaused(state);
   // Before any phrase is minted or bypass counted: a refusal here costs nothing.
   const blocked = adultHardBlock(state, now);
-  if (blocked) return { ok: true as const, granted: false, message: blocked };
+  if (blocked) return { ok: true as const, granted: false, message: paused ? `${blocked} ${PAUSED_BLOCK_NOTE}` : blocked };
   const active = adultFilterUnlockUntil(state, now);
-  if (active) return { ok: true as const, granted: true, message: `Adult filter unlocked until ${active}.` };
+  if (active) return { ok: true as const, granted: true, message: `Adult filter unlocked until ${active}.${paused ? ` ${PAUSED_NOTE}` : ""}` };
   const filter = state.adultFilter ??= {};
+  // Paused by Bubble: no phrase to type and nothing counted; the grant ends at 00:00 as on the phone.
+  if (paused) {
+    const cut = hardWindowStart(now, now + 15 * MIN, phoneClock(state)!);
+    filter.unlockUntil = new Date(cut ?? now + 15 * MIN).toISOString();
+    return { ok: true as const, granted: true, message: `Adult filter unlocked until ${filter.unlockUntil}. ${PAUSED_NOTE}` };
+  }
   const challenge = ensurePhrase(filter, [`adult-filter/${new Date(now).toISOString().slice(0, 10)}`], now, words);
   if (!matchesPhrase(phrase, challenge.words))
     return { ok: true as const, granted: false, message: `Type BYPASS ${challenge.words} to unlock the adult filter for 15 minutes. This counts as a bypass.` };
