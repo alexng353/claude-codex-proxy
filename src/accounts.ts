@@ -14,7 +14,7 @@ import {
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { accountToken } from "./account-token";
-import { autoOrderThreshold, chooseLead, resetOrderCache, USAGE_FRESH_MS } from "./account-order";
+import { autoOrderThreshold, chooseLead, configuredOrder, resetOrderCache, USAGE_FRESH_MS, type Part } from "./account-order";
 import { credentialStatus, authHealth, clearAuthIncident, recordAuthFailure, clearRefreshSuspicion } from "./auth-health";
 import { withLock } from "./filelock";
 import { stateDir } from "./sessions";
@@ -48,8 +48,10 @@ const linkedAt = new Map<string, number>();
 /**
  * Latest `rate_limit_info` Claude reported for each account. `stale` marks one
  * restored from disk after a restart and not reported again since.
+ * `weeklyAt` is when its seven_day window was last reported: a report without
+ * that window keeps the previous one (and its age) instead of erasing it.
  */
-const lastInfo = new Map<string, { info: RateLimitInfo; at: number; stale?: boolean }>();
+const lastInfo = new Map<string, { info: RateLimitInfo; at: number; stale?: boolean; weeklyAt?: number }>();
 /** The usage file `lastInfo` last synced from, and that file's mtime then (alex-0217, 0230). */
 let restoredFrom: string | undefined;
 let restoredMtime = -1;
@@ -60,7 +62,7 @@ function usageFile(): string {
   return join(stateDir(), "account-usage.json");
 }
 
-type SavedUsage = Record<string, { info?: RateLimitInfo; at?: number }>;
+type SavedUsage = Record<string, { info?: RateLimitInfo; at?: number; weeklyAt?: number }>;
 
 /** Take every account report on disk that is newer than ours. */
 function adopt(saved: SavedUsage): void {
@@ -68,7 +70,12 @@ function adopt(saved: SavedUsage): void {
     if (!entry?.info || typeof entry.at !== "number") continue;
     const mine = lastInfo.get(name);
     if (mine && mine.at >= entry.at) continue;
-    lastInfo.set(name, { info: entry.info, at: entry.at, stale: entry.at < startedAt });
+    lastInfo.set(name, {
+      info: entry.info,
+      at: entry.at,
+      stale: entry.at < startedAt,
+      ...(typeof entry.weeklyAt === "number" ? { weeklyAt: entry.weeklyAt } : {}),
+    });
   }
 }
 
@@ -111,8 +118,9 @@ function saveUsage(): void {
         onDisk = JSON.parse(readFileSync(file, "utf8"));
       } catch {}
       adopt(onDisk);
-      const data: Record<string, { info: RateLimitInfo; at: number }> = {};
-      for (const [name, { info, at }] of lastInfo) data[name] = { info, at };
+      const data: Record<string, { info: RateLimitInfo; at: number; weeklyAt?: number }> = {};
+      for (const [name, { info, at, weeklyAt }] of lastInfo)
+        data[name] = { info, at, ...(weeklyAt !== undefined ? { weeklyAt } : {}) };
       writeFileSync(next, JSON.stringify(data));
       renameSync(next, file);
       restoredFrom = file;
@@ -137,29 +145,31 @@ function seenInfo(name: string, now = Date.now()) {
 }
 
 /**
- * An account's weekly (seven_day) usage in percent for the auto order, or
- * undefined when unknown: no reading, or none in USAGE_FRESH_MS (the probe
- * reads every account every 12 minutes). A window whose reset time has passed
- * counts as 0%: Claude restarts it at zero.
+ * An account's weekly (seven_day) usage for the auto order, as a percent range.
+ * Weekly usage only rises until its reset, so a reading older than
+ * USAGE_FRESH_MS (the probe reads every account every 12 minutes) is a lower
+ * bound; a window past its reset time is 0; no reading in the window is 0..100.
  */
-export function weeklyPercent(name: string, now = Date.now()): number | undefined {
-  restoreUsage();
+export function weeklyRange(name: string, now = Date.now(), restore = true) {
+  if (restore) restoreUsage();
   const seen = lastInfo.get(name);
-  if (!seen || now - seen.at > USAGE_FRESH_MS) return undefined;
-  const window = seen.info.unifiedWindows?.seven_day;
-  if (typeof window?.utilization !== "number" || !Number.isFinite(window.utilization)) return undefined;
-  if (window.resetsAt && window.resetsAt * 1000 <= now) return 0;
-  return window.utilization * 100;
+  const window = seen?.info.unifiedWindows?.seven_day;
+  if (!seen || typeof window?.utilization !== "number" || !Number.isFinite(window.utilization))
+    return { min: 0, max: 100, hasReading: false };
+  if (window.resetsAt && window.resetsAt * 1000 <= now) return { min: 0, max: 0, hasReading: true };
+  const used = Math.round(window.utilization * 100 * 1e6) / 1e6;
+  const fresh = now - (seen.weeklyAt ?? seen.at) <= USAGE_FRESH_MS;
+  return { min: used, max: fresh ? used : Math.max(used, 100), hasReading: true };
+}
+
+/** When the account last reported usage (a turn or a probe), or undefined. */
+export function lastObservedAt(name: string): number | undefined {
+  restoreUsage();
+  return lastInfo.get(name)?.at;
 }
 
 export function baseConfigDir(): string {
   return process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
-}
-
-/** Red-commit shim over weeklyPercent (replaced in the fix). */
-export function weeklyRange(name: string, now = Date.now()) {
-  const u = weeklyPercent(name, now);
-  return u === undefined ? { min: 0, max: 100, hasReading: false } : { min: u, max: u, hasReading: true };
 }
 
 export function accountsDir(): string {
@@ -198,8 +208,7 @@ export function listAccounts(): Account[] {
  * in that order; unnamed accounts follow in their usual order.
  */
 function orderAccounts(accounts: Account[]): Account[] {
-  const order = (process.env.CLAUDE_ACCOUNT_ORDER ?? "")
-    .split(",").map((name) => name.trim()).filter(Boolean);
+  const order = configuredOrder();
   if (!order.length) return accounts;
   const rank = (account: Account) => {
     const index = order.indexOf(account.name);
@@ -355,21 +364,46 @@ export function isAuthError(status: unknown, text: string | undefined): boolean 
   return status === 401 || /(?:API Error:\s*401\b|failed to authenticate|authentication failed on every account|OAuth (?:access )?token (?:has expired|is invalid)|invalid authentication credentials|invalid_grant|refresh token (?:has expired|is invalid|expired|revoked)|not logged in[.\s].*login)/i.test(text ?? "");
 }
 
+const LOGIN_CHECK_MS = 5_000;
+const loginChecked = new Map<string, { at: number; state: string }>();
+
+/** The account's real credential state (present, failed or unknown), re-read every few seconds. */
+function loginState(account: Account, now: number): string {
+  const known = loginChecked.get(account.name);
+  if (known && now - known.at >= 0 && now - known.at < LOGIN_CHECK_MS) return known.state;
+  const state = credentialStatus(account).state;
+  loginChecked.set(account.name, { at: now, state });
+  return state;
+}
+
 /**
- * The account a new unpinned turn takes: among the accounts that can serve now,
- * in `CLAUDE_ACCOUNT_ORDER`, the one the weekly-usage auto order puts first
- * (account-order.ts). Undefined if none can serve.
+ * The account a new unpinned turn takes. When at least two accounts are named
+ * in `CLAUDE_ACCOUNT_ORDER`, the weekly-usage auto order (account-order.ts)
+ * picks among them; an account may lead only if it can serve now and, unless it
+ * is the base, its login is verifiably present (the default account included).
+ * Otherwise, and when none of them can lead, the first account that can serve,
+ * as before. `record: false` decides without recording a flip (`/accounts`).
  */
-export function pickAccount(now = Date.now()): Account | undefined {
-  const available = listAccounts().filter((account) => !isUnavailable(account, now));
+export function pickAccount(now = Date.now(), { record = true }: { record?: boolean } = {}): Account | undefined {
+  const accounts = listAccounts();
+  const available = accounts.filter((account) => !isUnavailable(account, now));
   if (!available.length) return undefined;
   const threshold = autoOrderThreshold();
-  if (threshold === undefined) return available[0];
-  const lead = chooseLead(
-    available.map((account) => ({ name: account.name, weeklyPercent: weeklyPercent(account.name, now) })),
-    now,
-    threshold,
-  );
+  const listed = configuredOrder()
+    .map((name) => accounts.find((account) => account.name === name))
+    .filter((account): account is Account => account !== undefined);
+  if (threshold === undefined || listed.length < 2) return available[0];
+  restoreUsage();
+  const parts: Part[] = listed.map((account, index) => {
+    const canServe = available.includes(account);
+    const login = canServe ? loginState(account, now) : "failed";
+    return {
+      name: account.name,
+      canLead: canServe && (index === 0 ? login !== "failed" : login === "present"),
+      ...weeklyRange(account.name, now, false),
+    };
+  });
+  const lead = chooseLead(parts, now, threshold, record);
   return available.find((account) => account.name === lead) ?? available[0];
 }
 
@@ -412,7 +446,13 @@ export function observeRateLimit(account: Account, info: RateLimitInfo, at = Dat
   const mine = lastInfo.get(account.name);
   // A probe passes the time it started: a turn that reported after that is newer.
   if (!mine || mine.at <= at) {
-    lastInfo.set(account.name, { info, at });
+    // A report without the weekly window keeps the last known one and its age.
+    const previous = mine?.info.unifiedWindows?.seven_day;
+    const keep = !info.unifiedWindows?.seven_day && previous
+      && !(previous.resetsAt && previous.resetsAt * 1000 <= Date.now());
+    lastInfo.set(account.name, keep
+      ? { info: { ...info, unifiedWindows: { ...info.unifiedWindows, seven_day: previous } }, at, weeklyAt: mine!.weeklyAt ?? mine!.at }
+      : { info, at });
     saveUsage();
   }
   if (info.status !== "rejected") return;
@@ -435,10 +475,11 @@ export function isLimitError(status: unknown, text: string | undefined): boolean
 export function accountStatus() {
   const now = Date.now();
   // The account a new unpinned turn takes now (the window's green dot, alex-0234):
-  // the same choice the turn makes, not the configured order.
+  // the same choice the turn makes, not the configured order; a peek that
+  // records no flip and queues no notice.
   let active: string | undefined;
   try {
-    active = (pickAccount() ?? soonestAccount()).name;
+    active = (pickAccount(now, { record: false }) ?? soonestAccount()).name;
   } catch {
     active = undefined;
   }
@@ -523,6 +564,7 @@ export function resetAccountState(): void {
   restoredFrom = undefined;
   restoredMtime = -1;
   resetOrderCache();
+  loginChecked.clear();
   // A restart: every report already on disk is from before it.
   startedAt = Date.now() + 1;
 }

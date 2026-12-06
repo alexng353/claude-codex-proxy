@@ -309,7 +309,8 @@ test("while another process holds the order lock, the turn keeps the recorded le
   observeRateLimit(account("work"), week(0.95));
   observeRateLimit(account("default"), week(0.17));
   await mkdir(process.env.PROXY_STATE_DIR!, { recursive: true });
-  const holder = Bun.spawn(["flock", `${orderFile()}.lock`, "sleep", "2"]);
+  // flock(1) hands the lock to its child: let it run out rather than kill it.
+  const holder = Bun.spawn(["flock", `${orderFile()}.lock`, "sleep", "1"]);
   await Bun.sleep(300);
   try {
     const started = Date.now();
@@ -317,7 +318,6 @@ test("while another process holds the order lock, the turn keeps the recorded le
     expect(Date.now() - started).toBeLessThan(500); // no wait on the request path
     expect(orderNotices()).toEqual([]);
   } finally {
-    holder.kill();
     await holder.exited;
   }
   expect(pickAccount()?.name).toBe("default");

@@ -17,7 +17,7 @@ import {
   markAuthFailed,
   markAuthSucceeded,
   isLimitError,
-  accountStatus,
+  lastObservedAt,
   listAccounts,
   observeRateLimit,
   type Account,
@@ -101,8 +101,10 @@ export function applyProbe(
 ): boolean {
   const info = toRateLimitInfo(windows, now);
   if (!info) return false;
-  const seen = accountStatus().find((status) => status.name === account.name)?.observedAt;
-  if (seen && Date.parse(seen) > startedAt) return false;
+  // Read the last report directly: accountStatus() would run the account picker
+  // before this probe's reading is installed (review P-M1).
+  const seen = lastObservedAt(account.name);
+  if (seen !== undefined && seen > startedAt) return false;
   observeRateLimit(account, info, startedAt);
   return true;
 }

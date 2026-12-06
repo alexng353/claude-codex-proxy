@@ -4,35 +4,35 @@
  * Alex, Dec 5 2026: "just have it flip automatically at 90% and if both accounts
  * are high usage just have it automatically use the one with lower usage".
  *
- * `CLAUDE_ACCOUNT_ORDER` stays the base order and the tie-breaker. Among the
- * accounts that can take a turn now (caps, rate limits, auth and logins are
- * applied first, in accounts.ts), the first one in the base order leads until
- * its weekly (seven_day) usage reaches the threshold; then the account with the
- * lowest usage leads. Once flipped, the lowest account keeps leading, so a reset
- * on the base account brings it back. Only new unpinned turns follow the lead;
- * a pinned chat keeps its account (sessions.ts) unless that account can't serve.
+ * Only the accounts named in `CLAUDE_ACCOUNT_ORDER` take part; its first name is
+ * the base and the order breaks ties. Unlisted accounts keep their old place
+ * behind every listed one (accounts.ts). An account can lead only when it can
+ * serve now (caps, rate limits, auth) and, unless it is the base, its login is
+ * verifiably present. A chat pinned to an account keeps it (sessions.ts).
  *
- * Hysteresis, so readings near the line don't flap:
- * - HYSTERESIS_POINTS: an account takes over only when it is at least 5
- *   percentage points below the current lead. The usage probe reports whole
- *   percents every 12 minutes and Claude's own reports move by a point or two
- *   between readings, so 5 points is well clear of that noise, while still far
- *   below the 10-point headroom left at the 90% threshold.
- * - MIN_DWELL_MS: after a flip, no usage-driven flip for 30 minutes: at least
- *   two probe cycles, so one odd reading can't flip and flip back. Losing the
- *   lead (rate limit, cap, logout) moves at once: that is availability, not
- *   preference.
+ * Usage is a range per account (accounts.ts weeklyRange): a fresh reading is
+ * exact; one older than USAGE_FRESH_MS is only a lower bound until its reset,
+ * because weekly usage only rises until then; a window past its reset is 0;
+ * no reading in the window is 0..100. A challenger takes over only when its
+ * highest possible usage plus the margin is at or below the lead's lowest:
+ * - the lead at or above the threshold (90%): a 1-point margin, so the lower
+ *   account wins (the threshold flip, and "both high, use the lower one"), but
+ *   two readings of the same whole percent never flip;
+ * - the lead below it: the base stays; any other lead yields only to an account
+ *   at least HYSTERESIS_POINTS (5) lower, which is how the base comes back after
+ *   its reset. Readings move 1-2 points between 12-minute probes, so 5 points
+ *   is clear of that noise and still half the headroom at 90.
+ * Every usage-driven move waits MIN_DWELL_MS (30 min, two-plus probe cycles)
+ * after the last flip. Availability moves at once: a lead that can't serve is
+ * replaced, and the account it left for that reason takes its place back when
+ * it can serve again. A lead with no reading at all in its window gives way to
+ * the base.
  *
- * Unknown usage (no reading yet, or none in USAGE_FRESH_MS: five missed probes)
- * is never trusted: if the base account or the current lead is unknown, the base
- * order applies, and an unknown account is never chosen to lead. A weekly window
- * whose reset time has passed counts as 0%.
- *
- * The lead and its time live in `<state>/account-order.json`, shared by both
- * handoff slots under a file lock, so a flip is decided and reported once. Each
- * flip queues one notice; `startOrderNotices` delivers it to Bubble through
- * Today's `today` target, the same path as the account auth warnings, keyed
- * with `--client-message-id` so a retry never posts twice.
+ * The lead lives in `<state>/account-order.json`, shared by both handoff slots.
+ * A flip is decided again under a lock (never waited on: a busy lock keeps the
+ * recorded lead for this turn and records on a later one) and queues one notice.
+ * `startOrderNotices` sends each to Bubble through Today's `today` target, the
+ * auth warnings' path, keyed with `--client-message-id`, oldest first.
  */
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
@@ -43,26 +43,20 @@ import { stateDir } from "./sessions";
 
 export const AUTO_ORDER_AT = 90;
 export const HYSTERESIS_POINTS = 5;
+export const HIGH_MARGIN_POINTS = 1;
 export const MIN_DWELL_MS = 30 * 60_000;
 export const USAGE_FRESH_MS = 60 * 60_000;
-/** Undelivered notices older than this are dropped: stale news, not a flip now. */
+/** An undelivered notice this old is dropped (and logged), but only after a delivery attempt. */
 const NOTICE_TTL_MS = 24 * 60 * 60_000;
-const MAX_NOTICES = 20;
 
-/** An account that can take a turn now, in base order; weeklyPercent undefined = unknown or stale. */
-export type Candidate = { name: string; weeklyPercent?: number };
-/** `lead` is the account that went first after the last flip; `base` the base account then. */
-export type OrderState = { lead?: string; since?: number; base?: string; reason?: string; from?: string };
-export type FlipReason = "threshold" | "lower" | "unknown" | "unavailable";
-export type Flip = { from: string; to: string; reason: FlipReason };
-export type Decision = { lead: string; flip?: Flip };
-/** Red-commit shim: the round-2 test API over the round-1 rule (replaced in the fix). */
-export const HIGH_MARGIN_POINTS = HYSTERESIS_POINTS;
+/** A listed account, in configured order: whether it may lead now, and its weekly usage range in percent. */
 export type Part = { name: string; canLead: boolean; min: number; max: number; hasReading: boolean };
-export function decideLead(parts: Part[], state: OrderState, now: number, threshold = AUTO_ORDER_AT): Decision {
-  return decideLeadR1(parts.map((p) => ({ name: p.name, weeklyPercent: p.hasReading && p.min === p.max ? p.min : undefined })), state, now, threshold);
-}
-export type OrderNotice = { id: string; at: number; text: string };
+export type FlipReason = "threshold" | "lower" | "unknown" | "unavailable" | "available";
+/** The last recorded flip: `lead` went first, `from` before it, under base order `base`. */
+export type OrderState = { lead?: string; since?: number; base?: string; reason?: string; from?: string };
+export type Flip = { from: string; to: string; reason: FlipReason };
+export type Decision = { lead?: string; flip?: Flip };
+export type OrderNotice = { id: string; at: number; text: string; attempts?: number };
 type Saved = OrderState & { notices?: OrderNotice[] };
 
 /**
@@ -78,64 +72,96 @@ export function autoOrderThreshold(): number | undefined {
   return Number.isFinite(value) && value > 0 && value <= 100 ? value : AUTO_ORDER_AT;
 }
 
-const known = (c: Candidate): c is Candidate & { weeklyPercent: number } => c.weeklyPercent !== undefined;
-
-/** The known candidate with the lowest usage; ties go to the base order. */
-function lowest(candidates: Candidate[]): Candidate | undefined {
-  let best: Candidate | undefined;
-  for (const c of candidates) if (known(c) && (!best || c.weeklyPercent < best.weeklyPercent!)) best = c;
-  return best;
+/** The account names in `CLAUDE_ACCOUNT_ORDER`, first occurrence kept. */
+export function configuredOrder(): string[] {
+  const names = (process.env.CLAUDE_ACCOUNT_ORDER ?? "").split(",").map((name) => name.trim()).filter(Boolean);
+  return [...new Set(names)];
 }
 
-/** Who leads when `current` leads now, ignoring the dwell. */
-function preferred(candidates: Candidate[], current: Candidate, threshold: number): Candidate {
-  const base = candidates[0];
-  if (current === base && base.weeklyPercent! < threshold) return base;
-  const best = lowest(candidates)!;
-  return best !== current && best.weeklyPercent! + HYSTERESIS_POINTS <= current.weeklyPercent! ? best : current;
+/** Who leads when `lead` leads now, ignoring the dwell. */
+function prefer(lead: Part, parts: Part[], threshold: number): Part {
+  let best: Part | undefined;
+  for (const part of parts) if (part !== lead && part.canLead && (!best || part.max < best.max)) best = part;
+  if (!best) return lead;
+  if (lead.min >= threshold) return best.max + HIGH_MARGIN_POINTS <= lead.min ? best : lead;
+  if (lead === parts[0]) return lead;
+  return best.max + HYSTERESIS_POINTS <= lead.min ? best : lead;
+}
+
+/** The lead as recorded: a flipped lead while it is listed, else the base. */
+function recordedLead(parts: Part[], state: OrderState): Part {
+  const flipped = state.lead !== undefined && state.lead !== state.base
+    ? parts.find((part) => part.name === state.lead)
+    : undefined;
+  return flipped ?? parts[0];
 }
 
 /**
- * The account that leads now, and the flip when it differs from the last lead.
- * `candidates` is non-empty, in base order, and holds only available accounts.
+ * The account that leads now and the flip when it differs from the recorded
+ * lead. `parts` is in configured order, `parts[0]` the base. No lead when no
+ * listed account can lead (accounts.ts then uses the plain order).
  */
-export function decideLeadR1(
-  candidates: Candidate[],
-  state: OrderState,
-  now: number,
-  threshold = AUTO_ORDER_AT,
-): Decision {
-  const base = candidates[0];
-  const from = state.lead ?? base.name;
-  const current = candidates.find((c) => c.name === state.lead);
-  let next: Candidate;
+export function decideLead(parts: Part[], state: OrderState, now: number, threshold = AUTO_ORDER_AT): Decision {
+  if (!parts.length) return {};
+  const base = parts[0];
+  const current = recordedLead(parts, state);
+  const anchor = parts.find((part) => part.canLead);
+  let next: Part | undefined;
   let reason: FlipReason;
-  if (state.lead !== undefined && !current) {
+  if (!current.canLead) {
     reason = "unavailable";
-    next = known(base) ? preferred(candidates, base, threshold) : base;
-  } else if (!known(base) || (current && !known(current))) {
+    next = anchor && prefer(anchor, parts, threshold);
+  } else if (current !== base && state.reason === "unavailable" && state.from !== undefined
+    && parts.find((part) => part.name === state.from)?.canLead) {
+    // The lead only took over because `from` couldn't serve; it can again.
+    reason = "available";
+    next = prefer(anchor!, parts, threshold);
+  } else if (current !== base && !current.hasReading && base.canLead) {
     reason = "unknown";
     next = base;
   } else {
-    const lead = current ?? base;
-    reason = lead === base ? "threshold" : "lower";
+    reason = current === base ? "threshold" : "lower";
     const settled = state.since === undefined || now - state.since >= MIN_DWELL_MS;
-    next = settled ? preferred(candidates, lead, threshold) : lead;
+    next = settled ? prefer(current, parts, threshold) : current;
   }
-  return next.name === from ? { lead: next.name } : { lead: next.name, flip: { from, to: next.name, reason } };
+  if (!next) return {};
+  return next === current ? { lead: next.name } : { lead: next.name, flip: { from: current.name, to: next.name, reason } };
 }
 
 function orderFile(): string {
   return join(stateDir(), "account-order.json");
 }
 
-function readSaved(): Saved {
+/** The saved document; `bad` when the file exists but is not a JSON object. */
+function load(): { saved: Saved; bad: boolean } {
+  let text: string;
   try {
-    const data = JSON.parse(readFileSync(orderFile(), "utf8"));
-    return data && typeof data === "object" && !Array.isArray(data) ? data : {};
+    text = readFileSync(orderFile(), "utf8");
   } catch {
-    return {};
+    return { saved: {}, bad: false };
   }
+  try {
+    const data = JSON.parse(text);
+    if (data && typeof data === "object" && !Array.isArray(data)) return { saved: data, bad: false };
+  } catch {}
+  return { saved: {}, bad: true };
+}
+
+function stateOf(saved: Saved): OrderState {
+  const { lead, since, base, reason, from } = saved;
+  return {
+    ...(typeof lead === "string" ? { lead } : {}),
+    ...(typeof since === "number" ? { since } : {}),
+    ...(typeof base === "string" ? { base } : {}),
+    ...(typeof reason === "string" ? { reason } : {}),
+    ...(typeof from === "string" ? { from } : {}),
+  };
+}
+
+function noticesOf(saved: Saved): OrderNotice[] {
+  return Array.isArray(saved.notices)
+    ? saved.notices.filter((n) => n && typeof n.id === "string" && typeof n.text === "string" && typeof n.at === "number")
+    : [];
 }
 
 function writeSaved(saved: Saved): void {
@@ -144,125 +170,152 @@ function writeSaved(saved: Saved): void {
   const next = `${file}.${process.pid}.next`;
   writeFileSync(next, JSON.stringify(saved));
   renameSync(next, file);
+  cache = undefined;
 }
 
-let cache: { mtime: number; saved: Saved; file: string } | undefined;
+/** A file we can't parse is kept for a person to read, never written over. */
+function moveAside(now: number): void {
+  const file = orderFile();
+  const aside = `${file}.bad-${now}`;
+  renameSync(file, aside);
+  console.error(`Claude account order: ${file} was not valid JSON; moved it to ${aside}`);
+}
 
-/** The saved lead, re-read only when the file changes (pickAccount runs on every turn). */
+let cache: { file: string; mtime: number; state: OrderState } | undefined;
+
+/** The recorded lead; one stat per call, re-read only when the file changes. */
 export function readOrderState(): OrderState {
   const file = orderFile();
   let mtime = -1;
   try { mtime = statSync(file).mtimeMs; } catch {}
-  if (!cache || cache.file !== file || cache.mtime !== mtime) cache = { file, mtime, saved: readSaved() };
-  const { lead, since, base } = cache.saved;
-  return {
-    ...(typeof lead === "string" ? { lead } : {}),
-    ...(typeof since === "number" ? { since } : {}),
-    ...(typeof base === "string" ? { base } : {}),
-  };
+  if (!cache || cache.file !== file || cache.mtime !== mtime) cache = { file, mtime, state: stateOf(load().saved) };
+  return cache.state;
 }
 
-/** For tests and recovery: replace the saved lead, keeping queued notices. */
+/** For tests and recovery: replace the recorded lead, keeping queued notices. */
 export function writeOrderState(state: OrderState): void {
-  withLock(`${orderFile()}.lock`, () => writeSaved({ ...state, notices: readSaved().notices ?? [] }), 2000, false);
+  withLock(`${orderFile()}.lock`, () => writeSaved({ ...state, notices: noticesOf(load().saved) }), 2000, false);
 }
 
 /** Flip notices not yet delivered, oldest first. */
 export function orderNotices(): OrderNotice[] {
-  return (readSaved().notices ?? []).filter((n) => n && typeof n.id === "string" && typeof n.text === "string");
+  return noticesOf(load().saved);
 }
 
-const pct = (value: number | undefined) => (value === undefined ? "unknown" : `${value.toFixed(1)}%`);
+const pct = (part: Part | undefined) =>
+  !part || !part.hasReading ? "unknown" : part.min === part.max ? `${part.min.toFixed(1)}%` : `at least ${part.min.toFixed(1)}%`;
 
-function noticeText(flip: Flip, candidates: Candidate[], threshold: number): string {
-  const usage = (name: string) => candidates.find((c) => c.name === name)?.weeklyPercent;
+function noticeText(flip: Flip, parts: Part[], threshold: number, at: number): string {
+  const part = (name: string) => parts.find((p) => p.name === name);
+  const [from, to] = [part(flip.from), part(flip.to)];
   const why = {
-    threshold: `${flip.from} is at ${pct(usage(flip.from))} weekly (the auto order flips at ${threshold}%) and ${flip.to} is lower at ${pct(usage(flip.to))}`,
-    lower: `${flip.to} is now at least ${HYSTERESIS_POINTS} points lower: ${flip.to} ${pct(usage(flip.to))} weekly, ${flip.from} ${pct(usage(flip.from))}`,
-    unknown: `weekly usage for ${candidates[0].name}${flip.from !== candidates[0].name ? ` or ${flip.from}` : ""} is unknown or older than ${USAGE_FRESH_MS / 60_000} min, so the configured order applies`,
-    unavailable: `${flip.from} can't take turns now (rate limited, over its cap, or signed out); ${flip.to} is at ${pct(usage(flip.to))} weekly`,
+    threshold: `${flip.from} is at ${pct(from)} weekly (the auto order flips at ${threshold}%) and ${flip.to} is lower at ${pct(to)}`,
+    lower: `${flip.to} is lower: ${pct(to)} weekly against ${flip.from} ${pct(from)}`,
+    unknown: `${flip.from} has no weekly usage reading in its current window, so the configured order applies`,
+    unavailable: `${flip.from} can't take new chats now (rate limited, over its cap, or not signed in); ${flip.to} is at ${pct(to)} weekly`,
+    available: `${flip.to} can take chats again (${pct(to)} weekly); ${flip.from} only led while it couldn't`,
   }[flip.reason];
   const machine = hostname();
-  return `[from claude-codex-proxy, ${machine}] Claude proxy on ${machine}: new unpinned chats now start on account ${flip.to} instead of ${flip.from}. Why: ${why}. Pinned chats keep their accounts. Nothing needed.`;
+  const when = `${new Date(at).toISOString().slice(0, 16)}Z`;
+  return `[from claude-codex-proxy, ${machine}] Claude proxy on ${machine}, ${when}: new unpinned chats now start on account ${flip.to} instead of ${flip.from}. Why: ${why}. Pinned chats keep their accounts. Nothing needed.`;
 }
 
-let lockFailureLogged = false;
+let recordFailureLogged = false;
 
 /**
- * The account that leads among `candidates` now. A flip is decided again under
- * the lock against the file, so two slots seeing the same readings record it
- * once, with one notice. When the lock or the disk fails, the turn still gets
- * the decision; the flip is recorded on a later turn.
+ * The account that leads among `parts` now. With `record`, a flip is decided
+ * again under the lock against the file, recorded once with one notice. The
+ * lock is never waited for: when it is busy or the write fails, the turn gets
+ * the recorded lead (if it can lead) and a later turn records the flip. Without
+ * `record` (`/accounts`), it only decides.
  */
-export function chooseLead(candidates: Candidate[], now: number, threshold: number): string {
-  const baseName = candidates[0].name;
-  const current = (): OrderState => {
-    const state = readOrderState();
-    // An edit to CLAUDE_ACCOUNT_ORDER (by Alex or Bubble) starts over from the new base.
-    return state.base !== undefined && state.base !== baseName ? {} : state;
+export function chooseLead(parts: Part[], now: number, threshold: number, record = true): string | undefined {
+  const state = readOrderState();
+  const first = decideLead(parts, state, now, threshold);
+  if (!first.flip || !record) return first.lead;
+  const fallback = () => {
+    const recorded = recordedLead(parts, state);
+    return recorded.canLead ? recorded.name : first.lead;
   };
-  const first = decideLeadR1(candidates, current(), now, threshold);
-  const saved0 = readOrderState();
-  // Nothing to record: no flip, and no lead saved against an older base order.
-  if (!first.flip && (saved0.lead === undefined || saved0.base === baseName)) return first.lead;
+  const lock = `${orderFile()}.lock`;
+  let held = false;
   try {
-    return withLock(`${orderFile()}.lock`, () => {
-      cache = undefined;
-      const decision = decideLeadR1(candidates, current(), now, threshold);
-      const saved = readSaved();
-      if (!decision.flip) {
-        // The base order was edited: start over from it, quietly (a person chose it).
-        if (saved.lead !== undefined && saved.base !== baseName)
-          writeSaved({ lead: decision.lead, base: baseName, notices: saved.notices ?? [] });
-        return decision.lead;
-      }
-      const notices = [...(saved.notices ?? []), { id: randomUUID(), at: now, text: noticeText(decision.flip, candidates, threshold) }]
-        .filter((n) => now - n.at < NOTICE_TTL_MS)
-        .slice(-MAX_NOTICES);
-      writeSaved({ lead: decision.lead, since: now, base: baseName, notices });
-      console.error(`Claude account order: ${decision.flip.from} -> ${decision.flip.to} (${decision.flip.reason})`);
-      return decision.lead;
-    }, 2000, false);
+    mkdirSync(stateDir(), { recursive: true });
+    held = tryLock(lock, false).held;
+  } catch {}
+  if (!held) return fallback();
+  try {
+    const loaded = load();
+    if (loaded.bad) moveAside(now);
+    const decision = decideLead(parts, stateOf(loaded.saved), now, threshold);
+    if (!decision.flip) return decision.lead;
+    const notice: OrderNotice = { id: randomUUID(), at: now, text: noticeText(decision.flip, parts, threshold, now) };
+    writeSaved({
+      lead: decision.lead,
+      base: parts[0].name,
+      since: now,
+      reason: decision.flip.reason,
+      from: decision.flip.from,
+      notices: [...noticesOf(loaded.saved), notice],
+    });
+    console.error(`Claude account order: ${decision.flip.from} -> ${decision.flip.to} (${decision.flip.reason})`);
+    return decision.lead;
   } catch (error) {
-    if (!lockFailureLogged) {
-      lockFailureLogged = true;
+    if (!recordFailureLogged) {
+      recordFailureLogged = true;
       console.error("Unable to record Claude account order:", (error as Error).message);
     }
-    return first.lead;
+    return fallback();
+  } finally {
+    unlock(lock);
   }
 }
 
 /** `(text, clientMessageId)`; true once Today accepted it (or already had it). */
 export type NoticeSender = (text: string, clientMessageId: string) => Promise<boolean>;
 
-/** Deliver each queued flip notice once; failed sends stay queued for the next tick. */
+/** Change the queue under the lock; a file we can't parse is left alone. */
+function editNotices(edit: (notices: OrderNotice[]) => OrderNotice[]): void {
+  try {
+    withLock(`${orderFile()}.lock`, () => {
+      const loaded = load();
+      if (loaded.bad) return;
+      writeSaved({ ...loaded.saved, notices: edit(noticesOf(loaded.saved)) });
+    }, 500, false);
+  } catch (error) {
+    console.error("Unable to update account order notices:", (error as Error).message);
+  }
+}
+
+/**
+ * Deliver queued flip notices oldest first, each under its own fixed key. The
+ * first failure stops the batch, so they never arrive out of order. A notice is
+ * dropped only after at least one attempt and a day in the queue, and the drop
+ * is logged with its text.
+ */
 export async function flushOrderNotices(send: NoticeSender): Promise<void> {
   const lease = `${orderFile()}.sender.lock`;
   try { mkdirSync(stateDir(), { recursive: true }); } catch {}
   if (!tryLock(lease, false).held) return;
   try {
     for (const notice of orderNotices()) {
-      if (Date.now() - notice.at >= NOTICE_TTL_MS) {
-        drop(notice.id);
+      const attempts = notice.attempts ?? 0;
+      if (attempts >= 1 && Date.now() - notice.at >= NOTICE_TTL_MS) {
+        console.error(`Dropping account order notice ${notice.id} from ${new Date(notice.at).toISOString()} after ${attempts} failed attempts: ${notice.text}`);
+        editNotices((all) => all.filter((n) => n.id !== notice.id));
         continue;
       }
       let sent = false;
       try { sent = await send(notice.text, `claude-codex-proxy-order-${notice.id}`); } catch {}
-      if (sent) drop(notice.id);
+      if (sent) {
+        editNotices((all) => all.filter((n) => n.id !== notice.id));
+        continue;
+      }
+      editNotices((all) => all.map((n) => (n.id === notice.id ? { ...n, attempts: (n.attempts ?? 0) + 1 } : n)));
+      break;
     }
   } finally {
     unlock(lease);
-  }
-}
-
-function drop(id: string): void {
-  try {
-    withLock(`${orderFile()}.lock`, () => {
-      const saved = readSaved();
-      writeSaved({ ...saved, notices: (saved.notices ?? []).filter((n) => n?.id !== id) });
-    }, 2000, false);
-  } catch (error) {
-    console.error("Unable to clear a delivered account order notice:", (error as Error).message);
   }
 }
 
@@ -285,5 +338,5 @@ export function startOrderNotices(send: NoticeSender, intervalMs = 15_000): () =
 /** For tests. */
 export function resetOrderCache(): void {
   cache = undefined;
-  lockFailureLogged = false;
+  recordFailureLogged = false;
 }
