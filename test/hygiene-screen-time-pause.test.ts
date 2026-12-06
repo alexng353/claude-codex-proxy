@@ -196,6 +196,25 @@ test("while paused the phone still blocks adult sites from 00:00 to wake, and th
   const late = await api("/adult-filter/bypass", { phrase: "BYPASS" });
   expect(late.body.granted).toBe(true);
   expect(late.body.gate.adult_filter_unlock_until).toBe(iso(WIB_2355 + 5 * MIN));
+  // Stored and promised cut too, not only the value handed out.
+  expect(late.body.message).toContain(`until ${iso(WIB_2355 + 5 * MIN)}.`);
+  expect(loadState().adultFilter?.unlockUntil).toBe(iso(WIB_2355 + 5 * MIN));
+  nothingCounted();
+});
+
+test("while paused a stored grant that runs past 00:00 is not handed out inside the window", async () => {
+  await telemetry();
+  expect((await pause(true)).isError).toBe(false);
+  // An uncut grant from before midnight, as an older proxy stored them.
+  const s = loadState();
+  s.adultFilter = { ...s.adultFilter, unlockUntil: iso(WIB_0030 + 10 * MIN) };
+  writeFileSync(process.env.HYGIENE_GATE_STATE!, JSON.stringify(s));
+  resetGateCache();
+  clock = WIB_0030;
+  const r = await api("/adult-filter/bypass", { phrase: "BYPASS" });
+  expect(r.body).toMatchObject({ ok: true, granted: false });
+  expect(r.body.message).toContain("Adult sites stay blocked until 07:00.");
+  expect(r.body.gate).not.toHaveProperty("adult_filter_unlock_until");
   nothingCounted();
 });
 
