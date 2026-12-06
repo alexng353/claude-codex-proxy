@@ -9,9 +9,9 @@ import { emptyState } from "../src/hygiene";
 import { flushWakes, loadState, resetGateCache, setGateDeps, shieldSignature, startWakeRetries, statePath } from "../src/hygiene-gate";
 import { enqueueWake, wakesIdle } from "../src/hygiene-wake";
 import { callHygieneTool, setHygieneFetcher, ROUTES, HYGIENE_TOOL_NAMES, HYGIENE_TOOLS } from "../src/hygiene-mcp";
+import { BUBBLE, BUBBLE_ENGINE, fakeTodayDb } from "./today-db";
 import { saltFingerprint } from "../src/hygiene-settings-lock";
 
-const BUBBLE = "0b7c3073-04a4-404f-87d1-50e7f6359ba1";
 const OTHER_CHAT = "01a22444-f531-7490-b7bd-978a7062e4c0";
 const START = Date.parse("2026-11-28T15:05:00Z");
 const MIN = 60_000;
@@ -21,8 +21,9 @@ let dir: string;
 let saved: Record<string, string | undefined>;
 let wakes: Array<{ id: string; thread: string; text: string }>;
 beforeEach(() => {
-  saved = Object.fromEntries(["HYGIENE_GATE_STATE", "HYGIENE_GATE_DISABLED_FILE", "HYGIENE_GATE_REMOTE", "PROXY_STATE_DIR", "PROXY_API_KEY"].map(k => [k, process.env[k]]));
+  saved = Object.fromEntries(["HYGIENE_GATE_STATE", "HYGIENE_GATE_DISABLED_FILE", "HYGIENE_GATE_REMOTE", "PROXY_STATE_DIR", "PROXY_API_KEY", "TODAY_DB_PATH"].map(k => [k, process.env[k]]));
   dir = mkdtempSync(join(tmpdir(), "settings-lock-test-"));
+  fakeTodayDb(dir);
   process.env.PROXY_STATE_DIR = dir;
   process.env.HYGIENE_GATE_STATE = join(dir, "gate.json");
   process.env.HYGIENE_GATE_DISABLED_FILE = join(dir, "disabled");
@@ -65,9 +66,9 @@ const status = () => http("/hygiene/api/v1/status", undefined, "phone", true, "G
 const lock = async () => (await status()).body.screen_time_lock;
 const wakeOff = { field: "bedtime_enabled", before: true, after: false };
 const ask = (id = "req-1", change: unknown = wakeOff, reason = "Flight lands at 02:00") => api("/screen-time/change", { id, reason, change });
-const decide = (approve = true, id = "req-1", meta: unknown = { threadId: BUBBLE }) =>
+const decide = (approve = true, id = "req-1", meta: unknown = { threadId: BUBBLE_ENGINE }) =>
   callHygieneTool(approve ? "screen_time_change_approve" : "screen_time_change_deny", { id, reason: "Travel" }, meta);
-const bubbleSet = (field: string, value: unknown, meta: unknown = { threadId: BUBBLE }) =>
+const bubbleSet = (field: string, value: unknown, meta: unknown = { threadId: BUBBLE_ENGINE }) =>
   callHygieneTool("screen_time_set", { field, value, reason: "Alex asked in chat" }, meta);
 
 const SALT = Buffer.from("0123456789abcdef0123456789abcdef");
@@ -312,12 +313,12 @@ test("Bubble resets the passcode's failure lockout; no other chat can, and the M
   await local("/hygiene/screen-time/passcode", passcodeBody());
   expect((await lock()).reset_generation).toBe(0);
   expect((await callHygieneTool("screen_time_passcode_reset", { reason: "typo storm" }, { threadId: OTHER_CHAT })).isError).toBe(true);
-  expect((await callHygieneTool("screen_time_passcode_reset", { reason: "" }, { threadId: BUBBLE })).isError).toBe(true);
+  expect((await callHygieneTool("screen_time_passcode_reset", { reason: "" }, { threadId: BUBBLE_ENGINE })).isError).toBe(true);
   expect((await local("/hygiene/screen-time/passcode/reset", { reason: "x", by: `chat:${OTHER_CHAT}` })).code).toBe(403);
   expect((await lock()).reset_generation).toBe(0);
-  expect((await callHygieneTool("screen_time_passcode_reset", { reason: "Alex mistyped offline" }, { threadId: BUBBLE })).isError).toBe(false);
+  expect((await callHygieneTool("screen_time_passcode_reset", { reason: "Alex mistyped offline" }, { threadId: BUBBLE_ENGINE })).isError).toBe(false);
   expect((await lock()).reset_generation).toBe(1);
-  const view = await callHygieneTool("screen_time_lock_status", {}, { threadId: BUBBLE });
+  const view = await callHygieneTool("screen_time_lock_status", {}, { threadId: BUBBLE_ENGINE });
   expect(view.isError).toBe(false);
   expect(view.text).toContain("generation 1");
   expect(view.text).toContain("reset 1");

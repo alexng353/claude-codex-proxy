@@ -4,9 +4,11 @@
  * reason sound. Served by the already registered `gym` server, so no Codex
  * config change is needed.
  *
- * Bedtime approval/denial is restricted to Bubble's stamped calling chat and
- * reaches separate local routes, never the Cairn API. Other tools cannot mint
- * a bypass or read its words. Status is rebuilt from an allowlist of fields.
+ * Bedtime approval/denial and the Screen Time settings tools are restricted to
+ * Bubble: the stamped engine must belong to Bubble's Today chat (hygiene-bubble.ts),
+ * checked here before any request and again by the local route, never the Cairn
+ * API. Other tools cannot mint a bypass or read its words. Status is rebuilt from
+ * an allowlist of fields.
  *
  * `by` is the calling chat: Codex stamps `_meta.threadId` on every tools/call,
  * over anything a model writes (the model controls only `arguments`). Codex
@@ -14,7 +16,7 @@
  * per-call stamp is the only identity there is. Without one, `by` says so.
  */
 import { summarizeScreenTime } from "./hygiene-screen-time";
-import { BEDTIME_OWNER } from "./hygiene-bedtime";
+import { bubbleRefusal } from "./hygiene-bubble";
 import { LOCK_FIELDS, describeLockLog } from "./hygiene-settings-lock";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
@@ -305,7 +307,8 @@ export async function callHygieneTool(name: string, args: Record<string, unknown
       }
       case "bedtime_unlock_approve":
       case "bedtime_unlock_deny": {
-        if (chat !== BEDTIME_OWNER) return done({ text: "only Bubble may decide a bedtime request", isError: true });
+        const refused = bubbleRefusal(by, "only Bubble may decide a bedtime request");
+        if (refused) return done({ text: refused.error, isError: true });
         if (typeof args.id !== "string" || !/^[A-Za-z0-9._:-]{1,80}$/.test(args.id) || !reason)
           return done({ text: "id and reason are required", isError: true });
         target = args.id;
@@ -318,7 +321,8 @@ export async function callHygieneTool(name: string, args: Record<string, unknown
       case "screen_time_set":
       case "screen_time_passcode_reset":
       case "screen_time_pause": {
-        if (chat !== BEDTIME_OWNER) return done({ text: "only Bubble may change Cairn's Screen Time settings", isError: true });
+        const refused = bubbleRefusal(by, "only Bubble may change Cairn's Screen Time settings");
+        if (refused) return done({ text: refused.error, isError: true });
         if (!reason) return done({ text: "a reason is required", isError: true });
         let route: Route;
         let body: Record<string, unknown>;

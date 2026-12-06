@@ -3,8 +3,9 @@ import { recordBypass, zoneAt, type GateState } from "./hygiene";
 import { dayKey } from "./zone";
 import { ensurePhrase, matchesPhrase, retire } from "./bypass-phrase";
 import { PAUSED_NOTE, locksPaused } from "./hygiene-pause";
+import { BUBBLE, bubbleRefusal } from "./hygiene-bubble";
 
-export const BEDTIME_OWNER = "0b7c3073-04a4-404f-87d1-50e7f6359ba1";
+export const BEDTIME_OWNER = BUBBLE;
 export const BEDTIME_MS = 15 * 60_000;
 const ID = /^[A-Za-z0-9._:-]{1,80}$/;
 export type BedtimeResult = { ok: false; statusCode: number; error: string } | {
@@ -73,7 +74,8 @@ export function bypassBedtime(state: GateState, phrase: unknown, now: number, wo
 }
 
 export function decideBedtime(state: GateState, input: { id?: unknown; reason?: unknown; by?: unknown }, approve: boolean, now: number): BedtimeResult {
-  if (input?.by !== `chat:${BEDTIME_OWNER}`) return fail(403, "only Bubble may decide a bedtime request");
+  const refused = bubbleRefusal(input?.by, "only Bubble may decide a bedtime request");
+  if (refused) return fail(refused.statusCode, refused.error);
   if (typeof input.id !== "string" || !ID.test(input.id) || typeof input.reason !== "string" || !input.reason.trim() || input.reason.trim().length > 1000)
     return fail(400, "id and a reason (1-1000 characters) are required");
   const entry = state.bedtime?.requests.find(r => r.id === input.id);
@@ -86,7 +88,7 @@ export function decideBedtime(state: GateState, input: { id?: unknown; reason?: 
   if (Date.parse(entry.at) + BEDTIME_MS <= now) return fail(409, "bedtime request expired; send a new request");
   entry.status = decision;
   entry.decidedAt = new Date(now).toISOString();
-  entry.decidedBy = input.by;
+  entry.decidedBy = input.by as string;
   entry.decisionReason = input.reason.trim();
   if (approve) {
     const debtId = chargeBedtime(state, now, now + BEDTIME_MS, now);

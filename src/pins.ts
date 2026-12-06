@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import {
   chmodSync,
@@ -16,7 +15,6 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { baseConfigDir, isUnavailable, listAccounts, type Account } from "./accounts";
 import { threadsInFlight } from "./claude";
@@ -30,6 +28,7 @@ import {
   type PinWrite,
 } from "./sessions";
 import { sharedThreadsInFlight } from "./in-flight";
+import { ownerIn, readTodayThreads, todayDbPath, type TodayRow } from "./today-threads";
 import { openUsageDb, usagePendingThreads } from "./usage";
 
 /**
@@ -157,44 +156,20 @@ export function refuseNonlocal(request: Request, url: URL, peer: string | undefi
 
 // --- Reading ----------------------------------------------------------------
 
-function todayDbPath(): string {
-  return process.env.TODAY_DB_PATH ?? join(homedir(), ".local/state/today/daemon.sqlite");
-}
-
-type TodayRow = { engine: string; thread_id: string; title: string; archived: number };
-
 /** Today's engine-thread -> chat map, read-only; empty when Today is absent or unreadable. */
 function todayThreads(): Map<string, TodayRow> {
-  const path = todayDbPath();
-  const map = new Map<string, TodayRow>();
-  if (!existsSync(path)) return map;
-  let db: Database | undefined;
+  if (!existsSync(todayDbPath())) return new Map();
   try {
-    db = new Database(path, { readonly: true });
-    // Later rows win in the map: bindings oldest first, then each thread's own
-    // current engine id, which beats any binding.
-    const rows = db.query(
-      `SELECT engine, thread_id, title, archived FROM (
-         SELECT b.engine_thread_id AS engine, t.thread_id, t.title, t.archived, 0 AS precedence, b.bound_at_ms AS at
-           FROM engine_bindings b JOIN threads t ON t.thread_id = b.thread_id
-         UNION ALL
-         SELECT engine_thread_id, thread_id, title, archived, 1, updated_at_ms FROM threads
-           WHERE engine_thread_id IS NOT NULL)
-       ORDER BY precedence, at`,
-    ).all() as TodayRow[];
-    for (const row of rows) map.set(row.engine, row);
+    return readTodayThreads();
   } catch (cause) {
     console.error("Pins: Today database unreadable:", (cause as Error).message);
-  } finally {
-    db?.close();
+    return new Map();
   }
-  return map;
 }
 
 /** Current trusted Today ownership, including persisted engine replacements. */
 export function todayThreadOwner(engineId: string): string | null {
-  const row = todayThreads().get(engineId);
-  return row && !row.archived ? row.thread_id : null;
+  return ownerIn(todayThreads(), engineId);
 }
 
 type LastTurn = { ts: number; account: string | null };

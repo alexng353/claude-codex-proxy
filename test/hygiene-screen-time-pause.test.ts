@@ -13,8 +13,8 @@ import { setAuthenticator } from "../src/hygiene-api";
 import { emptyState } from "../src/hygiene";
 import { flushWakes, loadState, resetGateCache, setGateDeps } from "../src/hygiene-gate";
 import { callHygieneTool, setHygieneFetcher, ROUTES, HYGIENE_TOOL_NAMES } from "../src/hygiene-mcp";
+import { BUBBLE_ENGINE, fakeTodayDb } from "./today-db";
 
-const BUBBLE = "0b7c3073-04a4-404f-87d1-50e7f6359ba1";
 const OTHER_CHAT = "01a22444-f531-7490-b7bd-978a7062e4c0";
 // 09:05 Vancouver: with the gate started a day earlier, the morning photos lock it.
 const START = Date.parse("2026-11-24T17:05:00Z");
@@ -25,8 +25,9 @@ let dir: string;
 let saved: Record<string, string | undefined>;
 let wakes: Array<{ id: string; thread: string; text: string }>;
 beforeEach(() => {
-  saved = Object.fromEntries(["HYGIENE_GATE_STATE", "HYGIENE_GATE_DISABLED_FILE", "HYGIENE_GATE_REMOTE", "PROXY_STATE_DIR", "PROXY_API_KEY"].map(k => [k, process.env[k]]));
+  saved = Object.fromEntries(["HYGIENE_GATE_STATE", "HYGIENE_GATE_DISABLED_FILE", "HYGIENE_GATE_REMOTE", "PROXY_STATE_DIR", "PROXY_API_KEY", "TODAY_DB_PATH"].map(k => [k, process.env[k]]));
   dir = mkdtempSync(join(tmpdir(), "screen-time-pause-test-"));
+  fakeTodayDb(dir);
   process.env.PROXY_STATE_DIR = dir;
   process.env.HYGIENE_GATE_STATE = join(dir, "gate.json");
   process.env.HYGIENE_GATE_DISABLED_FILE = join(dir, "disabled");
@@ -63,10 +64,10 @@ async function http(path: string, body?: unknown, token = "phone", forwarded = t
 const api = (path: string, body?: unknown) => http(`/hygiene/api/v1${path}`, body);
 const local = (path: string, body?: unknown) => http(path, body, "local-test-key", false);
 const status = async () => (await http("/hygiene/api/v1/status", undefined, "phone", true, "GET")).body;
-const pause = (paused: boolean, meta: unknown = { threadId: BUBBLE }, reason = "Alex: too much change at once") =>
+const pause = (paused: boolean, meta: unknown = { threadId: BUBBLE_ENGINE }, reason = "Alex: too much change at once") =>
   callHygieneTool("screen_time_pause", { paused, reason }, meta);
 const bubbleSet = (field: string, value: unknown) =>
-  callHygieneTool("screen_time_set", { field, value, reason: "Alex asked in chat" }, { threadId: BUBBLE });
+  callHygieneTool("screen_time_set", { field, value, reason: "Alex asked in chat" }, { threadId: BUBBLE_ENGINE });
 const nothingCounted = () => {
   const s = loadState();
   expect(s.bypass.count).toBe(0);
@@ -78,10 +79,10 @@ test("only Bubble pauses and lifts the locks, with a reason; the pause is saved 
   expect(HYGIENE_TOOL_NAMES).toContain("screen_time_pause");
   expect((await pause(true, { threadId: OTHER_CHAT })).isError).toBe(true);
   expect((await pause(true, null)).isError).toBe(true);
-  expect((await pause(true, { threadId: BUBBLE }, " ")).isError).toBe(true);
+  expect((await pause(true, { threadId: BUBBLE_ENGINE }, " ")).isError).toBe(true);
   expect((await local("/hygiene/screen-time/pause", { paused: true, reason: "x", by: `chat:${OTHER_CHAT}` })).code).toBe(403);
-  expect((await http("/hygiene/screen-time/pause", { paused: true, reason: "x", by: `chat:${BUBBLE}` }, "local-test-key", true)).code).toBe(403);
-  expect((await local("/hygiene/screen-time/pause", { paused: "yes", reason: "x", by: `chat:${BUBBLE}` })).code).toBe(400);
+  expect((await http("/hygiene/screen-time/pause", { paused: true, reason: "x", by: `chat:${BUBBLE_ENGINE}` }, "local-test-key", true)).code).toBe(403);
+  expect((await local("/hygiene/screen-time/pause", { paused: "yes", reason: "x", by: `chat:${BUBBLE_ENGINE}` })).code).toBe(400);
   expect(loadState().screenTimePause).toBeUndefined();
 
   const on = await pause(true);
@@ -89,26 +90,26 @@ test("only Bubble pauses and lifts the locks, with a reason; the pause is saved 
   expect(on.text).toContain("paused");
   resetGateCache();
   expect(loadState().screenTimePause).toMatchObject({
-    paused: true, at: iso(START), by: `chat:${BUBBLE}`, reason: "Alex: too much change at once",
-    history: [{ paused: true, at: iso(START), by: `chat:${BUBBLE}`, reason: "Alex: too much change at once" }],
+    paused: true, at: iso(START), by: `chat:${BUBBLE_ENGINE}`, reason: "Alex: too much change at once",
+    history: [{ paused: true, at: iso(START), by: `chat:${BUBBLE_ENGINE}`, reason: "Alex: too much change at once" }],
   });
   // Repeating it changes nothing.
   clock += MIN;
   expect((await pause(true)).isError).toBe(false);
   expect(loadState().screenTimePause!.history).toHaveLength(1);
   expect(loadState().screenTimePause!.at).toBe(iso(START));
-  const view = await callHygieneTool("screen_time_lock_status", {}, { threadId: BUBBLE });
+  const view = await callHygieneTool("screen_time_lock_status", {}, { threadId: BUBBLE_ENGINE });
   expect(view.text).toContain(`Locks paused since ${iso(START)}`);
   expect(view.text).toContain("too much change at once");
   const log = readFileSync(join(dir, "hygiene-mcp.jsonl"), "utf8");
   expect(log).toContain("screen_time_pause");
 
   clock += MIN;
-  const off = await pause(false, { threadId: BUBBLE }, "Alex wants bedtime back");
+  const off = await pause(false, { threadId: BUBBLE_ENGINE }, "Alex wants bedtime back");
   expect(off.isError).toBe(false);
   expect(loadState().screenTimePause).toMatchObject({ paused: false, at: iso(clock), reason: "Alex wants bedtime back" });
   expect(loadState().screenTimePause!.history.map(h => h.paused)).toEqual([true, false]);
-  expect((await callHygieneTool("screen_time_lock_status", {}, { threadId: BUBBLE })).text).toContain("Locks not paused");
+  expect((await callHygieneTool("screen_time_lock_status", {}, { threadId: BUBBLE_ENGINE })).text).toContain("Locks not paused");
   await flushWakes();
   expect(wakes).toEqual([]);
 });
@@ -134,7 +135,7 @@ test("while paused no bedtime path counts a bypass or makes a debt, and each say
   expect((await api("/bedtime/request", { id: "req-1", reason: "taxi" })).code).toBe(200);
   await flushWakes();
   expect(wakes.at(-1)!.text).toContain("paused");
-  const approve = await callHygieneTool("bedtime_unlock_approve", { id: "req-1", reason: "ok" }, { threadId: BUBBLE });
+  const approve = await callHygieneTool("bedtime_unlock_approve", { id: "req-1", reason: "ok" }, { threadId: BUBBLE_ENGINE });
   expect(approve.isError).toBe(false);
   expect(approve.text).toContain("paused");
   expect(loadState().bedtime!.requests[0]).toMatchObject({ status: "approved", unlockUntil: iso(clock + 15 * MIN) });
@@ -271,7 +272,7 @@ test("while paused Bubble cannot turn a lock back on, by its own change or an ap
     expect(r.isError).toBe(true);
     expect(r.text).toContain("paused");
   }
-  expect((await local("/hygiene/screen-time/set", { field: "gate_enabled", value: true, reason: "x", by: `chat:${BUBBLE}` })).code).toBe(409);
+  expect((await local("/hygiene/screen-time/set", { field: "gate_enabled", value: true, reason: "x", by: `chat:${BUBBLE_ENGINE}` })).code).toBe(409);
   // Turning off, the wake time and app picks still work.
   expect((await bubbleSet("adult_filter_enabled", false)).isError).toBe(false);
   expect((await bubbleSet("wake_minute", 480)).isError).toBe(false);
@@ -282,16 +283,16 @@ test("while paused Bubble cannot turn a lock back on, by its own change or an ap
     expect((await api("/screen-time/change", { id, reason: "I want it back", change: { field: "gate_enabled", before: false, after: true } })).code).toBe(200);
   await flushWakes();
   expect(wakes.at(-1)!.text).toContain("paused");
-  const approve = await callHygieneTool("screen_time_change_approve", { id: "on-1", reason: "ok" }, { threadId: BUBBLE });
+  const approve = await callHygieneTool("screen_time_change_approve", { id: "on-1", reason: "ok" }, { threadId: BUBBLE_ENGINE });
   expect(approve.isError).toBe(true);
   expect(approve.text).toContain("paused");
   expect(loadState().settingsLock!.requests.find(r => r.id === "on-1")!.status).toBe("pending");
-  expect((await callHygieneTool("screen_time_change_deny", { id: "on-2", reason: "paused" }, { threadId: BUBBLE })).isError).toBe(false);
+  expect((await callHygieneTool("screen_time_change_deny", { id: "on-2", reason: "paused" }, { threadId: BUBBLE_ENGINE })).isError).toBe(false);
   expect((await api("/screen-time/change", { id: "off-1", reason: "off", change: { field: "bedtime_enabled", before: true, after: false } })).code).toBe(200);
-  expect((await callHygieneTool("screen_time_change_approve", { id: "off-1", reason: "ok" }, { threadId: BUBBLE })).isError).toBe(false);
+  expect((await callHygieneTool("screen_time_change_approve", { id: "off-1", reason: "ok" }, { threadId: BUBBLE_ENGINE })).isError).toBe(false);
 
   await pause(false);
-  expect((await callHygieneTool("screen_time_change_approve", { id: "on-1", reason: "ok" }, { threadId: BUBBLE })).isError).toBe(false);
+  expect((await callHygieneTool("screen_time_change_approve", { id: "on-1", reason: "ok" }, { threadId: BUBBLE_ENGINE })).isError).toBe(false);
   expect((await bubbleSet("bedtime_enabled", true)).isError).toBe(false);
   expect((await status()).screen_time_lock.changes.map((c: any) => c.field).sort()).toEqual(["adult_filter_enabled", "bedtime_enabled", "gate_enabled", "late_apps", "wake_minute"]);
 });

@@ -16,6 +16,7 @@
  */
 import type { GateState } from "./hygiene";
 import { BEDTIME_MS, BEDTIME_OWNER } from "./hygiene-bedtime";
+import { bubbleRefusal } from "./hygiene-bubble";
 import { describePause, locksPaused, pauseRefusal, setPause } from "./hygiene-pause";
 import { createHash, randomUUID } from "node:crypto";
 
@@ -190,10 +191,15 @@ export function requestChange(state: GateState, input: unknown, by: string, now:
   return { ok: true, id: entry.id, status, duplicate, message: status === "pending" ? "Request sent to Bubble. Waiting for permission." : `Request ${status}.` };
 }
 
-const bubbleOnly = (by: unknown) => by === `chat:${LOCK_OWNER}`;
+/** The refusal when the caller is not Bubble (a body that is no object included), else null. */
+const notBubble = (input: unknown, refusal: string): LockResult | null => {
+  const refused = bubbleRefusal(isObject(input) ? input.by : undefined, refusal);
+  return refused && fail(refused.statusCode, refused.error);
+};
 
 export function decideChange(state: GateState, input: unknown, approve: boolean, now: number): LockResult {
-  if (!isObject(input) || !bubbleOnly(input.by)) return fail(403, "only Bubble may decide a Screen Time settings request");
+  const refused = notBubble(input, "only Bubble may decide a Screen Time settings request");
+  if (refused || !isObject(input)) return refused ?? fail(400, "body must be an object");
   const reason = reasonOf(input.reason);
   if (typeof input.id !== "string" || !ID.test(input.id) || !reason) return fail(400, "id and a reason (1-1000 characters) are required");
   const entry = state.settingsLock?.requests.find(r => r.id === input.id && r.source === "request");
@@ -221,7 +227,8 @@ export function decideChange(state: GateState, input: unknown, approve: boolean,
 }
 
 export function bubbleSet(state: GateState, input: unknown, now: number): LockResult {
-  if (!isObject(input) || !bubbleOnly(input.by)) return fail(403, "only Bubble may change Screen Time settings");
+  const refused = notBubble(input, "only Bubble may change Screen Time settings");
+  if (refused || !isObject(input)) return refused ?? fail(400, "body must be an object");
   const reason = reasonOf(input.reason);
   if (!reason) return fail(400, "a reason (1-1000 characters) is required");
   const change = parseChange({ field: input.field, before: null, after: input.value }, "bubble");
@@ -243,7 +250,8 @@ export function bubbleSet(state: GateState, input: unknown, now: number): LockRe
  * not applied yet, so nothing re-arms after it; the phone's switches are left as they are.
  */
 export function pauseLocks(state: GateState, input: unknown, now: number): LockResult {
-  if (!isObject(input) || !bubbleOnly(input.by)) return fail(403, "only Bubble may pause the Screen Time locks");
+  const refused = notBubble(input, "only Bubble may pause the Screen Time locks");
+  if (refused || !isObject(input)) return refused ?? fail(400, "body must be an object");
   if (!onlyKeys(input, ["paused", "reason", "by"]) || typeof input.paused !== "boolean") return fail(400, "body must be {paused: true|false, reason, by}");
   const reason = reasonOf(input.reason);
   if (!reason) return fail(400, "a reason (1-1000 characters) is required");
@@ -344,7 +352,8 @@ export function setPasscode(state: GateState, input: unknown, by: string, now: n
 }
 
 export function resetPasscode(state: GateState, input: unknown, now: number): LockResult {
-  if (!isObject(input) || !bubbleOnly(input.by)) return fail(403, "only Bubble may reset the passcode lockout");
+  const refused = notBubble(input, "only Bubble may reset the passcode lockout");
+  if (refused || !isObject(input)) return refused ?? fail(400, "body must be an object");
   const reason = reasonOf(input.reason);
   if (!reason) return fail(400, "a reason (1-1000 characters) is required");
   const s = lockState(state);

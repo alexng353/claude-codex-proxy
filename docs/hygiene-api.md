@@ -350,11 +350,28 @@ Use a new id for a new request. Status is `pending`, `approved`, `denied`, or
 `expired`. A pending request expires after 15 minutes; a later approval is refused.
 
 Bubble's `gym` MCP server supplies `bedtime_unlock_approve` and
-`bedtime_unlock_deny`, each taking `{id, reason}`. Only Bubble's Codex-stamped
-calling chat may use them. They use local administrative proxy routes, protected
+`bedtime_unlock_deny`, each taking `{id, reason}`. Only Bubble may use them (see
+"Who is Bubble" below). They use local administrative proxy routes, protected
 by the existing proxy API key when configured; these routes are not exposed by
 Tailscale Serve or the Cairn API. As with the rest of the gate, local shell and
 proxy administrator access are trusted, not a sandbox against other local agents.
+
+#### Who is Bubble
+
+Codex stamps each MCP call's `_meta.threadId` with the calling chat's engine
+(Codex) thread id, and the tools send it on as `by: "chat:<engine>"`. Today
+replaces Bubble's engine whenever it refreshes Bubble's memory, so the tool and
+then the route resolve the engine through Today's database (`engine_bindings` and
+`threads`, `TODAY_DB_PATH`) and pass it only when it belongs to Bubble's Today
+thread `0b7c3073-04a4-404f-87d1-50e7f6359ba1`, which is not archived
+(`src/hygiene-bubble.ts`). Records keep `chat:<engine>`. A literal
+`chat:<Bubble's Today id>` is not an engine and is refused (`403`), as are an
+unbound engine, another chat's or an archived chat's engine, and a malformed or
+missing stamp. When Today's database can't be read the call is refused and says
+so (`503` at the route). Bubble runs on Forge; on another machine no engine
+resolves to Bubble, so these tools refuse there. This covers the bedtime
+decisions, `screen_time_change_approve|deny`, `screen_time_set`,
+`screen_time_passcode_reset` and `screen_time_pause`.
 
 Approval opens 15 minutes from the decision and records an open bypass debt with
 item label `bedtime`, plus the decision's reason and caller. Denial opens nothing.
@@ -536,7 +553,7 @@ lets Alex open that picker once. A change to the same value is `400`. At most
 20 requests can wait at once (`429`).
 
 Bubble decides with `screen_time_change_approve` or `screen_time_change_deny`
-`{id, reason}`. Only Bubble's Codex-stamped chat can use them, through the local
+`{id, reason}`. Only Bubble can use them ("Who is Bubble" above), through the local
 routes `POST /hygiene/screen-time/change/approve|deny`. Those routes refuse any
 `by` other than Bubble. An approval is valid for 15 minutes from the decision. A
 repeated decision is idempotent; a reversed one is `409`. A newer approval for

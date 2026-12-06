@@ -7,8 +7,8 @@ import { setAuthenticator } from "../src/hygiene-api";
 import { emptyState, noteText } from "../src/hygiene";
 import { flushWakes, gateStatus, loadState, resetGateCache, setGateDeps, shieldSignature } from "../src/hygiene-gate";
 import { callHygieneTool, setHygieneFetcher, ROUTES } from "../src/hygiene-mcp";
+import { BUBBLE, BUBBLE_ENGINE, fakeTodayDb } from "./today-db";
 
-const BUBBLE = "0b7c3073-04a4-404f-87d1-50e7f6359ba1";
 const START = Date.parse("2026-11-24T17:05:00Z");
 const MIN = 60_000;
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -17,8 +17,9 @@ let dir: string;
 let saved: Record<string, string | undefined>;
 let wakes: Array<{ id: string; thread: string; text: string }>;
 beforeEach(() => {
-  saved = Object.fromEntries(["HYGIENE_GATE_STATE", "HYGIENE_GATE_DISABLED_FILE", "HYGIENE_GATE_REMOTE", "PROXY_STATE_DIR", "PROXY_API_KEY"].map(k => [k, process.env[k]]));
+  saved = Object.fromEntries(["HYGIENE_GATE_STATE", "HYGIENE_GATE_DISABLED_FILE", "HYGIENE_GATE_REMOTE", "PROXY_STATE_DIR", "PROXY_API_KEY", "TODAY_DB_PATH"].map(k => [k, process.env[k]]));
   dir = mkdtempSync(join(tmpdir(), "bedtime-test-"));
+  fakeTodayDb(dir);
   process.env.PROXY_STATE_DIR = dir;
   process.env.HYGIENE_GATE_STATE = join(dir, "gate.json");
   process.env.HYGIENE_GATE_DISABLED_FILE = join(dir, "disabled");
@@ -54,7 +55,7 @@ async function http(path: string, body?: unknown, token = "phone", forwarded = t
 }
 const api = (path: string, body?: unknown, token = "phone") => http(`/hygiene/api/v1${path}`, body, token);
 const request = (id = "request-1", reason = "I need to call a taxi") => api("/bedtime/request", { id, reason });
-const decide = (approve = true, id = "request-1", meta: unknown = { threadId: BUBBLE }) => callHygieneTool(approve ? "bedtime_unlock_approve" : "bedtime_unlock_deny", { id, reason: "Travel emergency" }, meta);
+const decide = (approve = true, id = "request-1", meta: unknown = { threadId: BUBBLE_ENGINE }) => callHygieneTool(approve ? "bedtime_unlock_approve" : "bedtime_unlock_deny", { id, reason: "Travel emergency" }, meta);
 const status = () => http("/hygiene/api/v1/status", undefined, "phone", true, "GET");
 const tap = (at = clock, minutes = 15) => api("/bypass", { source: "cairn-bedtime", at: iso(at), minutes });
 
@@ -148,13 +149,13 @@ test("denial, missing request and stale request grant nothing", async () => {
 test("Cairn cannot approve; only Bubble's stamped MCP identity may decide", async () => {
   await request();
   for (const meta of [undefined, null, { threadId: "another-chat" }]) {
-    const r = await callHygieneTool("bedtime_unlock_approve", { id: "request-1", reason: "x", by: `chat:${BUBBLE}`, threadId: BUBBLE }, meta);
+    const r = await callHygieneTool("bedtime_unlock_approve", { id: "request-1", reason: "x", by: `chat:${BUBBLE_ENGINE}`, threadId: BUBBLE_ENGINE }, meta);
     expect(r.isError).toBe(true);
   }
   for (const action of ["approve", "deny"]) {
-    expect((await api(`/bedtime/${action}`, { id: "request-1", by: `chat:${BUBBLE}` })).code).toBe(404);
-    expect((await http(`/hygiene/bedtime/${action}`, { id: "request-1", by: `chat:${BUBBLE}` })).code).toBe(403);
-    expect((await http(`/hygiene/bedtime/${action}`, { id: "request-1", by: `chat:${BUBBLE}` }, "phone", false)).code).toBe(401);
+    expect((await api(`/bedtime/${action}`, { id: "request-1", by: `chat:${BUBBLE_ENGINE}` })).code).toBe(404);
+    expect((await http(`/hygiene/bedtime/${action}`, { id: "request-1", by: `chat:${BUBBLE_ENGINE}` })).code).toBe(403);
+    expect((await http(`/hygiene/bedtime/${action}`, { id: "request-1", by: `chat:${BUBBLE_ENGINE}` }, "phone", false)).code).toBe(401);
     expect((await http(`/hygiene/bedtime/${action}`, { id: "request-1", reason: "x", by: "chat:other" }, "local-test-key", false)).code).toBe(403);
   }
   expect((await status()).body).not.toHaveProperty("bedtime_unlock_until");
@@ -289,7 +290,7 @@ test("non-Bubble MCP callers never reach even a permissive local proxy", async (
   setHygieneFetcher(async () => { calls++; return { status: 200, body: { ok: true } }; });
   for (const meta of [undefined, { threadId: "other-chat" }]) {
     for (const name of ["bedtime_unlock_approve", "bedtime_unlock_deny"])
-      expect((await callHygieneTool(name, { id: "request-1", reason: "x", by: `chat:${BUBBLE}` }, meta)).isError).toBe(true);
+      expect((await callHygieneTool(name, { id: "request-1", reason: "x", by: `chat:${BUBBLE_ENGINE}` }, meta)).isError).toBe(true);
   }
   expect(calls).toBe(0);
 });
@@ -298,8 +299,8 @@ test("decision routes refuse forwarded proxy credentials and malformed administr
   await request();
   for (const action of ["approve", "deny"]) {
     const path = `/hygiene/bedtime/${action}`;
-    expect((await http(path, { id: "request-1", by: `chat:${BUBBLE}`, reason: "x" }, "local-test-key", true)).code).toBe(403);
-    for (const body of [null, [], { id: "request-1", by: `chat:${BUBBLE}`, reason: " " }, { id: "bad/id", by: `chat:${BUBBLE}`, reason: "x" }])
+    expect((await http(path, { id: "request-1", by: `chat:${BUBBLE_ENGINE}`, reason: "x" }, "local-test-key", true)).code).toBe(403);
+    for (const body of [null, [], { id: "request-1", by: `chat:${BUBBLE_ENGINE}`, reason: " " }, { id: "bad/id", by: `chat:${BUBBLE_ENGINE}`, reason: "x" }])
       expect((await http(path, body, "local-test-key", false)).code).toBe(400);
   }
   expect(loadState().bypass.count).toBe(0);
