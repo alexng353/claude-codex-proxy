@@ -368,7 +368,9 @@ export function isAuthError(status: unknown, text: string | undefined): boolean 
  * Whether the auto order may promote this account: read on every pick, with no
  * cache, so a sign-out counts at once (review G-H2). A setup token must be
  * present; a login file must hold an access or refresh token, not only OAuth
- * metadata. Stricter than credentialStatus, and used only here.
+ * metadata, and an empty refresh token fails it as it fails the credential
+ * reader (auth-health readCredentials). Stricter than credentialStatus, and
+ * used only here.
  */
 function loginUsable(account: Account): boolean {
   const token = accountToken(account);
@@ -376,6 +378,7 @@ function loginUsable(account: Account): boolean {
   try {
     const oauth = JSON.parse(readFileSync(join(account.dir, ".credentials.json"), "utf8"))?.claudeAiOauth;
     return !!oauth && typeof oauth === "object" && !Array.isArray(oauth)
+      && oauth.refreshToken !== ""
       && [oauth.accessToken, oauth.refreshToken].some((value) => typeof value === "string" && value.length > 0);
   } catch {
     return false;
@@ -453,13 +456,21 @@ export function observeRateLimit(account: Account, info: RateLimitInfo, at = Dat
   if (!mine || mine.at <= at) {
     // A report without a usable weekly reading (no seven_day, or one with no
     // utilization) keeps the last known one and its age; one past its reset
-    // still reads as 0 (weeklyRange) and is dropped for caps (seenInfo).
+    // still reads as 0 (weeklyRange) and is dropped for caps (seenInfo). A
+    // reset time it brings updates the same window (no reset known, or one
+    // still ahead), so the last-day cap sees it; it never pairs a new window's
+    // reset with the old window's percentage.
     const usable = (window: UsageWindow | undefined) =>
       typeof window?.utilization === "number" && Number.isFinite(window.utilization);
     const previous = mine?.info.unifiedWindows?.seven_day;
-    const keep = !usable(info.unifiedWindows?.seven_day) && usable(previous);
+    const incoming = info.unifiedWindows?.seven_day;
+    const keep = !usable(incoming) && usable(previous);
+    let weekly = previous;
+    if (keep && typeof incoming?.resetsAt === "number" && Number.isFinite(incoming.resetsAt)
+      && !(previous!.resetsAt && previous!.resetsAt * 1000 <= Date.now()))
+      weekly = { ...previous, resetsAt: incoming.resetsAt };
     lastInfo.set(account.name, keep
-      ? { info: { ...info, unifiedWindows: { ...info.unifiedWindows, seven_day: previous } }, at, weeklyAt: mine!.weeklyAt ?? mine!.at }
+      ? { info: { ...info, unifiedWindows: { ...info.unifiedWindows, seven_day: weekly } }, at, weeklyAt: mine!.weeklyAt ?? mine!.at }
       : { info, at });
     saveUsage();
   }
