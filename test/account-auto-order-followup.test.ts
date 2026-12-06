@@ -3,7 +3,7 @@ import { rmSync } from "node:fs";
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { listAccounts, observeRateLimit, pickAccount, resetAccountState, weeklyRange } from "../src/accounts";
+import { effectiveWeeklyCap, isUnavailable, listAccounts, observeRateLimit, pickAccount, resetAccountState, weeklyRange } from "../src/accounts";
 import { decideLead, MIN_DWELL_MS, orderNotices, USAGE_FRESH_MS, type OrderState, type Part } from "../src/account-order";
 
 // q proxy-account-auto-order-followup: review round 2 (G-H2 and three Mediums).
@@ -46,9 +46,11 @@ test("a sign-out takes effect on the very next pick", async () => {
   const directory = await setup();
   observeRateLimit(account("work"), week(0.95));
   observeRateLimit(account("default"), week(0.17));
-  expect(pickAccount()?.name).toBe("default");
+  // S-L1: one explicit now, so a slow runner can't let a 5 s cache expire between picks.
+  const now = Date.now();
+  expect(pickAccount(now)?.name).toBe("default");
   rmSync(join(directory, "base", ".credentials.json"));
-  expect(pickAccount()?.name).toBe("work");
+  expect(pickAccount(now)?.name).toBe("work");
 });
 
 test("a credential file with only OAuth metadata is not promoted", async () => {
@@ -57,6 +59,22 @@ test("a credential file with only OAuth metadata is not promoted", async () => {
   observeRateLimit(account("default"), week(0.17));
   expect(pickAccount()?.name).toBe("work");
   expect(orderNotices()).toEqual([]);
+});
+
+// S-H1: what the credential reader calls failed (refreshToken "") is never promoted.
+test("an expired access token with an empty refresh token is not promoted", async () => {
+  await setup(JSON.stringify({ claudeAiOauth: { accessToken: "expired", refreshToken: "", expiresAt: Date.now() - 3_600_000 } }));
+  observeRateLimit(account("work"), week(0.95));
+  observeRateLimit(account("default"), week(0.17));
+  expect(pickAccount()?.name).toBe("work");
+  expect(orderNotices()).toEqual([]);
+});
+
+test("a login file with only a refresh token is still promoted", async () => {
+  await setup(JSON.stringify({ claudeAiOauth: { refreshToken: "r" } }));
+  observeRateLimit(account("work"), week(0.95));
+  observeRateLimit(account("default"), week(0.17));
+  expect(pickAccount()?.name).toBe("default");
 });
 
 // 2. The 'available' hand-back waits out the dwell like any other move.
@@ -87,6 +105,31 @@ test("a seven_day entry with no utilization never replaces a full reading", asyn
   observeRateLimit(account("work"), week(0.95), now - 1000);
   observeRateLimit(account("work"), { status: "allowed", unifiedWindows: { seven_day: { resetsAt: now / 1000 + 86_400 } } } as any, now);
   expect(weeklyRange("work", now)).toEqual({ min: 95, max: 95, hasReading: true });
+});
+
+// S-M1: a reset-only report for the same window still informs the cap.
+test("a reset time without utilization updates the same window, so the last-day cap applies", async () => {
+  await setup();
+  process.env.CLAUDE_ACCOUNT_WEEKLY_CAP = "default=80";
+  process.env.CLAUDE_ACCOUNT_WEEKLY_CAP_LAST_DAY = "default=95";
+  const now = Date.now();
+  // A probe reading with no reset time, then a stream event with only the reset.
+  observeRateLimit(account("default"), { status: "allowed", unifiedWindows: { seven_day: { utilization: 0.85 } } }, now - 1000);
+  expect(effectiveWeeklyCap("default", now)).toBe(80);
+  observeRateLimit(account("default"), { status: "allowed", unifiedWindows: { seven_day: { resetsAt: now / 1000 + 7200 } } } as any, now);
+  expect(effectiveWeeklyCap("default", now)).toBe(95);
+  expect(isUnavailable(account("default"), now)).toBe(false);
+  expect(weeklyRange("default", now)).toEqual({ min: 85, max: 85, hasReading: true });
+  observeRateLimit(account("work"), week(0.97), now);
+  expect(pickAccount(now)?.name).toBe("default");
+});
+
+test("a new window's reset time never pairs with the old window's percentage", async () => {
+  await setup();
+  const now = Date.now();
+  observeRateLimit(account("work"), week(0.9, now / 1000 - 60), now - 1000);
+  observeRateLimit(account("work"), { status: "allowed", unifiedWindows: { seven_day: { resetsAt: now / 1000 + 7 * 86_400 } } } as any, now);
+  expect(weeklyRange("work", now)).toEqual({ min: 0, max: 0, hasReading: true });
 });
 
 // 4. Test gaps from review round 2.
