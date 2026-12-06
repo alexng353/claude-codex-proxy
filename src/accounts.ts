@@ -156,6 +156,12 @@ export function baseConfigDir(): string {
   return process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
 }
 
+/** Red-commit shim over weeklyPercent (replaced in the fix). */
+export function weeklyRange(name: string, now = Date.now()) {
+  const u = weeklyPercent(name, now);
+  return u === undefined ? { min: 0, max: 100, hasReading: false } : { min: u, max: u, hasReading: true };
+}
+
 export function accountsDir(): string {
   return join(stateDir(), "accounts");
 }

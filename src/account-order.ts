@@ -52,10 +52,16 @@ const MAX_NOTICES = 20;
 /** An account that can take a turn now, in base order; weeklyPercent undefined = unknown or stale. */
 export type Candidate = { name: string; weeklyPercent?: number };
 /** `lead` is the account that went first after the last flip; `base` the base account then. */
-export type OrderState = { lead?: string; since?: number; base?: string };
+export type OrderState = { lead?: string; since?: number; base?: string; reason?: string; from?: string };
 export type FlipReason = "threshold" | "lower" | "unknown" | "unavailable";
 export type Flip = { from: string; to: string; reason: FlipReason };
 export type Decision = { lead: string; flip?: Flip };
+/** Red-commit shim: the round-2 test API over the round-1 rule (replaced in the fix). */
+export const HIGH_MARGIN_POINTS = HYSTERESIS_POINTS;
+export type Part = { name: string; canLead: boolean; min: number; max: number; hasReading: boolean };
+export function decideLead(parts: Part[], state: OrderState, now: number, threshold = AUTO_ORDER_AT): Decision {
+  return decideLeadR1(parts.map((p) => ({ name: p.name, weeklyPercent: p.hasReading && p.min === p.max ? p.min : undefined })), state, now, threshold);
+}
 export type OrderNotice = { id: string; at: number; text: string };
 type Saved = OrderState & { notices?: OrderNotice[] };
 
@@ -93,7 +99,7 @@ function preferred(candidates: Candidate[], current: Candidate, threshold: numbe
  * The account that leads now, and the flip when it differs from the last lead.
  * `candidates` is non-empty, in base order, and holds only available accounts.
  */
-export function decideLead(
+export function decideLeadR1(
   candidates: Candidate[],
   state: OrderState,
   now: number,
@@ -195,14 +201,14 @@ export function chooseLead(candidates: Candidate[], now: number, threshold: numb
     // An edit to CLAUDE_ACCOUNT_ORDER (by Alex or Bubble) starts over from the new base.
     return state.base !== undefined && state.base !== baseName ? {} : state;
   };
-  const first = decideLead(candidates, current(), now, threshold);
+  const first = decideLeadR1(candidates, current(), now, threshold);
   const saved0 = readOrderState();
   // Nothing to record: no flip, and no lead saved against an older base order.
   if (!first.flip && (saved0.lead === undefined || saved0.base === baseName)) return first.lead;
   try {
     return withLock(`${orderFile()}.lock`, () => {
       cache = undefined;
-      const decision = decideLead(candidates, current(), now, threshold);
+      const decision = decideLeadR1(candidates, current(), now, threshold);
       const saved = readSaved();
       if (!decision.flip) {
         // The base order was edited: start over from it, quietly (a person chose it).

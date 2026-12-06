@@ -14,15 +14,20 @@ function setEnv(key: string, value: string) {
   if (!(key in saved)) saved[key] = process.env[key];
   process.env[key] = value;
 }
+function unsetEnv(key: string) {
+  if (!(key in saved)) saved[key] = process.env[key];
+  delete process.env[key];
+}
+const LOGIN = JSON.stringify({ claudeAiOauth: { accessToken: "a", refreshToken: "r", expiresAt: Date.now() + 365 * 86_400_000 } });
 
 beforeAll(async () => {
   directory = await mkdtemp(join(tmpdir(), "claude-codex-proxy-auto-order-routing-"));
   const base = join(directory, "claude-config");
   await mkdir(join(base, "projects"), { recursive: true });
-  await writeFile(join(base, ".credentials.json"), "{}");
+  await writeFile(join(base, ".credentials.json"), LOGIN);
   const work = join(directory, "state", "accounts", "work");
   await mkdir(work, { recursive: true });
-  await writeFile(join(work, ".credentials.json"), "{}");
+  await writeFile(join(work, ".credentials.json"), LOGIN);
   // No rate_limit_event: the readings the test sets stay the only ones.
   const mock = join(directory, "claude");
   await writeFile(mock, `#!/bin/sh
@@ -35,8 +40,10 @@ done
   setEnv("CLAUDE_CONFIG_DIR", base);
   setEnv("PROXY_STATE_DIR", join(directory, "state"));
   setEnv("CLAUDE_ACCOUNT_ORDER", "work,default");
-  delete process.env.CLAUDE_ACCOUNT_WEEKLY_CAP;
-  delete process.env.CLAUDE_ACCOUNT_AUTO_ORDER;
+  // L3: through the helper, so afterAll restores what the caller had.
+  unsetEnv("CLAUDE_ACCOUNT_WEEKLY_CAP");
+  unsetEnv("CLAUDE_ACCOUNT_WEEKLY_CAP_LAST_DAY");
+  unsetEnv("CLAUDE_ACCOUNT_AUTO_ORDER");
   resetAccountState();
 });
 
