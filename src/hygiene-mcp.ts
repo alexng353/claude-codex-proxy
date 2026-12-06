@@ -37,6 +37,7 @@ export const ROUTES = {
   lockApprove: { method: "POST", path: "/hygiene/screen-time/change/approve" },
   lockDeny: { method: "POST", path: "/hygiene/screen-time/change/deny" },
   lockSet: { method: "POST", path: "/hygiene/screen-time/set" },
+  lockPause: { method: "POST", path: "/hygiene/screen-time/pause" },
   lockReset: { method: "POST", path: "/hygiene/screen-time/passcode/reset" },
   lockStatus: { method: "GET", path: "/hygiene/screen-time/lock" },
 } as const;
@@ -83,8 +84,13 @@ export const HYGIENE_TOOLS = [
     inputSchema: { type: "object", properties: { reason: { type: "string" } }, required: ["reason"], additionalProperties: false },
   },
   {
+    name: "screen_time_pause",
+    description: "Bubble only: pause (paused: true) or resume (false) every Cairn Screen Time lock. While paused, bedtime unlocks (BYPASS, the bedtime shield's Emergency, an approved request, the free unlock) and the adult-filter BYPASS count no bypass and no debt, and screen_time_set or an approval cannot turn bedtime_enabled, gate_enabled or adult_filter_enabled back on; pausing withdraws such a turn-on the phone has not applied. It changes no switch on the phone (use screen_time_set for that) and does not pause the hygiene photo gate. Logged with your reason.",
+    inputSchema: { type: "object", properties: { paused: { type: "boolean" }, reason: { type: "string", description: "Why, in one line; logged." } }, required: ["paused", "reason"], additionalProperties: false },
+  },
+  {
     name: "screen_time_lock_status",
-    description: "Cairn's Screen Time settings lock: recent change requests and their outcomes, whether the offline passcode is set (never the code or its hash), resets, and the passcode uses and failed tries the phone reported. Read-only.",
+    description: "Cairn's Screen Time settings lock: whether the locks are paused, recent change requests and their outcomes, whether the offline passcode is set (never the code or its hash), resets, and the passcode uses and failed tries the phone reported. Read-only.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
@@ -310,7 +316,8 @@ export async function callHygieneTool(name: string, args: Record<string, unknown
       case "screen_time_change_approve":
       case "screen_time_change_deny":
       case "screen_time_set":
-      case "screen_time_passcode_reset": {
+      case "screen_time_passcode_reset":
+      case "screen_time_pause": {
         if (chat !== BEDTIME_OWNER) return done({ text: "only Bubble may change Cairn's Screen Time settings", isError: true });
         if (!reason) return done({ text: "a reason is required", isError: true });
         let route: Route;
@@ -322,6 +329,11 @@ export async function callHygieneTool(name: string, args: Record<string, unknown
         } else if (name === "screen_time_passcode_reset") {
           route = "lockReset";
           body = { reason, by };
+        } else if (name === "screen_time_pause") {
+          if (typeof args.paused !== "boolean") return done({ text: "paused must be true or false", isError: true });
+          target = args.paused ? "pause" : "resume";
+          route = "lockPause";
+          body = { paused: args.paused, reason, by };
         } else {
           if (typeof args.id !== "string" || !/^[A-Za-z0-9._:-]{1,80}$/.test(args.id)) return done({ text: "id is required", isError: true });
           target = args.id;

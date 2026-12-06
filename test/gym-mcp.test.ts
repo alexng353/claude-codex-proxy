@@ -74,7 +74,7 @@ describe("MCP server", () => {
     expect(list.result.tools.map((t: any) => t.name)).toEqual([
       "gym_status", "gym_plan_add", "gym_plan_move", "gym_plan_cancel", "gym_plan_skip", "hygiene_ask_rule",
       "bedtime_unlock_approve", "bedtime_unlock_deny",
-      "screen_time_change_approve", "screen_time_change_deny", "screen_time_set", "screen_time_passcode_reset", "screen_time_lock_status",
+      "screen_time_change_approve", "screen_time_change_deny", "screen_time_set", "screen_time_passcode_reset", "screen_time_pause", "screen_time_lock_status",
       "hygiene_status", "hygiene_skip", "hygiene_unskip",
     ]);
   });

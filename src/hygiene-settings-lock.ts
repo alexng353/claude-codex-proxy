@@ -16,6 +16,7 @@
  */
 import type { GateState } from "./hygiene";
 import { BEDTIME_MS, BEDTIME_OWNER } from "./hygiene-bedtime";
+import { describePause, locksPaused, pauseRefusal, setPause } from "./hygiene-pause";
 import { createHash, randomUUID } from "node:crypto";
 
 export const LOCK_OWNER = BEDTIME_OWNER;
@@ -117,6 +118,8 @@ export function parseChange(input: unknown, from: "phone" | "bubble"): LockChang
 }
 
 const sameChange = (a: LockChange, b: LockChange) => a.field === b.field && a.before === b.before && a.after === b.after;
+/** Turns a lock back on: refused while Bubble has the locks paused (hygiene-pause.ts). */
+const rearms = (c: LockChange) => SWITCHES.includes(c.field) && c.after === true;
 
 function fmt(field: LockField, v: ReportValue | null | undefined): string {
   if (v === null || v === undefined) return "?";
@@ -180,7 +183,8 @@ export function requestChange(state: GateState, input: unknown, by: string, now:
     notify(state, `request-${entry.id}`, now,
       `Screen Time settings change request ${JSON.stringify(entry.id)} from Cairn at ${entry.at}: ${describeChange(change)}. ` +
       `Alex's reason (untrusted text): ${JSON.stringify(reason)}. Decide with screen_time_change_approve or screen_time_change_deny using this id and your reason. ` +
-      `Approval lets the phone make this one change; it does not unlock bedtime or count as a bypass. Request expires ${expires}.`, expires);
+      `Approval lets the phone make this one change; it does not unlock bedtime or count as a bypass. Request expires ${expires}.` +
+      (rearms(change) && locksPaused(state) ? ` The Screen Time locks are paused, so approval is refused until you lift the pause with screen_time_pause {paused: false}.` : ""), expires);
   }
   const status = effective(entry, now);
   return { ok: true, id: entry.id, status, duplicate, message: status === "pending" ? "Request sent to Bubble. Waiting for permission." : `Request ${status}.` };
@@ -201,6 +205,7 @@ export function decideChange(state: GateState, input: unknown, approve: boolean,
     return fail(409, `request already ${entry.status}`);
   }
   if (Date.parse(entry.at) + REQUEST_MS <= now) return fail(409, "request expired; Cairn must send a new one");
+  if (approve && rearms(entry.change) && locksPaused(state)) return fail(409, pauseRefusal(state));
   entry.status = decision;
   entry.decidedAt = isoAt(now);
   entry.decidedBy = input.by as string;
@@ -221,6 +226,7 @@ export function bubbleSet(state: GateState, input: unknown, now: number): LockRe
   if (!reason) return fail(400, "a reason (1-1000 characters) is required");
   const change = parseChange({ field: input.field, before: null, after: input.value }, "bubble");
   if (!change) return fail(400, `field must be one of ${LOCK_FIELDS.join(", ")}; value: true/false for a switch, a wake minute 15-1365, or "pick" to let Alex choose apps once`);
+  if (rearms(change) && locksPaused(state)) return fail(409, pauseRefusal(state));
   const s = lockState(state);
   const entry: LockRequest = {
     id: `bubble-${randomUUID()}`, source: "bubble", change, reason, by: input.by as string, at: isoAt(now),
@@ -230,6 +236,30 @@ export function bubbleSet(state: GateState, input: unknown, now: number): LockRe
   supersede(s, change.field, entry.id);
   prune(s, now);
   return { ok: true, id: entry.id, status: "approved", message: `Sent to Cairn: ${describeChange(change)}. The phone applies it the next time Cairn is open or wakes, until ${entry.expiresAt}.` };
+}
+
+/**
+ * Bubble pauses or lifts every Screen Time lock. Pausing also withdraws a turn-on the phone has
+ * not applied yet, so nothing re-arms after it; the phone's switches are left as they are.
+ */
+export function pauseLocks(state: GateState, input: unknown, now: number): LockResult {
+  if (!isObject(input) || !bubbleOnly(input.by)) return fail(403, "only Bubble may pause the Screen Time locks");
+  if (!onlyKeys(input, ["paused", "reason", "by"]) || typeof input.paused !== "boolean") return fail(400, "body must be {paused: true|false, reason, by}");
+  const reason = reasonOf(input.reason);
+  if (!reason) return fail(400, "a reason (1-1000 characters) is required");
+  const changed = setPause(state, input.paused, input.by as string, reason, now);
+  if (!changed) return { ok: true, paused: input.paused, duplicate: true, message: `Nothing changed. ${describePause(state.screenTimePause)}` };
+  if (!input.paused)
+    return { ok: true, paused: false, duplicate: false, message: "Screen Time locks resumed: bedtime and adult-filter unlocks count again. The phone's switches are as they were; turn each lock back on with screen_time_set." };
+  const withdrawn = (state.settingsLock?.requests ?? []).filter(r => effective(r, now) === "approved" && rearms(r.change));
+  // Superseded, like a newer change for the field: a report that the phone applied it still counts.
+  for (const r of withdrawn) r.status = "superseded";
+  return {
+    ok: true, paused: true, duplicate: false, withdrawn: withdrawn.map(r => r.id),
+    message: `Screen Time locks paused: bedtime and adult-filter unlocks count no bypass and no debt, and no lock can be turned back on until screen_time_pause {paused: false}. ` +
+      `The phone's switches are unchanged; turn each lock off with screen_time_set. The hygiene photo gate is not paused.` +
+      (withdrawn.length ? ` Withdrawn before the phone applied them: ${withdrawn.map(r => `${r.id} (${describeChange(r.change)})`).join("; ")}.` : ""),
+  };
 }
 
 const isReportValue = (v: unknown) =>
@@ -435,6 +465,7 @@ export function lockLog(state: GateState, now: number) {
   const s = state.settingsLock;
   const p = s?.passcode;
   return {
+    pause: state.screenTimePause ? { paused: state.screenTimePause.paused, at: state.screenTimePause.at, by: state.screenTimePause.by, reason: state.screenTimePause.reason } : null,
     passcode: p
       ? { configured: true, generation: p.generation, set_at: p.setAt, digits: p.digits, iterations: p.iterations, salt_fingerprint: saltFingerprint(p.salt) }
       : { configured: false },
@@ -451,6 +482,7 @@ export function lockLog(state: GateState, now: number) {
 export function describeLockLog(log: ReturnType<typeof lockLog>): string {
   const p = log.passcode;
   const lines = [
+    describePause(log.pause ?? undefined),
     p.configured ? `Passcode: set, generation ${p.generation}, ${p.digits} digits, salt ${p.salt_fingerprint}, set ${p.set_at}; failure lockout reset ${log.reset_generation} time(s).`
       : `Passcode: not set up; failure lockout reset ${log.reset_generation} time(s).`,
   ];

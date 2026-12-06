@@ -1,6 +1,7 @@
 /** Adult filtering has its own phrase and grant. There is deliberately no agent approval path. */
 import { knownZone, recordBypass, type GateState } from "./hygiene";
 import { ensurePhrase, matchesPhrase, retire } from "./bypass-phrase";
+import { PAUSED_NOTE, locksPaused } from "./hygiene-pause";
 import { wallTime } from "./zone";
 
 const MIN = 60_000;
@@ -40,11 +41,13 @@ export function adultHardBlock(state: GateState, now: number): string | null {
   return inHardWindow(now, clock) ? `Adult sites stay blocked until ${hhmm(clock.wake)}.` : null;
 }
 
-/** A stored grant, cut at the next 00:00 and never handed out inside the window. */
+/** A stored grant, cut at the next 00:00 and never handed out inside the window (unless paused). */
 export function adultFilterUnlockUntil(state: GateState, now: number): string | undefined {
   const until = state.adultFilter?.unlockUntil;
   const end = Date.parse(until ?? "");
-  if (!until || !(end > now) || adultHardBlock(state, now)) return undefined;
+  if (!until || !(end > now)) return undefined;
+  if (locksPaused(state)) return until;
+  if (adultHardBlock(state, now)) return undefined;
   const cut = hardWindowStart(now, end, phoneClock(state)!);
   return cut === undefined ? until : new Date(cut).toISOString();
 }
@@ -52,6 +55,13 @@ export function adultFilterUnlockUntil(state: GateState, now: number): string | 
 export function bypassAdultFilter(state: GateState, phrase: unknown, now: number, words: () => string) {
   if (typeof phrase !== "string" || !phrase.trim() || phrase.length > 200)
     return { ok: false as const, statusCode: 400, error: "phrase must be 1-200 characters" };
+  // Paused by Bubble: the midnight window is paused too, and nothing is minted or counted.
+  if (locksPaused(state)) {
+    const filter = state.adultFilter ??= {};
+    const active = adultFilterUnlockUntil(state, now);
+    if (!active) filter.unlockUntil = new Date(now + 15 * MIN).toISOString();
+    return { ok: true as const, granted: true, message: `Adult filter unlocked until ${active ?? filter.unlockUntil}. ${PAUSED_NOTE}` };
+  }
   // Before any phrase is minted or bypass counted: a refusal here costs nothing.
   const blocked = adultHardBlock(state, now);
   if (blocked) return { ok: true as const, granted: false, message: blocked };

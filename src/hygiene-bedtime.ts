@@ -2,6 +2,7 @@
 import { recordBypass, zoneAt, type GateState } from "./hygiene";
 import { dayKey } from "./zone";
 import { ensurePhrase, matchesPhrase, retire } from "./bypass-phrase";
+import { PAUSED_NOTE, locksPaused } from "./hygiene-pause";
 
 export const BEDTIME_OWNER = "0b7c3073-04a4-404f-87d1-50e7f6359ba1";
 export const BEDTIME_MS = 15 * 60_000;
@@ -16,12 +17,19 @@ export function bedtimeUnlockUntil(state: GateState, now: number): string | unde
   return until && Date.parse(until) > now ? until : undefined;
 }
 
-/** Account even a late offline tap. No historical hygiene requirements are attributed to bedtime. */
-export function chargeBedtime(state: GateState, anchor: number, until: number, now: number): string {
+/**
+ * Account even a late offline tap. No historical hygiene requirements are attributed to bedtime.
+ * While Bubble has the Screen Time locks paused the unlock is granted with no bypass and no debt
+ * (null).
+ */
+export function chargeBedtime(state: GateState, anchor: number, until: number, now: number): string | null {
   const b = bedtimeState(state);
-  recordBypass(state, new Date(anchor).toISOString(), "bedtime");
-  const id = `bedtime-${anchor}-${state.bypass.count}`;
-  state.debts.push({ id, at: new Date(anchor).toISOString(), skipped: ["bedtime"], items: [], bedtime: true, status: "open" });
+  let id: string | null = null;
+  if (!locksPaused(state)) {
+    recordBypass(state, new Date(anchor).toISOString(), "bedtime");
+    id = `bedtime-${anchor}-${state.bypass.count}`;
+    state.debts.push({ id, at: new Date(anchor).toISOString(), skipped: ["bedtime"], items: [], bedtime: true, status: "open" });
+  }
   if (until > now) {
     b.unlockUntil = new Date(Math.min(now + BEDTIME_MS, Math.max(until, Date.parse(b.unlockUntil ?? "") || 0))).toISOString();
     retire(b);
@@ -51,6 +59,11 @@ export function bypassBedtime(state: GateState, phrase: unknown, now: number, wo
   const active = bedtimeUnlockUntil(state, now);
   if (active) return { ok: true, granted: true, message: `Bedtime unlocked until ${active}.` };
   const b = bedtimeState(state);
+  // Paused: no phrase to type, since nothing is counted.
+  if (locksPaused(state)) {
+    chargeBedtime(state, now, now + BEDTIME_MS, now);
+    return { ok: true, granted: true, message: `Bedtime unlocked until ${b.unlockUntil}. ${PAUSED_NOTE}` };
+  }
   // The phone owns the schedule. A new UTC day also retires an unused challenge.
   const challenge = ensurePhrase(b, [`bedtime/${new Date(now).toISOString().slice(0, 10)}`], now, words);
   if (!matchesPhrase(phrase, challenge.words))
@@ -76,8 +89,10 @@ export function decideBedtime(state: GateState, input: { id?: unknown; reason?: 
   entry.decidedBy = input.by;
   entry.decisionReason = input.reason.trim();
   if (approve) {
-    entry.debtId = chargeBedtime(state, now, now + BEDTIME_MS, now);
+    const debtId = chargeBedtime(state, now, now + BEDTIME_MS, now);
+    if (debtId) entry.debtId = debtId;
     entry.unlockUntil = state.bedtime!.unlockUntil;
+    if (!debtId) return { ok: true, id: entry.id, status: decision, duplicate: false, message: `Bedtime unlocked until ${entry.unlockUntil}. ${PAUSED_NOTE}` };
   }
   return { ok: true, id: entry.id, status: decision, duplicate: false, message: approve ? `Bedtime unlocked until ${entry.unlockUntil}.` : "Bedtime request denied." };
 }
@@ -99,13 +114,20 @@ export function freeBedtime(state: GateState, input: { id?: unknown }, by: strin
   const b = bedtimeState(state);
   const old = b.freeUnlocks?.find(r => r.id === input.id && r.by === by);
   if (old) return { ok: true, id: old.id, duplicate: true, granted: Date.parse(old.until) > now, message: "Free unlock already recorded." };
+  const paused = locksPaused(state);
   const today = bedtimeFreeStatus(state, now);
   // Spent beats armed, so the refusal never claims an allowance that is already used.
-  if (!today.available) return fail(409, "Today's free unlock is used.");
+  if (!today.available && !paused) return fail(409, "Today's free unlock is used.");
   if (gateArmed) return fail(409, "The hygiene gate is locked, so a free unlock would open nothing. Send the photo first; your free unlock is still available.");
   if (bedtimeUnlockUntil(state, now)) return fail(409, "Bedtime is already unlocked. Your free unlock is still available.");
   const at = new Date(now).toISOString();
   const until = new Date(now + BEDTIME_MS).toISOString();
+  if (paused) {
+    // Not recorded, so today's free unlock is still there when the pause is lifted.
+    b.unlockUntil = until;
+    retire(b);
+    return { ok: true, id: input.id, granted: true, duplicate: false, message: `Bedtime unlocked for 15 minutes. Screen Time locks are paused, so today's free unlock is not used.` };
+  }
   (b.freeUnlocks ??= []).push({ id: input.id, by, at, until, zone: today.zone, day: today.day });
   b.unlockUntil = until;
   retire(b);

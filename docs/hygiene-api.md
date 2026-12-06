@@ -549,6 +549,34 @@ The change appears in `changes` with `source: "bubble"`, an id
 24 hours. The phone applies it the next time Cairn is in the foreground or does a
 background refresh.
 
+### Pausing every lock
+
+Alex, 01:09 MST Dec 6: "I want to disable the screen time locks we've set up in
+cairn. It's too much change ... all at once." Bubble pauses them with
+`screen_time_pause {paused, reason}` (local route `POST /hygiene/screen-time/pause`,
+Bubble only, `403` for any other `by`; it also works under the kill switch). The
+pause is saved in gate state as `screenTimePause {paused, at, by, reason, history}`
+and shown first in `screen_time_lock_status`. Repeating the current setting
+changes nothing (`duplicate: true`). Code: `src/hygiene-pause.ts`.
+
+While paused:
+
+- Bedtime BYPASS, the `cairn-bedtime` shield Emergency, a bedtime request Bubble
+  approves, and the adult-filter BYPASS each grant 15 minutes with no phrase, no
+  bypass count and no debt; the reply says the locks are paused. The shield tap
+  returns `debt_id: null`. The adult filter's 00:00-to-wake window is paused too.
+- The free bedtime unlock grants 15 minutes and is not spent.
+- `screen_time_set` and `screen_time_change_approve` refuse `bedtime_enabled`,
+  `gate_enabled` or `adult_filter_enabled` -> `true` (`409`). Turning a switch off,
+  the wake time, app picks and denials work as before. Pausing marks an approved
+  turn-on the phone has not applied as `superseded`, so it leaves `changes`.
+
+The pause changes no setting on the phone: Bubble turns each lock off with
+`screen_time_set`, and the picks and wake time stay, so one switch restores each
+lock once the pause is lifted. The hygiene photo gate, its shield taps, bypasses
+and debts, and the model-router gate are not paused. An offline passcode use on
+the phone can still turn a switch on; it is reported as before.
+
 ### POST /screen-time/change/result
 
 `{ "id": "...", "result": "applied" | "stale" | "failed", "before"?: v, "after"?: v, "error"?: "..." }`

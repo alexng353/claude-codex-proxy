@@ -33,6 +33,7 @@ import type { ItemAsk } from "./hygiene-ask";
  */
 import type { ScreenTimeSnapshot } from "./hygiene-screen-time";
 import type { SettingsLockState } from "./hygiene-settings-lock";
+import type { ScreenTimePause } from "./hygiene-pause";
 import type { FixRef, FixStatus } from "./hygiene-fix";
 import { createHash } from "node:crypto";
 import type { BypassPhraseState } from "./bypass-phrase";
@@ -245,6 +246,8 @@ export type GateState = {
   screenTime?: ScreenTimeSnapshot[];
   /** Cairn's read-only Screen Time settings: change requests, the passcode hash, its uses. */
   settingsLock?: SettingsLockState;
+  /** Bubble's pause of every Screen Time lock (hygiene-pause.ts); absent means never paused. */
+  screenTimePause?: ScreenTimePause;
   adultFilter?: { unlockUntil?: string } & BypassPhraseState;
   /** Phone-only bedtime grants; never opens the hygiene gate. */
   bedtime?: {

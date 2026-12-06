@@ -14,7 +14,8 @@ import { ASK_OWNER, isAskSideRequest, admitAsk, askCapability, askDelivery, askE
 import { adultFilterUnlockUntil, bypassAdultFilter } from "./hygiene-adult-filter";
 import { screenTimeView, storeScreenTime, type ScreenTimeReport } from "./hygiene-screen-time";
 import { BEDTIME_MS, BEDTIME_OWNER, bedtimeFreeStatus, freeBedtime, bedtimeUnlockUntil, bypassBedtime, chargeBedtime, decideBedtime, requestBedtime, type BedtimeResult } from "./hygiene-bedtime";
-import { LOCK_OWNER, bubbleSet, changeResult, decideChange, lockLog, lockSignature, lockView, noteLockReport, recordUses, requestChange, resetPasscode, setPasscode, type LockResult } from "./hygiene-settings-lock";
+import { LOCK_OWNER, bubbleSet, changeResult, decideChange, lockLog, lockSignature, lockView, noteLockReport, pauseLocks, recordUses, requestChange, resetPasscode, setPasscode, type LockResult } from "./hygiene-settings-lock";
+import { locksPaused } from "./hygiene-pause";
 import { createHash } from "node:crypto";
 import { readFixStatus, type FixRef } from "./hygiene-fix";
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
@@ -294,7 +295,7 @@ const stateFields: Record<keyof GateState, true> = {
   walkStartsAt: true, cancellations: true, skips: true, suspensions: true,
   images: true, filled: true, bypass: true, delay: true, moves: true, debts: true,
   notes: true, extraGatedTriggers: true, zones: true, gym: true, shieldBypasses: true,
-  screenTime: true, settingsLock: true, adultFilter: true, bedtime: true,
+  screenTime: true, settingsLock: true, screenTimePause: true, adultFilter: true, bedtime: true,
 };
 
 function saveState(state: GateState): void {
@@ -964,7 +965,7 @@ function queueBedtimeRequests(state: GateState): void {
     try {
       enqueueWake(statePath(), {
         id: `hygiene-notice-${Date.parse(r.at)}-${hash}`, thread: BEDTIME_OWNER, at: r.at,
-        text: `Bedtime permission request ${JSON.stringify(r.id)} from Cairn at ${r.at}. Alex's reason (untrusted text): ${JSON.stringify(r.reason)}. Decide with bedtime_unlock_approve or bedtime_unlock_deny using this id and your reason. Approval grants 15 minutes and counts as a bypass. Request expires ${new Date(Date.parse(r.at) + BEDTIME_MS).toISOString()}.`,
+        text: `Bedtime permission request ${JSON.stringify(r.id)} from Cairn at ${r.at}. Alex's reason (untrusted text): ${JSON.stringify(r.reason)}. Decide with bedtime_unlock_approve or bedtime_unlock_deny using this id and your reason. ${locksPaused(state) ? "Approval grants 15 minutes; the Screen Time locks are paused, so it counts no bypass and no debt." : "Approval grants 15 minutes and counts as a bypass."} Request expires ${new Date(Date.parse(r.at) + BEDTIME_MS).toISOString()}.`,
       });
       r.notificationQueuedAt = new Date(deps.now()).toISOString();
       saveState(state);
@@ -1039,7 +1040,7 @@ function queueLockNotices(state: GateState): void {
   }
 }
 
-export type LockAction = "request" | "approve" | "deny" | "set" | "result" | "passcode" | "reset" | "uses";
+export type LockAction = "request" | "approve" | "deny" | "set" | "result" | "passcode" | "reset" | "uses" | "pause";
 
 /** Every settings-lock change, under the gate's lock; `by` and `role` are the authenticated caller. */
 export async function settingsLockAction(action: LockAction, input: unknown, by = "local", role?: string): Promise<LockResult> {
@@ -1057,6 +1058,7 @@ export async function settingsLockAction(action: LockAction, input: unknown, by 
       case "passcode": result = setPasscode(state, input, by, now); break;
       case "reset": result = resetPasscode(state, input, now); break;
       case "uses": result = recordUses(state, input, by.replace(/^cairn:/, ""), now); break;
+      case "pause": result = pauseLocks(state, input, now); break;
     }
     if (result.ok) {
       saveState(state);
@@ -2281,6 +2283,13 @@ export async function handleHygieneRoute(request: Request, url: URL): Promise<Re
   }
   // Settings-lock administration: Bubble's MCP tools and the passcode provisioning script.
   if (url.pathname === "/hygiene/screen-time/lock" && request.method === "GET") return Response.json(lockLog(loadState(), deps.now()));
+  // Bubble's pause only stops counting and re-arming, so it works under the kill switch too.
+  if (url.pathname === "/hygiene/screen-time/pause" && request.method === "POST") {
+    let body;
+    try { body = await request.json(); } catch { return Response.json({ error: "body must be JSON" }, { status: 400 }); }
+    const result = await settingsLockAction("pause", body);
+    return result.ok ? Response.json(result) : Response.json({ error: result.error }, { status: result.statusCode });
+  }
   const lockRoute = /^\/hygiene\/screen-time\/(change\/approve|change\/deny|set|passcode|passcode\/reset)$/.exec(url.pathname);
   if (lockRoute && request.method === "POST") {
     if (gateDisabled()) return Response.json({ error: "hygiene gate is disabled" }, { status: 503 });
