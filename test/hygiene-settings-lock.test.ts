@@ -8,7 +8,7 @@ import { setAuthenticator } from "../src/hygiene-api";
 import { emptyState } from "../src/hygiene";
 import { flushWakes, loadState, resetGateCache, setGateDeps, shieldSignature, startWakeRetries, statePath } from "../src/hygiene-gate";
 import { enqueueWake, wakesIdle } from "../src/hygiene-wake";
-import { callHygieneTool, setHygieneFetcher, ROUTES, HYGIENE_TOOL_NAMES } from "../src/hygiene-mcp";
+import { callHygieneTool, setHygieneFetcher, ROUTES, HYGIENE_TOOL_NAMES, HYGIENE_TOOLS } from "../src/hygiene-mcp";
 import { saltFingerprint } from "../src/hygiene-settings-lock";
 
 const BUBBLE = "0b7c3073-04a4-404f-87d1-50e7f6359ba1";
@@ -121,8 +121,7 @@ test("a request is validated before anything is stored; agents and strangers are
     null, {}, { field: "nope", before: 1, after: 2 }, { field: "wake_minute", before: 420, after: 10 },
     { field: "wake_minute", before: 420, after: 420 }, { field: "wake_minute", before: 420, after: 600.5 },
     { field: "bedtime_enabled", before: true, after: "false" },
-    // The adult filter has no off switch, from the phone or from Bubble.
-    { field: "adult_filter_enabled", before: true, after: false },
+    { field: "adult_filter_enabled", before: true, after: "off" }, { field: "adult_filter_enabled", before: false, after: false },
     { field: "late_apps", before: null, after: true }, { field: "late_apps", before: 3, after: "pick" },
     { field: "gate_enabled", before: true, after: false, extra: 1 },
     // The phone always says what it has, so a stale approval can be told apart.
@@ -218,6 +217,28 @@ test("Bubble's changes get ids that never collide, even at one instant once old 
   expect(new Set(ids).size).toBe(ids.length);
 }, 30_000);
 
+test("the adult filter turns off like the other switches: a phone request Bubble approves, or Bubble's own change", async () => {
+  // Alex, 01:09 MST Dec 6: the Screen Time locks are too much change at once.
+  const off = { field: "adult_filter_enabled", before: true, after: false };
+  const r = await ask("adult-off", off, "Too much at once");
+  expect(r.code).toBe(200);
+  await flushWakes();
+  expect(wakes.at(-1)!.text).toContain("Adult-site filter on → off");
+  expect((await decide(true, "adult-off")).isError).toBe(false);
+  expect((await lock()).changes).toEqual([{ id: "adult-off", source: "request", field: "adult_filter_enabled", before: true, after: false, expires_at: iso(clock + 15 * MIN) }]);
+  expect((await api("/screen-time/change/result", { id: "adult-off", result: "applied", before: true, after: false })).code).toBe(200);
+  const set = await bubbleSet("adult_filter_enabled", false);
+  expect(set.isError).toBe(false);
+  expect(set.text).toContain("Adult-site filter → off");
+  expect((await lock()).changes).toMatchObject([{ source: "bubble", field: "adult_filter_enabled", before: null, after: false }]);
+  // Turning it back on is the same switch.
+  expect((await bubbleSet("adult_filter_enabled", true)).isError).toBe(false);
+  expect((await lock()).changes).toMatchObject([{ source: "bubble", field: "adult_filter_enabled", after: true }]);
+  // A switch only takes a switch value; the tool says the filter has an off switch now.
+  const tool = HYGIENE_TOOLS.find(t => t.name === "screen_time_set")!;
+  expect(tool.description).not.toContain("can only be turned on");
+});
+
 test("a stale result wakes Bubble so the change can be asked again", async () => {
   await ask("req-s", { field: "wake_minute", before: 420, after: 480 });
   await decide(true, "req-s");
@@ -232,7 +253,7 @@ test("a stale result wakes Bubble so the change can be asked again", async () =>
 
 test("Bubble changes settings from the proxy where Apple allows; only Bubble", async () => {
   expect((await bubbleSet("wake_minute", 540, { threadId: OTHER_CHAT })).isError).toBe(true);
-  expect((await bubbleSet("adult_filter_enabled", false)).isError).toBe(true);
+  expect((await bubbleSet("adult_filter_enabled", "off")).isError).toBe(true);
   expect((await bubbleSet("wake_minute", 5)).isError).toBe(true);
   expect((await local("/hygiene/screen-time/set", { field: "wake_minute", value: 540, reason: "x", by: `chat:${OTHER_CHAT}` })).code).toBe(403);
   expect((await lock()).changes).toEqual([]);
