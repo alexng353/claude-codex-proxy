@@ -151,21 +151,86 @@ test("while paused no bedtime path counts a bypass or makes a debt, and each say
   nothingCounted();
 });
 
-test("while paused the adult-filter bypass counts nothing, past midnight or without a phone clock", async () => {
-  await pause(true);
-  // No Screen Time report: unpaused, this fails closed.
+/** The phone's Screen Time report: its zone and wake time are the adult filter's night clock. */
+const telemetry = async (zone = "Asia/Jakarta", wake = 420) => expect((await api("/screen-time/status", {
+  version: 1, build: "123", reported_at: iso(clock), authorization: "approved", time_zone: zone,
+  bedtime_enabled: false, late_start_minute: 1380, full_start_minute: 0, wake_minute: wake,
+  late_app_count: 2, late_category_count: 0, late_web_count: 0,
+  allowlist_app_count: 1, allowlist_category_count: 0, allowlist_web_count: 0,
+  scheduled_at: iso(clock - MIN), adult_filter_enabled: true, adult_filter_applied: true, adult_filter_unlock_until: null,
+})).code).toBe(200);
+// 12:00, 00:30 and 23:55 in Jakarta (UTC+7, wake 07:00).
+const WIB_NOON = Date.parse("2026-11-24T05:00:00Z");
+const WIB_0030 = Date.parse("2026-11-24T17:30:00Z");
+const WIB_2355 = Date.parse("2026-11-24T16:55:00Z");
+
+test("while paused the adult-filter BYPASS grants 15 minutes by day with nothing counted, and says so again", async () => {
+  clock = WIB_NOON;
+  await telemetry();
+  expect((await pause(true)).isError).toBe(false);
   const r = await api("/adult-filter/bypass", { phrase: "BYPASS" });
   expect(r.body).toMatchObject({ ok: true, granted: true });
   expect(r.body.message).toContain("paused");
   expect(r.body.gate.adult_filter_unlock_until).toBe(iso(clock + 15 * MIN));
   expect(loadState().adultFilter?.phrase).toBeUndefined();
+  clock += MIN;
+  const again = await api("/adult-filter/bypass", { phrase: "BYPASS" });
+  expect(again.body).toMatchObject({ ok: true, granted: true });
+  expect(again.body.message).toContain("paused");
   nothingCounted();
+});
+
+test("while paused the phone still blocks adult sites from 00:00 to wake, and the reply says so instead of promising an unlock", async () => {
+  await telemetry();
+  expect((await pause(true)).isError).toBe(false);
+  clock = WIB_0030;
+  const r = await api("/adult-filter/bypass", { phrase: "BYPASS" });
+  expect(r.body).toMatchObject({ ok: true, granted: false });
+  expect(r.body.message).toContain("Adult sites stay blocked until 07:00.");
+  expect(r.body.message).toContain("paused");
+  expect(r.body.message).toContain("off switch");
+  expect(r.body.gate).not.toHaveProperty("adult_filter_unlock_until");
+  expect(loadState().adultFilter?.unlockUntil).toBeUndefined();
+  // At 23:55 the 15 minutes end at 00:00, as on the phone.
+  clock = WIB_2355;
+  const late = await api("/adult-filter/bypass", { phrase: "BYPASS" });
+  expect(late.body.granted).toBe(true);
+  expect(late.body.gate.adult_filter_unlock_until).toBe(iso(WIB_2355 + 5 * MIN));
+  nothingCounted();
+});
+
+test("while paused, without a phone clock the adult-filter BYPASS still fails closed", async () => {
+  expect((await pause(true)).isError).toBe(false);
+  const r = await api("/adult-filter/bypass", { phrase: "BYPASS" });
+  expect(r.body).toMatchObject({ ok: true, granted: false });
+  expect(r.body.message).toContain("time zone");
+  expect(r.body.message).toContain("paused");
+  expect(r.body.gate).not.toHaveProperty("adult_filter_unlock_until");
+  nothingCounted();
+});
+
+test("a repeated bedtime BYPASS while paused still says the locks are paused, also for a grant from before the pause", async () => {
+  // Unpaused first: a counted grant.
+  await api("/bedtime/bypass", { phrase: "BYPASS" });
+  expect((await api("/bedtime/bypass", { phrase: "BYPASS apple birch cloud" })).body.granted).toBe(true);
+  expect((await pause(true)).isError).toBe(false);
+  const during = await api("/bedtime/bypass", { phrase: "BYPASS" });
+  expect(during.body.granted).toBe(true);
+  expect(during.body.message).toContain("paused");
+  clock += 20 * MIN;
+  await api("/bedtime/bypass", { phrase: "BYPASS" });
+  clock += MIN;
+  const again = await api("/bedtime/bypass", { phrase: "BYPASS" });
+  expect(again.body.granted).toBe(true);
+  expect(again.body.message).toContain("paused");
+  expect(loadState().bypass.count).toBe(1);
 });
 
 test("the hygiene photo gate is not paused: a hygiene shield tap still costs a debt", async () => {
   writeFileSync(process.env.HYGIENE_GATE_STATE!, JSON.stringify(emptyState(iso(START - 86400_000))));
   resetGateCache();
-  await pause(true);
+  expect((await pause(true)).isError).toBe(false);
+  expect(loadState().screenTimePause?.paused).toBe(true);
   const r = await api("/bypass", { source: "cairn-shield", at: iso(clock), minutes: 30 });
   expect(r.body.applied).toBe(true);
   expect(r.body.debt_id).not.toBeNull();
@@ -213,8 +278,10 @@ test("while paused Bubble cannot turn a lock back on, by its own change or an ap
 });
 
 test("once the pause is lifted the bedtime and adult-filter bypasses count again", async () => {
-  await pause(true);
-  await pause(false);
+  expect((await pause(true)).isError).toBe(false);
+  expect((await pause(false)).isError).toBe(false);
+  expect(loadState().screenTimePause).toMatchObject({ paused: false });
+  expect(loadState().screenTimePause!.history.map(h => h.paused)).toEqual([true, false]);
   const r = await api("/bedtime/bypass", { phrase: "BYPASS" });
   expect(r.body.granted).toBe(false);
   expect(r.body.message).toContain("BYPASS apple birch cloud");
