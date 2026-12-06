@@ -364,16 +364,22 @@ export function isAuthError(status: unknown, text: string | undefined): boolean 
   return status === 401 || /(?:API Error:\s*401\b|failed to authenticate|authentication failed on every account|OAuth (?:access )?token (?:has expired|is invalid)|invalid authentication credentials|invalid_grant|refresh token (?:has expired|is invalid|expired|revoked)|not logged in[.\s].*login)/i.test(text ?? "");
 }
 
-const LOGIN_CHECK_MS = 5_000;
-const loginChecked = new Map<string, { at: number; state: string }>();
-
-/** The account's real credential state (present, failed or unknown), re-read every few seconds. */
-function loginState(account: Account, now: number): string {
-  const known = loginChecked.get(account.name);
-  if (known && now - known.at >= 0 && now - known.at < LOGIN_CHECK_MS) return known.state;
-  const state = credentialStatus(account).state;
-  loginChecked.set(account.name, { at: now, state });
-  return state;
+/**
+ * Whether the auto order may promote this account: read on every pick, with no
+ * cache, so a sign-out counts at once (review G-H2). A setup token must be
+ * present; a login file must hold an access or refresh token, not only OAuth
+ * metadata. Stricter than credentialStatus, and used only here.
+ */
+function loginUsable(account: Account): boolean {
+  const token = accountToken(account);
+  if (token) return token.state === "present";
+  try {
+    const oauth = JSON.parse(readFileSync(join(account.dir, ".credentials.json"), "utf8"))?.claudeAiOauth;
+    return !!oauth && typeof oauth === "object" && !Array.isArray(oauth)
+      && [oauth.accessToken, oauth.refreshToken].some((value) => typeof value === "string" && value.length > 0);
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -396,10 +402,9 @@ export function pickAccount(now = Date.now(), { record = true }: { record?: bool
   restoreUsage();
   const parts: Part[] = listed.map((account, index) => {
     const canServe = available.includes(account);
-    const login = canServe ? loginState(account, now) : "failed";
     return {
       name: account.name,
-      canLead: canServe && (index === 0 ? login !== "failed" : login === "present"),
+      canLead: canServe && (index === 0 ? credentialStatus(account).state !== "failed" : loginUsable(account)),
       ...weeklyRange(account.name, now, false),
     };
   });
@@ -446,10 +451,13 @@ export function observeRateLimit(account: Account, info: RateLimitInfo, at = Dat
   const mine = lastInfo.get(account.name);
   // A probe passes the time it started: a turn that reported after that is newer.
   if (!mine || mine.at <= at) {
-    // A report without the weekly window keeps the last known one and its age.
+    // A report without a usable weekly reading (no seven_day, or one with no
+    // utilization) keeps the last known one and its age; one past its reset
+    // still reads as 0 (weeklyRange) and is dropped for caps (seenInfo).
+    const usable = (window: UsageWindow | undefined) =>
+      typeof window?.utilization === "number" && Number.isFinite(window.utilization);
     const previous = mine?.info.unifiedWindows?.seven_day;
-    const keep = !info.unifiedWindows?.seven_day && previous
-      && !(previous.resetsAt && previous.resetsAt * 1000 <= Date.now());
+    const keep = !usable(info.unifiedWindows?.seven_day) && usable(previous);
     lastInfo.set(account.name, keep
       ? { info: { ...info, unifiedWindows: { ...info.unifiedWindows, seven_day: previous } }, at, weeklyAt: mine!.weeklyAt ?? mine!.at }
       : { info, at });
@@ -564,7 +572,6 @@ export function resetAccountState(): void {
   restoredFrom = undefined;
   restoredMtime = -1;
   resetOrderCache();
-  loginChecked.clear();
   // A restart: every report already on disk is from before it.
   startedAt = Date.now() + 1;
 }

@@ -23,10 +23,10 @@
  *   its reset. Readings move 1-2 points between 12-minute probes, so 5 points
  *   is clear of that noise and still half the headroom at 90.
  * Every usage-driven move waits MIN_DWELL_MS (30 min, two-plus probe cycles)
- * after the last flip. Availability moves at once: a lead that can't serve is
- * replaced, and the account it left for that reason takes its place back when
- * it can serve again. A lead with no reading at all in its window gives way to
- * the base.
+ * after the last flip. A lead that can't serve is replaced at once; the account
+ * it left for that reason takes its place back once it can serve again and the
+ * dwell has passed, so an on/off rate limit can't flap. A lead with no reading
+ * at all in its window gives way to the base.
  *
  * The lead lives in `<state>/account-order.json`, shared by both handoff slots.
  * A flip is decided again under a lock (never waited on: a busy lock keeps the
@@ -106,6 +106,7 @@ export function decideLead(parts: Part[], state: OrderState, now: number, thresh
   const base = parts[0];
   const current = recordedLead(parts, state);
   const anchor = parts.find((part) => part.canLead);
+  const settled = state.since === undefined || now - state.since >= MIN_DWELL_MS;
   let next: Part | undefined;
   let reason: FlipReason;
   if (!current.canLead) {
@@ -113,15 +114,15 @@ export function decideLead(parts: Part[], state: OrderState, now: number, thresh
     next = anchor && prefer(anchor, parts, threshold);
   } else if (current !== base && state.reason === "unavailable" && state.from !== undefined
     && parts.find((part) => part.name === state.from)?.canLead) {
-    // The lead only took over because `from` couldn't serve; it can again.
+    // The lead only took over because `from` couldn't serve; it can again. The
+    // dwell applies, so an on/off rate limit can't flap with two notices a cycle.
     reason = "available";
-    next = prefer(anchor!, parts, threshold);
+    next = settled ? prefer(anchor!, parts, threshold) : current;
   } else if (current !== base && !current.hasReading && base.canLead) {
     reason = "unknown";
     next = base;
   } else {
     reason = current === base ? "threshold" : "lower";
-    const settled = state.since === undefined || now - state.since >= MIN_DWELL_MS;
     next = settled ? prefer(current, parts, threshold) : current;
   }
   if (!next) return {};
