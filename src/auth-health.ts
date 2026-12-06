@@ -285,6 +285,17 @@ export async function flushAuthWarnings(send: WarningSender, machine = hostname(
   } finally { sending.delete(lease); unlock(lease); }
 }
 async function sendTodayWarning(message: string, _incidentId: string): Promise<boolean> {
+  return sendToToday(message);
+}
+/**
+ * Account order flips (account-order.ts) go to Bubble on the same path as the
+ * auth warnings, keyed so a retry after a lost receipt never posts twice.
+ */
+export async function sendTodayNotice(message: string, clientMessageId: string): Promise<boolean> {
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(clientMessageId)) return false;
+  return sendToToday(message, clientMessageId);
+}
+async function sendToToday(message: string, clientMessageId?: string): Promise<boolean> {
   const { CODEX_THREAD_ID: _thread, ...env } = process.env;
   for (const key of STRIPPED_ENV) delete env[key];
   // `--from` makes Today deliver it in the script:claude-codex-proxy envelope, so
@@ -328,16 +339,18 @@ async function sendTodayWarning(message: string, _incidentId: string): Promise<b
       void reader?.cancel().catch(() => {});
     }
   }
+  const keyed = clientMessageId ? ["--client-message-id", clientMessageId] : [];
   const local = await run([process.env.TODAY_DAEMON_BIN ?? join(homedir(), ".local/bin/today-daemon"), "send", "--socket",
-    `/run/user/${process.getuid!()}/today/daemon.sock`, "--from", "claude-codex-proxy", "today", "-"]);
+    `/run/user/${process.getuid!()}/today/daemon.sock`, "--from", "claude-codex-proxy", ...keyed, "today", "-"]);
   if (local.ok) return true;
   const host = process.env.TODAY_WARNING_SSH?.trim();
   // This error is emitted before SendMessage: retrying on another machine cannot
   // duplicate a locally accepted warning. Other failures may have lost a receipt.
   if (!host || !local.error.includes("this daemon has no Today thread")) return false;
   // Resolve home and uid on the destination; no warning text enters its shell.
+  // The key is checked to [A-Za-z0-9_-] by sendTodayNotice, so it is safe in the remote shell.
   return (await run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", host,
-    'exec env -u CODEX_THREAD_ID "$HOME/.local/bin/today-daemon" send --socket "/run/user/$(id -u)/today/daemon.sock" --from claude-codex-proxy today -',
+    `exec env -u CODEX_THREAD_ID "$HOME/.local/bin/today-daemon" send --socket "/run/user/$(id -u)/today/daemon.sock" --from claude-codex-proxy${clientMessageId ? ` --client-message-id ${clientMessageId}` : ""} today -`,
   ])).ok;
 }
 /** One batch at a time; stopping always waits for the actual in-flight batch. */

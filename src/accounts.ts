@@ -14,6 +14,7 @@ import {
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { accountToken } from "./account-token";
+import { autoOrderThreshold, chooseLead, resetOrderCache, USAGE_FRESH_MS } from "./account-order";
 import { credentialStatus, authHealth, clearAuthIncident, recordAuthFailure, clearRefreshSuspicion } from "./auth-health";
 import { withLock } from "./filelock";
 import { stateDir } from "./sessions";
@@ -133,6 +134,22 @@ function seenInfo(name: string, now = Date.now()) {
     ),
   );
   return { ...seen, info: { ...seen.info, unifiedWindows: windows } };
+}
+
+/**
+ * An account's weekly (seven_day) usage in percent for the auto order, or
+ * undefined when unknown: no reading, or none in USAGE_FRESH_MS (the probe
+ * reads every account every 12 minutes). A window whose reset time has passed
+ * counts as 0%: Claude restarts it at zero.
+ */
+export function weeklyPercent(name: string, now = Date.now()): number | undefined {
+  restoreUsage();
+  const seen = lastInfo.get(name);
+  if (!seen || now - seen.at > USAGE_FRESH_MS) return undefined;
+  const window = seen.info.unifiedWindows?.seven_day;
+  if (typeof window?.utilization !== "number" || !Number.isFinite(window.utilization)) return undefined;
+  if (window.resetsAt && window.resetsAt * 1000 <= now) return 0;
+  return window.utilization * 100;
 }
 
 export function baseConfigDir(): string {
@@ -332,10 +349,22 @@ export function isAuthError(status: unknown, text: string | undefined): boolean 
   return status === 401 || /(?:API Error:\s*401\b|failed to authenticate|authentication failed on every account|OAuth (?:access )?token (?:has expired|is invalid)|invalid authentication credentials|invalid_grant|refresh token (?:has expired|is invalid|expired|revoked)|not logged in[.\s].*login)/i.test(text ?? "");
 }
 
-/** First account in order that can serve a request, or undefined if none. */
-export function pickAccount(): Account | undefined {
-  const now = Date.now();
-  return listAccounts().find((account) => !isUnavailable(account, now));
+/**
+ * The account a new unpinned turn takes: among the accounts that can serve now,
+ * in `CLAUDE_ACCOUNT_ORDER`, the one the weekly-usage auto order puts first
+ * (account-order.ts). Undefined if none can serve.
+ */
+export function pickAccount(now = Date.now()): Account | undefined {
+  const available = listAccounts().filter((account) => !isUnavailable(account, now));
+  if (!available.length) return undefined;
+  const threshold = autoOrderThreshold();
+  if (threshold === undefined) return available[0];
+  const lead = chooseLead(
+    available.map((account) => ({ name: account.name, weeklyPercent: weeklyPercent(account.name, now) })),
+    now,
+    threshold,
+  );
+  return available.find((account) => account.name === lead) ?? available[0];
 }
 
 /** The account to use when all are limited: the one that resets first. */
@@ -487,6 +516,7 @@ export function resetAccountState(): void {
   lastTurn.clear();
   restoredFrom = undefined;
   restoredMtime = -1;
+  resetOrderCache();
   // A restart: every report already on disk is from before it.
   startedAt = Date.now() + 1;
 }

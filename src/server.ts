@@ -1,7 +1,8 @@
 #!/usr/bin/env bun
 import { askInstructions } from "./hygiene-ask";
 import { startWeightWorker } from "./weight-worker";
-import { startAuthWarnings } from "./auth-health";
+import { sendTodayNotice, startAuthWarnings } from "./auth-health";
+import { startOrderNotices } from "./account-order";
 import { handleRequest } from "./app";
 import { drainBlockedTasks } from "./blocked-tasks";
 import { startCodexCapHeartbeat } from "./codex-cap";
@@ -55,6 +56,8 @@ const own = healthPort
 // Idle accounts have no turn headers; /usage fills their meters for routing and caps.
 const stopProbe = startUsageProbe();
 const stopWarnings = startAuthWarnings();
+// One notice to Bubble per account order flip (account-order.ts).
+const stopOrderNotices = startOrderNotices(sendTodayNotice);
 const stopPhotoRetries = startPhotoRetries(remoteGate() ?? `http://127.0.0.1:${port}`);
 const stopWakeRetries = startWakeRetries();
 // Reads gym sessions from Uplifting while there are plans (gym-sync.ts).
@@ -80,6 +83,7 @@ async function drain(signal: string): Promise<void> {
   let probeDone = false;
   void stopProbe().finally(() => (probeDone = true));
   const warningsDone = stopWarnings();
+  const orderNoticesDone = stopOrderNotices();
   const photosDone = stopPhotoRetries();
   const wakesDone = stopWakeRetries();
   const gymDone = stopGym();
@@ -105,6 +109,7 @@ async function drain(signal: string): Promise<void> {
   }
   closeIdleWorkers();
   await warningsDone;
+  await orderNoticesDone;
   await photosDone;
   await wakesDone;
   await gymDone;

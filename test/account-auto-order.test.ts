@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { listAccounts, observeRateLimit, pickAccount, resetAccountState } from "../src/accounts";
+import { sendTodayNotice } from "../src/auth-health";
 import {
   decideLead,
   flushOrderNotices,
@@ -204,4 +205,37 @@ test("notices are sent once each, keyed, and kept for retry when sending fails",
   expect(sent).toHaveLength(1);
   expect(sent[0][1]).toMatch(/^claude-codex-proxy-order-[\w-]+$/);
   expect(orderNotices()).toEqual([]);
+});
+
+test("an edit to CLAUDE_ACCOUNT_ORDER starts over from the new base, quietly", async () => {
+  await setup();
+  observeRateLimit(account("work"), week(0.95));
+  observeRateLimit(account("default"), week(0.17));
+  expect(pickAccount()?.name).toBe("default");
+  expect(orderNotices()).toHaveLength(1);
+  // Bubble moves default first by hand, then back to work first (05:15 revert job).
+  process.env.CLAUDE_ACCOUNT_ORDER = "default,work";
+  expect(pickAccount()?.name).toBe("default");
+  process.env.CLAUDE_ACCOUNT_ORDER = "work,default";
+  // Work is still at 95%: the rule flips again, and says so once.
+  expect(pickAccount()?.name).toBe("default");
+  expect(pickAccount()?.name).toBe("default");
+  expect(orderNotices()).toHaveLength(2);
+});
+
+test("the Today sender passes the notice key, and refuses a key unsafe for the ssh fallback", async () => {
+  const spawn = Bun.spawn;
+  const calls: string[][] = [];
+  (Bun as any).spawn = (args: string[]) => {
+    calls.push(args);
+    return { exited: Promise.resolve(0), kill() {} };
+  };
+  try {
+    expect(await sendTodayNotice("flip", "claude-codex-proxy-order-abc_1")).toBe(true);
+    expect(calls[0].slice(-6)).toEqual(["--from", "claude-codex-proxy", "--client-message-id", "claude-codex-proxy-order-abc_1", "today", "-"]);
+    expect(await sendTodayNotice("flip", "x; rm -rf ~")).toBe(false);
+    expect(calls).toHaveLength(1);
+  } finally {
+    Bun.spawn = spawn;
+  }
 });
