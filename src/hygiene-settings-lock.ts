@@ -10,7 +10,9 @@
  * - the offline passcode. The proxy keeps only its salted PBKDF2 hash, which the phone gets in
  *   status; the phone checks codes offline and reports every use and failed try afterwards.
  *
- * None of this grants a bedtime unlock, opens the hygiene gate or pauses the adult filter.
+ * None of this grants a bedtime unlock, opens the hygiene gate or counts as a bypass. The adult
+ * filter's switch turns it off and on like the others (Alex, 01:09 MST Dec 6); its 15-minute
+ * pause is still only the counted BYPASS.
  */
 import type { GateState } from "./hygiene";
 import { BEDTIME_MS, BEDTIME_OWNER } from "./hygiene-bedtime";
@@ -100,8 +102,6 @@ const isField = (v: unknown): v is LockField => typeof v === "string" && (LOCK_F
 function valueOk(field: LockField, v: unknown, side: "before" | "after"): boolean {
   if (PICKERS.includes(field)) return side === "after" ? v === "pick" : v === null;
   if (side === "before" && v === null) return true;
-  // The adult filter has no off switch (docs/hygiene-api.md "Adult-filter bypass").
-  if (field === "adult_filter_enabled") return typeof v === "boolean" && (side === "before" || v === true);
   if (SWITCHES.includes(field)) return typeof v === "boolean";
   return typeof v === "number" && Number.isInteger(v) && (side === "after" ? v >= 15 && v <= 1365 : v >= 0 && v <= 1439);
 }
@@ -220,7 +220,7 @@ export function bubbleSet(state: GateState, input: unknown, now: number): LockRe
   const reason = reasonOf(input.reason);
   if (!reason) return fail(400, "a reason (1-1000 characters) is required");
   const change = parseChange({ field: input.field, before: null, after: input.value }, "bubble");
-  if (!change) return fail(400, `field must be one of ${LOCK_FIELDS.join(", ")}; value: true/false for a switch (the adult filter can only be turned on), a wake minute 15-1365, or "pick" to let Alex choose apps once`);
+  if (!change) return fail(400, `field must be one of ${LOCK_FIELDS.join(", ")}; value: true/false for a switch, a wake minute 15-1365, or "pick" to let Alex choose apps once`);
   const s = lockState(state);
   const entry: LockRequest = {
     id: `bubble-${randomUUID()}`, source: "bubble", change, reason, by: input.by as string, at: isoAt(now),

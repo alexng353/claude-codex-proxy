@@ -65,7 +65,7 @@ export const HYGIENE_TOOLS = [
   })),
   {
     name: "screen_time_set",
-    description: "Bubble only: change one of Cairn's read-only Screen Time settings from here. Switches (bedtime_enabled, gate_enabled; adult_filter_enabled can only be turned on) take true/false, wake_minute takes 15-1365 (minutes after midnight). App picks are opaque to everyone but the phone, so late_apps, bedtime_allowlist and gate_keeps take \"pick\": Alex may choose those apps once on the phone. The phone applies it the next time Cairn is open or wakes, within 24 hours; a newer value for the same field replaces this one.",
+    description: "Bubble only: change one of Cairn's read-only Screen Time settings from here. Switches (bedtime_enabled, gate_enabled, adult_filter_enabled) take true/false, wake_minute takes 15-1365 (minutes after midnight). App picks are opaque to everyone but the phone, so late_apps, bedtime_allowlist and gate_keeps take \"pick\": Alex may choose those apps once on the phone. The phone applies it the next time Cairn is open or wakes, within 24 hours; a newer value for the same field replaces this one.",
     inputSchema: {
       type: "object",
       properties: {

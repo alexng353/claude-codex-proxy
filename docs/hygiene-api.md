@@ -490,8 +490,14 @@ Cairn keeps Settings > Bedtime · Screen Time and Gate · Screen Time read-only
 `bedtime_allowlist` and `gate_keeps`. A change is a Bubble-approved request, a
 change Bubble makes here, or an offline passcode use that the phone reports
 later. None of these grants a bedtime unlock, opens the hygiene gate, pauses the
-adult filter or counts as a bypass. The adult filter can only be turned on, as
-before. Code: `src/hygiene-settings-lock.ts`.
+adult filter or counts as a bypass. The adult filter's switch turns it off and on
+like the other switches (Alex, 01:09 MST Dec 6: "I want to disable the screen time
+locks we've set up in cairn"). Before that change it could only be turned on.
+Turning it off is not a pause: the phone removes its enable-once marker and clears
+the filter until the switch is turned on again. A 15-minute pause is still only the
+counted BYPASS above. A Cairn build from before the off switch reports an approved
+turn-off as `failed` ("This build can't make that change."), which wakes Bubble.
+Code: `src/hygiene-settings-lock.ts`.
 
 `GET /status` adds `screen_time_lock`:
 
@@ -536,7 +542,7 @@ the same field supersedes an older one that the phone has not applied.
 
 `screen_time_set {field, value, reason}` (local route `POST /hygiene/screen-time/set`)
 is Bubble only. It takes `true`/`false` for a switch (the adult filter takes only
-`true`), 15–1365 for `wake_minute`, or `"pick"` for an app pick. Picks are opaque
+`true` before Dec 6), 15–1365 for `wake_minute`, or `"pick"` for an app pick. Picks are opaque
 tokens that only the phone can make, so Bubble can only open the picker for Alex.
 The change appears in `changes` with `source: "bubble"`, an id
 `bubble-<random UUID>` and `before: null` for
