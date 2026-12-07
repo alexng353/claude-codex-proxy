@@ -228,7 +228,7 @@ export function answerDigest(answer: string): string {
  * found in the last MiB of the transcript without blocking the event loop. Anything
  * else (a later answer, a cut line, no transcript) gives undefined, so no fork runs.
  */
-async function answerCheckpoint(sessionId: string, answer: string): Promise<string | undefined> {
+export async function answerCheckpoint(sessionId: string, answer: string): Promise<string | undefined> {
   try {
     return await findAnswerCheckpoint(sessionId, answer);
   } catch {

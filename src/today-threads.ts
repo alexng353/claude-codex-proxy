@@ -46,3 +46,17 @@ export function ownerIn(threads: Map<string, TodayRow>, engineId: string): strin
   const row = threads.get(engineId);
   return row && !row.archived ? row.thread_id : null;
 }
+
+/** A Today chat's current engine, or null when it has none or is archived; throws when unreadable. */
+export function currentEngine(todayThreadId: string): string | null {
+  const path = todayDbPath();
+  if (!existsSync(path)) throw new Error(`no database at ${path}`);
+  const db = new Database(path, { readonly: true });
+  try {
+    const row = db.query("SELECT engine_thread_id AS engine, archived FROM threads WHERE thread_id = ?")
+      .get(todayThreadId) as { engine: string | null; archived: number } | null;
+    return row && !row.archived ? row.engine : null;
+  } finally {
+    db.close();
+  }
+}

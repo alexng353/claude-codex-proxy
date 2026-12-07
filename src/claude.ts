@@ -57,6 +57,7 @@ import { markThreadInFlight } from "./in-flight";
 import { codexSpawnCorrection, noteAgentCodexStarts } from "./codex-cap";
 import { NativeToolGuard, newNudgeState, noteThirdPerson, type NudgeState } from "./native-tools";
 import { recordForkSource, retireForkSourcesOf } from "./prediction-fork";
+import { keepwarmHolds, noteKeepwarmPark, noteKeepwarmTurnStart } from "./keepwarm";
 import {
   conversationRequest,
   deltaRequest,
@@ -368,6 +369,8 @@ class ClaudeWorker {
   private readonly launchArgs: string[];
   /** Input tokens (cached or not) of the last request: what a fork of it would read. */
   private contextTokens = 0;
+  /** Cache tokens of the last run, all its calls: whether it started warm or cold. */
+  private lastCache = { read: 0, write: 0 };
   /** The last StructuredOutput text as the model wrote it, before any substitution:
    * what the transcript holds, so a prediction fork can find its entry. Unset when
    * the answer came without one (then the transcript has no entry for it). */
@@ -445,6 +448,8 @@ class ClaudeWorker {
     this.turn = turn;
     if (turn.tally) turn.tally.runs++;
     turn.account = this.account;
+    // A real turn: keepwarm stops holding this worker and notes the chat's gap.
+    noteKeepwarmTurnStart(turn.threadId, this);
     // The chat moved past its last answer (a new turn, a correction, a compaction):
     // no prediction may fork it any more until this worker parks a final answer again.
     if (turn.threadId) recordForkSource(turn.threadId, undefined);
@@ -533,19 +538,59 @@ class ClaudeWorker {
             }
           : undefined,
       );
+      try {
+        noteKeepwarmPark({
+          threadId: this.turn.threadId,
+          worker: this,
+          bin: this.bin,
+          args: this.launchArgs,
+          effort: this.effort,
+          account: this.account,
+          checkpointText: this.rawAnswer,
+          toolCalls: lastTurn.callIds.size > 0,
+          cacheRead: this.lastCache.read,
+          cacheWrite: this.lastCache.write,
+        });
+      } catch (error) {
+        // Keepwarm only saves cache; it must never break a park.
+        console.error("keepwarm: unable to note the park:", (error as Error).message);
+      }
     }
     idleWorkers.delete(this);
     idleWorkers.add(this);
     const maxIdle = Number(process.env.CLAUDE_MAX_IDLE_WORKERS ?? 8);
     for (const oldest of idleWorkers) {
       if (idleWorkers.size <= maxIdle) break;
+      // Keepwarm holds Bubble's worker (keepwarm.ts); evict the next one instead.
+      if (keepwarmHolds(oldest)) continue;
       oldest.close();
     }
     // Claude Code writes cache entries with a 1-hour TTL; keep the process just
     // under that so a user returning within the hour still hits its cache.
     const idleMs = Number(process.env.CLAUDE_SESSION_IDLE_MS ?? 3_300_000);
-    this.idleTimer = setTimeout(() => this.close(), idleMs);
+    const expire = () => {
+      // Held for keepwarm: look again later; it closes once the hold ends.
+      if (keepwarmHolds(this)) {
+        this.idleTimer = setTimeout(expire, Math.min(60_000, idleMs));
+        this.idleTimer.unref?.();
+        return;
+      }
+      this.close();
+    };
+    this.idleTimer = setTimeout(expire, idleMs);
     this.idleTimer.unref?.();
+  }
+
+  isClosed(): boolean {
+    return this.closed;
+  }
+
+  /** The account's credentials changed since spawn: such a worker is not reused. */
+  authChanged(): boolean {
+    const credentials = credentialStatus(this.account);
+    // Login workers refresh their own credentials; only installed tokens are fixed at spawn.
+    return this.spawnAuthMode !== credentials.authMode ||
+      (this.spawnAuthMode === "token" && this.spawnCredentials !== credentials.version);
   }
 
   close(): void {
@@ -659,6 +704,8 @@ class ClaudeWorker {
       const last = calls.at(-1) ?? usage;
       this.contextTokens = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
         .reduce((sum, key) => sum + (typeof last[key] === "number" ? (last[key] as number) : 0), 0);
+      const tokens = (key: string) => (typeof usage[key] === "number" ? (usage[key] as number) : 0);
+      this.lastCache = { read: tokens("cache_read_input_tokens"), write: tokens("cache_creation_input_tokens") };
     }
     if (this.turn.tally) tallyUsage(this.turn.tally, usage);
     recordUsage(event, {
@@ -767,11 +814,7 @@ function claimWorker(
   const signature = toolSignature(request);
   // Most recently parked first.
   for (const worker of [...idleWorkers].reverse()) {
-    const credentials = credentialStatus(worker.account);
-    // Login workers refresh their own credentials; only installed tokens are fixed at spawn.
-    const changedAuth = worker.spawnAuthMode !== credentials.authMode ||
-      (worker.spawnAuthMode === "token" && worker.spawnCredentials !== credentials.version);
-    if (changedAuth || isUnavailable(worker.account)) {
+    if (worker.authChanged() || isUnavailable(worker.account)) {
       worker.close();
       continue;
     }

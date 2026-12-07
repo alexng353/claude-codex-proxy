@@ -14,6 +14,7 @@ import { healthInfo, isDraining, runningCommit, setDraining } from "./handoff";
 import { drainPerpetual, perpetualBusy } from "./perpetual";
 import { startUsageProbe } from "./usage-probe";
 import { drainUsage } from "./usage";
+import { startKeepwarm } from "./keepwarm";
 import { startZoneCheck } from "./zone-check";
 
 // Refuse startup on changed/unapproved ruling bytes, even while intake is disabled.
@@ -69,6 +70,8 @@ const stopWeights = startWeightWorker();
 const stopZoneCheck = startZoneCheck();
 // Codex weekly %, agent Codex spawns and their refusals, one line per 10 min (codex-cap.ts).
 const stopCodexCapHeartbeat = startCodexCapHeartbeat();
+// Keeps Bubble's prompt cache and parked worker warm through idle gaps (keepwarm.ts).
+const stopKeepwarm = startKeepwarm();
 
 /**
  * Hand over (alex-0230): stop accepting, start no new work (the usage probe, idle
@@ -90,6 +93,8 @@ async function drain(signal: string): Promise<void> {
   const phoneWakesDone = stopPhoneWakes();
   stopZoneCheck();
   stopCodexCapHeartbeat();
+  // Before closing idle workers: drops the hold on Bubble's and kills a running ping.
+  stopKeepwarm();
   let weightsDone = false;
   void stopWeights().finally(() => (weightsDone = true));
   closeIdleWorkers();
