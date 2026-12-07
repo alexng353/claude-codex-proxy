@@ -19,6 +19,14 @@ const saved = Object.fromEntries(KEYS.map((key) => [key, process.env[key]]));
 let root = "";
 
 const HOUR = 3_600_000;
+/**
+ * For tests that run the fake CLI. Starts of sh are cheap, but a starved test
+ * runner still takes its time between them (Forge runs the suite at load 20-35).
+ * Above the probe's own timeouts in src (5 s version check, 15 s per probe), so a
+ * probe that times out fails its assertion as "unavailable" instead of hiding
+ * behind a test timeout.
+ */
+const SPAWNS_TIMEOUT_MS = 60_000;
 const report = (limits: unknown[]) =>
   JSON.stringify({
     type: "assistant",
@@ -26,28 +34,61 @@ const report = (limits: unknown[]) =>
     usage_report: { rate_limits: { limits } },
   });
 
+const sh = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
+
+/**
+ * A fake `claude` that is a /bin/sh script printing a report rendered here.
+ * It used to be a Bun script, and each Bun start costs ~30 ms of CPU; at Forge
+ * load 20-35 the three starts of one batch outran the 5 s test timeout and
+ * blocked a proxy handoff. sh and cat start in a few ms however busy the box is.
+ * The report is the recorded CLI 2.1.302 one; the weekly meter tells which
+ * config dir the CLI ran under (95 for the base dir, 100 for `.../second`).
+ */
 async function fakeCli(version = "2.1.285") {
+  const fixture = await readFile(join(import.meta.dir, "fixtures/cli-2.1.302/m-fresh200b.jsonl"), "utf8");
+  const resetsAt = new Date(Date.now() + 48 * HOUR).toISOString();
+  const render = (weekly: number) =>
+    fixture.trim().split("\n").map((line) => {
+      const event = JSON.parse(line);
+      for (const window of event.usage_report?.rate_limits?.limits ?? []) {
+        window.percent = window.kind === "session" ? 7 : weekly;
+        window.resets_at = resetsAt;
+      }
+      return JSON.stringify(event);
+    }).join("\n") + "\n";
+  await writeFile(join(root, "usage-95.jsonl"), render(95));
+  await writeFile(join(root, "usage-100.jsonl"), render(100));
   const cli = join(root, "claude");
+  // Each /usage call appends "dir=..." ("nodir" when unset), one "arg=..." per
+  // argument, then "end" to the calls file; readCalls() parses that.
   await writeFile(
     cli,
-    `#!${process.execPath}
-import { appendFileSync } from "node:fs";
-if (process.argv.includes("--version")) { console.log("${version} (Claude Code)"); process.exit(0); }
-appendFileSync(${JSON.stringify(join(root, "calls"))}, JSON.stringify({ args: process.argv.slice(2), dir: process.env.CLAUDE_CONFIG_DIR ?? null }) + "\\n");
-const weekly = process.env.CLAUDE_CONFIG_DIR?.endsWith("/second") ? 100 : 95;
-const lines = ${JSON.stringify(await readFile(join(import.meta.dir, "fixtures/cli-2.1.302/m-fresh200b.jsonl"), "utf8"))}.trim().split("\\n");
-for (const line of lines) {
-  const event = JSON.parse(line);
-  for (const window of event.usage_report?.rate_limits?.limits ?? []) {
-    window.percent = window.kind === "session" ? 7 : weekly;
-    window.resets_at = new Date(Date.now() + ${48 * HOUR}).toISOString();
-  }
-  console.log(JSON.stringify(event));
-}
+    `#!/bin/sh
+for arg in "$@"; do [ "$arg" = --version ] && { echo ${sh(`${version} (Claude Code)`)}; exit 0; }; done
+{
+  if [ -n "\${CLAUDE_CONFIG_DIR+set}" ]; then printf 'dir=%s\\n' "$CLAUDE_CONFIG_DIR"; else echo nodir; fi
+  for arg in "$@"; do printf 'arg=%s\\n' "$arg"; done
+  echo end
+} >> ${sh(join(root, "calls"))}
+case "\${CLAUDE_CONFIG_DIR-}" in
+  */second) exec cat ${sh(join(root, "usage-100.jsonl"))} ;;
+  *) exec cat ${sh(join(root, "usage-95.jsonl"))} ;;
+esac
 `,
   );
   await chmod(cli, 0o755);
   process.env.CLAUDE_BIN = cli;
+}
+
+async function readCalls(): Promise<{ dir: string | null; args: string[] }[]> {
+  const calls: { dir: string | null; args: string[] }[] = [];
+  let call: { dir: string | null; args: string[] } | undefined;
+  for (const line of (await readFile(join(root, "calls"), "utf8")).split("\n")) {
+    if (line === "nodir" || line.startsWith("dir=")) call = { dir: line === "nodir" ? null : line.slice(4), args: [] };
+    else if (line.startsWith("arg=")) call!.args.push(line.slice(4));
+    else if (line === "end") calls.push(call!);
+  }
+  return calls;
 }
 
 beforeAll(async () => {
@@ -150,7 +191,7 @@ test("probes every account in order through its own config dir", async () => {
     { account: "default", result: "applied" },
     { account: "second", result: "applied" },
   ]);
-  const calls = (await readFile(join(root, "calls"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  const calls = await readCalls();
   expect(calls.map((call) => call.dir)).toEqual([join(root, "base"), second]);
   for (const call of calls) {
     expect(call.args).toContain("/usage");
@@ -160,14 +201,14 @@ test("probes every account in order through its own config dir", async () => {
   const weekly = Object.fromEntries(accountStatus().map((row) => [row.name, row.windows.seven_day?.usedPercent]));
   expect(weekly).toEqual({ default: 95, second: 100 });
   expect(accountStatus().every((row) => row.windows.five_hour?.usedPercent === 7)).toBe(true);
-});
+}, SPAWNS_TIMEOUT_MS);
 
 test("an old CLI is never sent /usage", async () => {
   await fakeCli("2.1.100");
   expect(await probeAllAccounts()).toEqual([{ account: "default", result: "unavailable" }]);
   expect(existsSync(join(root, "calls"))).toBe(false);
   expect(accountStatus()[0].windows).toEqual({});
-});
+}, SPAWNS_TIMEOUT_MS);
 
 test("the timer probes once at start and can be disabled", async () => {
   await fakeCli();
@@ -175,23 +216,27 @@ test("the timer probes once at start and can be disabled", async () => {
   await Bun.sleep(300);
   expect(existsSync(join(root, "calls"))).toBe(false);
   const stop = startUsageProbe({ USAGE_PROBE_INITIAL_DELAY_MS: "0" });
-  for (let i = 0; i < 50 && !accountStatus()[0].observedAt; i++) await Bun.sleep(50);
-  stop();
+  // No fixed budget here: the test's timeout bounds the wait.
+  while (!accountStatus()[0].observedAt) await Bun.sleep(20);
+  await stop();
   expect(accountStatus()[0].windows.seven_day?.usedPercent).toBe(95);
-});
+}, SPAWNS_TIMEOUT_MS);
 
 // alex-0230: two proxy copies during a handoff share one probe lease.
 test("a batch skipped for another copy's lease does not stop later probes", async () => {
   await fakeCli();
   await mkdir(join(root, "state"), { recursive: true });
   const lease = join(root, "state", "usage-probe.lock");
-  const other = Bun.spawn(["flock", "-o", lease, "sleep", "30"], { stdio: ["ignore", "ignore", "ignore"] });
-  await Bun.sleep(150);
+  // Wait for the other copy to say it holds the lease, not for a fixed time.
+  const other = Bun.spawn(["flock", "-o", lease, "sh", "-c", "echo held; exec sleep 30"], { stdio: ["ignore", "pipe", "ignore"] });
+  const reader = other.stdout.getReader();
+  expect(new TextDecoder().decode((await reader.read()).value)).toBe("held\n");
+  reader.releaseLock();
   expect(await probeAllAccounts()).toEqual([]);
   other.kill("SIGKILL");
   await other.exited;
   expect(await probeAllAccounts()).toEqual([{ account: "default", result: "applied" }]);
-});
+}, SPAWNS_TIMEOUT_MS);
 
 test("no probe runs while the old single copy (first move) is still draining", async () => {
   await fakeCli();
@@ -213,4 +258,4 @@ test('a cached usage report cannot end an authentication incident without valida
   expect((await probeAccount(account, async () => 'unknown')).result).toBe(`auth failed since ${since}`);
   expect(accountStatus()[0].authFailedSince).toBe(since);
   expect((await probeAccount(account, async () => 'failed')).result).toBe(`auth failed since ${since}`);
-});
+}, SPAWNS_TIMEOUT_MS);
