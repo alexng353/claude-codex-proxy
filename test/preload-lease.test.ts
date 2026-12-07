@@ -1,6 +1,27 @@
 import { expect, test } from "bun:test";
-import { lstatSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+
+const repo = join(import.meta.dir, "..");
+const roots = (dir: string) => readdirSync(dir).filter((n) => n.startsWith("proxy-tests-"));
+
+/** A nested `bun test` over the given fixture files (name -> source), with TMPDIR at a fresh dir. */
+function nested(files: Record<string, string>, env: Record<string, string> = {}) {
+  const scratch = mkdtempSync(join(process.env.TMPDIR ?? "", "nested-"));
+  const fx = join(scratch, "fx");
+  mkdirSync(fx);
+  for (const [name, source] of Object.entries(files)) writeFileSync(join(fx, name), source);
+  const run = Bun.spawnSync([process.execPath, "test", ...Object.keys(files).map((n) => join(fx, n))], {
+    cwd: repo,
+    env: { ...process.env, TMPDIR: scratch, REPO: repo, ...env },
+  });
+  return { scratch, run, stderr: run.stderr.toString() };
+}
+
+async function until(check: () => boolean, ms: number): Promise<boolean> {
+  for (const end = Date.now() + ms; Date.now() < end; await Bun.sleep(50)) if (check()) return true;
+  return check();
+}
 
 // today-tmpfs-test-sweep removes a leaked proxy-tests-XXXXXX dir only once it can take
 // the dir's .lease flock, so the preload must hold that lock for the whole run.
@@ -30,3 +51,67 @@ test("a clean run removes its scratch dir", () => {
   expect(run.stderr.toString()).toContain("1 pass");
   expect(readdirSync(scratch).filter((n) => n.startsWith("proxy-tests-"))).toEqual([]);
 }, 30_000);
+
+test("afterAll runs once, after the last of two files", () => {
+  const check = 'import { expect, test } from "bun:test";\nimport { existsSync } from "node:fs";\n' +
+    'test("the run\'s root is still there", () => expect(existsSync(process.env.TODAY_DAEMON_BIN ?? "")).toBe(true));\n';
+  const { scratch, run, stderr } = nested({ "a.test.ts": check, "b.test.ts": check });
+  expect(run.exitCode).toBe(0);
+  expect(stderr).toContain("2 pass");
+  expect(roots(scratch)).toEqual([]);
+}, 30_000);
+
+// A failed removal must leave the run's .lease (and so its root) behind: without the lease
+// the sweep never touches the dir, so it would leak for good.
+test("an entry that will not go keeps the run's root and its .lease", () => {
+  const stuck = 'import { test } from "bun:test";\nimport { chmodSync, mkdirSync, writeFileSync } from "node:fs";\n' +
+    'test("leaves an entry that cannot go", () => {\n  const ro = `${process.env.TMPDIR}/ro`;\n' +
+    '  mkdirSync(ro);\n  writeFileSync(`${ro}/f`, "");\n  chmodSync(ro, 0o500);\n});\n';
+  const { scratch, run } = nested({ "stuck.test.ts": stuck });
+  expect(run.exitCode).toBe(0);
+  const [root] = roots(scratch);
+  expect(root).toBeDefined();
+  try {
+    expect(existsSync(join(scratch, root, "ro/f"))).toBe(true);
+    expect(lstatSync(join(scratch, root, ".lease")).isFile()).toBe(true);
+  } finally {
+    chmodSync(join(scratch, root, "ro"), 0o700); // so this run's own teardown can finish
+  }
+}, 30_000);
+
+// A nested run still testing when the outer run tears down: its root lives under the outer
+// root (TMPDIR) and holds its own lease, so the outer cleanup must leave it alone.
+test("a nested run still alive through the outer teardown keeps its paths", async () => {
+  const outer = 'import { test } from "bun:test";\nimport { existsSync } from "node:fs";\n' +
+    'test("starts a nested run and does not wait for it", async () => {\n' +
+    // Detached (sh exits at once), so this run does not wait for it before its teardown.
+    '  Bun.spawnSync(["sh", "-c", \'setsid "$0" test "$1" </dev/null >/dev/null 2>&1 &\', process.execPath, process.env.INNER],\n' +
+    '    { cwd: process.env.REPO, env: { ...process.env } }); // TMPDIR is this run\'s root\n' +
+    '  for (let i = 0; i < 200 && !existsSync(process.env.STARTED); i++) await Bun.sleep(50);\n}, 15_000);\n';
+  const inner = 'import { test } from "bun:test";\nimport { existsSync, writeFileSync } from "node:fs";\n' +
+    'test("its paths stay usable", async () => {\n  const root = process.env.TMPDIR;\n' +
+    '  writeFileSync(process.env.STARTED, root);\n  await Bun.sleep(3000);\n' +
+    '  const ok = existsSync(`${root}/.lease`) && existsSync(process.env.TODAY_DAEMON_BIN);\n' +
+    '  writeFileSync(process.env.RESULT, ok ? "ok" : "gone");\n}, 15_000);\n';
+  const side = mkdtempSync(join(process.env.TMPDIR ?? "", "side-"));
+  const innerPath = join(side, "inner.test.ts");
+  writeFileSync(innerPath, inner);
+  const result = join(side, "result");
+  const { scratch, run } = nested({ "outer.test.ts": outer },
+    { INNER: innerPath, STARTED: join(side, "started"), RESULT: result });
+  expect(run.exitCode).toBe(0); // the outer run and its teardown are over
+  expect(await until(() => existsSync(result), 15_000)).toBe(true);
+  expect(readFileSync(result, "utf8")).toBe("ok");
+  const [root] = roots(scratch);
+  expect(root).toBeDefined(); // kept: a live run's lease was under it
+  expect(await until(() => roots(join(scratch, root)).length === 0, 15_000)).toBe(true); // the inner run cleaned up
+  expect(lstatSync(join(scratch, root, ".lease")).isFile()).toBe(true); // never left without a lease
+}, 45_000);
+
+// Residual, pinned: Bun closes every fd but stdio in a child, so a child does not hold the
+// lease. A child that outlives a killed run is covered only by the sweep's 6 h idle rule.
+test("a spawned child does not carry the lease", () => {
+  const fds = Bun.spawnSync(["sh", "-c", "ls -l /proc/$$/fd"]).stdout.toString();
+  expect(fds).toContain("->"); // the listing worked
+  expect(fds).not.toContain(".lease");
+});

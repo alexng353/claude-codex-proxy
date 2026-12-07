@@ -1,6 +1,9 @@
 import { dlopen, FFIType } from "bun:ffi";
 import { afterAll } from "bun:test";
-import { constants, existsSync, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import {
+  closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, rmdirSync, unlinkSync,
+  writeFileSync, writeSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -20,11 +23,19 @@ const root = mkdtempSync(join(scratch, "proxy-tests-"));
 // Forge I/O stall). today-tmpfs-test-sweep removes such a dir only once it can take this
 // flock, which the kernel drops when this process ends however it ends. The fd stays open
 // for the life of the run on purpose. Its own flock, not src/filelock, so no code under
-// test can let it go.
-const lease = openSync(join(root, ".lease"), constants.O_RDWR | constants.O_CREAT | constants.O_EXCL, 0o600);
-const { flock } = dlopen("libc.so.6", { flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 } }).symbols;
-if (flock(lease, 2 /* LOCK_EX */) !== 0) throw new Error(`test preload: cannot lock ${root}/.lease`);
-writeSync(lease, String(process.pid));
+// test can let it go. Bun closes every fd but stdio in a child, so children do not hold it:
+// a child that outlives a killed run is covered only by the sweep's 6 h idle rule.
+// Linux only (the sweep runs on Forge and Arch); elsewhere there is no lease.
+const LOCK_EX = 2;
+const LOCK_NB = 4;
+const flock = process.platform === "linux"
+  ? dlopen("libc.so.6", { flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 } }).symbols.flock
+  : undefined;
+if (flock) {
+  const lease = openSync(join(root, ".lease"), constants.O_RDWR | constants.O_CREAT | constants.O_EXCL, 0o600);
+  if (flock(lease, LOCK_EX) !== 0) throw new Error(`test preload: cannot lock ${root}/.lease`);
+  writeSync(lease, String(process.pid));
+}
 process.env.TODAY_DAEMON_BIN = join(root, "test-only-today-daemon");
 writeFileSync(process.env.TODAY_DAEMON_BIN, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
 process.env.TMPDIR = root;
@@ -42,13 +53,59 @@ delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
 delete process.env.HYGIENE_CAIRN_AGENT_CONFIG;
 // Shared scrubbers must not discover real credentials during fake CLI tests.
 process.env.SECRET_SCRUB_FILES = "";
+
+/**
+ * Removes everything in `dir` but its own .lease, leaving alone any subtree whose .lease
+ * a live process holds (a nested test run still going). True when nothing else is left.
+ */
+function clear(dir: string): boolean {
+  let done = true;
+  for (const name of readdirSync(dir)) {
+    if (name === ".lease") continue;
+    const path = join(dir, name);
+    try {
+      if (lstatSync(path).isDirectory()) done = removeTree(path) && done;
+      else unlinkSync(path);
+    } catch {
+      done = false;
+    }
+  }
+  return done;
+}
+
+/** Removes `dir` unless a live process holds its .lease; its .lease goes last. */
+function removeTree(dir: string): boolean {
+  let fd: number | undefined;
+  try {
+    fd = openSync(join(dir, ".lease"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false; // a symlink or worse: keep
+  }
+  try {
+    if (fd !== undefined && flock && flock(fd, LOCK_EX | LOCK_NB) !== 0) return false; // a live run
+    if (!clear(dir)) return false;
+    if (fd !== undefined) unlinkSync(join(dir, ".lease"));
+    rmdirSync(dir);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
 // bun test never fires process.on("exit") here (bun 1.4.3), so every run leaked this dir.
-// afterAll in a preload runs once, after the last test file. A failed removal (a child
-// still writing) must not fail the run: the lease lets today-tmpfs-test-sweep finish it.
+// afterAll in a preload runs once, after the last test file. The root's .lease goes last
+// and only when everything else went: a dir left without one is one the sweep never
+// removes. Whatever stays (an entry that would not go, a nested run still going) keeps the
+// lease, so today-tmpfs-test-sweep finishes it later. It never fails the run.
 afterAll(() => {
   try {
-    rmSync(root, { recursive: true, force: true });
-  } catch (error) {
-    console.warn(`test preload: left ${root}: ${error}`);
-  }
+    if (clear(root)) {
+      if (flock) unlinkSync(join(root, ".lease"));
+      rmdirSync(root);
+      return;
+    }
+  } catch {}
+  console.warn(`test preload: left ${root} with its .lease (a live nested run, or an entry that would not go)`);
 });
