@@ -1,12 +1,13 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { FRESH_READ_MS, gymOutstanding, type GymState, type UpliftingFeed } from "../src/gym";
+import { dirname, join } from "node:path";
+import { gymOutstanding, type GymState, type UpliftingFeed } from "../src/gym";
 import { setGymFetcher, syncGym } from "../src/gym-sync";
 import { zonedTime } from "../src/hygiene";
-import { gymHost, loadState, resetGateCache, setGateDeps, startGymPolling } from "../src/hygiene-gate";
+import { gateRequest, gateStatus, gymHost, loadState, resetGateCache, setGateDeps, startGymPolling } from "../src/hygiene-gate";
+import type { ResponseInputItem, ResponsesRequest } from "../src/types";
 
 // Forge stall #4 (Dec 7): hygiene-gate.json (~1 MB) was rewritten whole for saves that
 // changed nothing on disk. These tests pin which saves reach the disk.
@@ -30,6 +31,18 @@ const identity = () => {
 const disk = () => JSON.parse(readFileSync(file(), "utf8"));
 /** Claims a change without making one: the save that follows has nothing new to write. */
 const noOpSave = () => gymHost.apply(() => true);
+/** A message Alex typed in a chat (a human turn the gate decides on). */
+const humanTurn = (text: string, thread = "01a10494-b499-7af3-986b-3c30d8c94b91"): ResponsesRequest =>
+  ({
+    model: "opus",
+    prompt_cache_key: thread,
+    client_metadata: { "x-codex-turn-metadata": JSON.stringify({ request_kind: "turn", thread_source: "user", turn_trigger: "composer" }) },
+    input: [{ type: "message", role: "user", content: [{ type: "input_text", text }] } as ResponseInputItem],
+  }) as ResponsesRequest;
+const heldMessages = (): unknown[] => {
+  const path = join(dirname(file()), "hygiene-held.json");
+  return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")).held ?? [] : [];
+};
 
 beforeAll(async () => {
   directory = await mkdtemp(join(tmpdir(), "gate-small-writes-"));
@@ -147,6 +160,8 @@ describe("gym reads that only move their timestamps", () => {
     await syncGym(gymHost);
   };
   const missedPlan = { id: `${DAY}-1`, start: iso(at(DAY, "10:00")), graceMin: 30, status: "planned", createdAt: iso(at(DAY, "08:00")), log: [] };
+  // Tomorrow's plan: nothing past its deadline, so the gym is quiet and reads may be held.
+  const quietPlan = { ...missedPlan, id: "2026-11-06-1", start: iso(at("2026-11-06", "18:00")) };
 
   beforeEach(async () => {
     feed = { checkins: [], workouts: [] };
@@ -154,7 +169,7 @@ describe("gym reads that only move their timestamps", () => {
       if (feed instanceof Error) throw feed;
       return feed;
     });
-    await writeFile(file(), JSON.stringify({ ...disk(), gym: { plans: [missedPlan], sessions: [], checkins: [] } }));
+    await writeFile(file(), JSON.stringify({ ...disk(), gym: { plans: [quietPlan], sessions: [], checkins: [] } }));
     resetGateCache();
     await poll(0); // the first read is written: there was no syncedAt
   });
@@ -204,17 +219,37 @@ describe("gym reads that only move their timestamps", () => {
     expect(gymOutstanding(loadState().gym!, t0 + 2.5 * MIN).length).toBe(1);
   });
 
-  test("a reader of the file (restart, handoff peer) at the worst-case age still sees a fresh read", async () => {
-    // The last read written is under 5 min old when the next 2-min poll comes; give a slow read 30 s more.
+  test("reads are written while a plan is past its deadline, even before it locks", async () => {
+    // Deadline 12:00 (11:30 + 30 min); a Start at the gym at 11:40 keeps it in progress, not locking.
+    const open = { ...missedPlan, id: `${DAY}-3`, start: iso(at(DAY, "11:30")) };
+    await writeFile(file(), JSON.stringify({ ...disk(), gym: { plans: [open], sessions: [], checkins: [] } }));
+    resetGateCache();
+    feed = {
+      checkins: [{ client_workout_id: "s1", kind: "start", at: iso(at(DAY, "11:40")), latitude: 49.26346, longitude: -123.12054, accuracy_m: 10 }],
+      workouts: [],
+    } as unknown as UpliftingFeed;
+    await poll(0.5);
+    expect(gymOutstanding(loadState().gym!, clock).length).toBe(0);
     await poll(2);
-    await poll(4.9);
-    const worst = t0 + (5 + 2 + 0.5) * MIN;
-    expect(worst - t0).toBeLessThan(FRESH_READ_MS);
-    resetGateCache(); // a fresh process: only the file
-    clock = worst;
-    const gym = loadState().gym!;
-    expect(gym.syncedAt).toBe(iso(t0));
-    expect(gymOutstanding(gym, worst).length).toBe(1);
+    expect(disk().gym.syncedAt).toBe(iso(t0 + 2 * MIN));
+  });
+
+  test("reads during a gym lock are never held: after a crash the file still locks (review r1 H1)", async () => {
+    // 12:00: the 10:00 plan (deadline 10:30) is missed and this read locks the gate.
+    await writeFile(file(), JSON.stringify({ ...disk(), gym: { plans: [missedPlan], sessions: [], checkins: [] } }));
+    resetGateCache();
+    await poll(0);
+    expect(gateStatus().state).toBe("armed");
+    await poll(2);
+    await poll(4);
+    // Crash: memory is gone. The restarted proxy has only the file, and its first read hangs.
+    resetGateCache();
+    setGymFetcher(() => new Promise(() => {}));
+    setGateDeps({ now: () => clock, wake: async () => "sent", bypassWords: () => "maple river otter", gymRefreshMs: 200 });
+    clock = t0 + 10.5 * MIN;
+    expect(gateStatus().state).toBe("armed");
+    expect((await gateRequest(humanTurn("hi"))).action).toBe("respond");
+    expect(disk().gym.syncedAt).toBe(iso(t0 + 4 * MIN));
   });
 
   test("stopping the poller (graceful shutdown) writes the timestamps held in memory", async () => {
@@ -225,5 +260,40 @@ describe("gym reads that only move their timestamps", () => {
     await stop();
     expect(disk().gym.syncedAt).toBe(iso(t0 + 2 * MIN));
     expect(disk().gym.readAt).toBe(iso(t0 + 2 * MIN));
+  });
+});
+
+describe("a held gym read still releases what the clock opened (review r1 M1)", () => {
+  test("a chat held behind an overdue photo is released by an unchanged gym read after midnight", async () => {
+    const [d1, d2, d3] = ["2026-11-04", "2026-11-05", "2026-11-06"];
+    let wakes = 0;
+    setGateDeps({
+      now: () => clock,
+      wake: async () => {
+        wakes++;
+        return "sent";
+      },
+      bypassWords: () => "maple river otter",
+    });
+    // Photo checks from Nov 4. Everything is in except Nov 4's night teeth, overdue through Nov 5.
+    const filled = Object.fromEntries([`${d1}/shower`, `${d2}/morning-teeth`, `${d2}/night-teeth`, `${d2}/shower`].map((s) => [s, iso(at(d1, "20:00"))]));
+    await writeFile(file(), JSON.stringify({ ...disk(), startsAt: iso(at(d1, "00:00")), filled }));
+    resetGateCache();
+    clock = at(d2, "23:50");
+    expect(gateStatus().state).toBe("armed");
+    expect((await gateRequest(humanTurn("hello"))).action).toBe("respond");
+    expect(heldMessages().length).toBe(1);
+    clock = at(d2, "23:58");
+    await syncGym(gymHost); // the first read is written
+
+    // 00:00:30: Nov 4's overdue night teeth is no longer due; nothing else is until 05:00.
+    clock = at(d3, "00:00") + 30_000;
+    expect(gateStatus().state).not.toBe("armed");
+    const written = identity();
+    await syncGym(gymHost); // only the read stamps move: held, not written
+    expect(identity()).toBe(written);
+    expect(heldMessages().length).toBe(0);
+    for (let i = 0; i < 50 && !wakes; i++) await Bun.sleep(10);
+    expect(wakes).toBe(1);
   });
 });

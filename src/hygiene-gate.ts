@@ -132,6 +132,7 @@ import {
   emptyGym,
   evaluateGym,
   gymOutstanding,
+  missLocks,
   distanceM,
   gymPhotoWanted,
   recordGymPhoto,
@@ -144,6 +145,7 @@ import {
   when as vancouverLabel,
   type GymPlan,
   type GymState,
+  type PlanResult,
   type PlanEdit,
 } from "./gym";
 import { refreshIfDeciding, startGymSync, syncGym, upliftingToken, type GymSyncHost } from "./gym-sync";
@@ -314,13 +316,14 @@ const lastWritten = new Map<string, { text: string; ino: number; mtimeMs: number
 
 /**
  * A gym read that moves only `readAt`/`syncedAt` (same feed, same error state)
- * is held in memory and written at most this often: each 2-minute poll used to
- * rewrite the whole ~1 MB state file for two timestamps (Forge, Dec 7). Any other
- * gym change (a check-in, a session, a plan, an error set or cleared, a plan's
- * verdict) writes at once. Readers of the file (a restarted proxy, a handoff peer) can see a
- * `syncedAt` up to this plus one poll old, well under gym.ts FRESH_READ_MS; a
- * stale read fails open for the gym (gymOutstanding), never closed. Stopping the
- * poller writes what is held (startGymPolling).
+ * while the gym is quiet (holdGymStamps) is held in memory and written at most
+ * this often: each 2-minute poll used to rewrite the whole ~1 MB state file for
+ * two timestamps (Forge, Dec 7). Any other gym change (a check-in, a session, a
+ * plan, an error set or cleared, a plan's verdict) writes at once, and so does
+ * every read while a gym lock is live or due. Readers of the file (a restarted
+ * proxy, a handoff peer) can then see an older `syncedAt` only while nothing in
+ * the gym locks or can start locking on it. Stopping the poller writes what is
+ * held (startGymPolling).
  */
 export const GYM_STAMP_WRITE_MS = 5 * 60_000;
 type GymStamps = { path: string; readAt?: string; syncedAt?: string };
@@ -343,13 +346,30 @@ function overlayGymStamps(state: GateState, path: string): void {
 /**
  * Whether this gym edit moved only the read stamps, changed no plan's verdict
  * (a newer syncedAt is the evidence that turns a plan from upcoming to missed),
- * and the file's copy is recent enough to keep.
+ * the gym is quiet, and the file's copy is recent enough to keep.
+ *
+ * Quiet: no gym lock now and none that time alone can start. A held stamp must
+ * never extend a lock's freshness, or a crash would leave the file's older
+ * syncedAt to fail the lock open before FRESH_READ_MS from the last real read
+ * (review r1 H1). So no hold while any missed plan can still lock (missLocks; this
+ * covers every plan gymOutstanding returns, and ones a pause or travel day hides
+ * for now), or while any plan is past its deadline and not settled (in-progress
+ * or upcoming).
+ * A plan that is not locking when a stamp is held cannot start locking off it:
+ * a miss needs a read from at or after the plan's failedAt (>= its deadline,
+ * evaluateGym), and every held read was taken while no unsettled plan was past
+ * its deadline, so it predates them all. The read that proves a miss is past the
+ * deadline, so it is never held and is written at once.
  */
 function holdGymStamps(before: GymState, after: GymState, now: number): boolean {
   const path = statePath();
   const moved = STAMP_KEYS.filter((key) => before[key] !== after[key]);
   const rest = (gym: GymState) => JSON.stringify({ ...gym, readAt: undefined, syncedAt: undefined });
   if (!moved.length || rest(before) !== rest(after)) return false;
+  const results = evaluateGym(after, now);
+  const live = (r: PlanResult) =>
+    (r.status === "missed" && missLocks(r, now)) || ((r.status === "in-progress" || r.status === "upcoming") && r.deadline <= now);
+  if (results.some(live)) return false;
   const verdict = (gym: GymState) =>
     JSON.stringify([evaluateGym(gym, now).map((r) => [r.plan.id, r.status]), gymOutstanding(gym, now).length]);
   if (verdict(before) !== verdict(after)) return false;
@@ -1734,9 +1754,9 @@ async function mutateGym<T>(edit: (gym: GymState, now: number) => { changed: boo
     const before = structuredClone(state.gym);
     const { changed, result } = edit(state.gym, now);
     if (changed) {
-      // Only the read stamps moved: nothing the gate decides on changed, so no release either.
-      if (holdGymStamps(before, state.gym, now)) return result;
-      saveState(state);
+      // Only the read stamps moved: no rewrite. The release still runs: it serves the
+      // whole gate, and the clock may have opened it since the last decision (review r1 M1).
+      if (!holdGymStamps(before, state.gym, now)) saveState(state);
       release(state, now, reason);
     }
     return result;
