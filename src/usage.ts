@@ -276,6 +276,11 @@ export function openUsageDb(directory = stateDir()): Database {
   db = new Database(path, { create: true });
   dbPath = path;
   db.exec("PRAGMA journal_mode = WAL");
+  // No fsync per commit (FULL did one per turn on the writer thread; Forge stall
+  // #4, Dec 7). A power loss can roll back the newest commits and jsonl_offset
+  // with them; usage.jsonl still has those lines and the next sync imports them
+  // again (UNIQUE keys dedupe). Same trade as sessions.sqlite.
+  db.exec("PRAGMA synchronous = NORMAL");
   db.exec("PRAGMA busy_timeout = 2000");
   db.exec(`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
   db.exec(`CREATE TABLE IF NOT EXISTS turns (
