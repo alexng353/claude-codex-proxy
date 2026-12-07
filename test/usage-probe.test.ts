@@ -27,6 +27,12 @@ const HOUR = 3_600_000;
  * behind a test timeout.
  */
 const SPAWNS_TIMEOUT_MS = 60_000;
+/**
+ * How long a test polls for a timer's probe. Below SPAWNS_TIMEOUT_MS on purpose:
+ * bun fails a timed-out test but keeps running its body, so a poll bounded only
+ * by the test timeout would outlive its test (review r1 M1).
+ */
+const OBSERVE_DEADLINE_MS = 45_000;
 const report = (limits: unknown[]) =>
   JSON.stringify({
     type: "assistant",
@@ -43,8 +49,9 @@ const sh = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
  * blocked a proxy handoff. sh and cat start in a few ms however busy the box is.
  * The report is the recorded CLI 2.1.302 one; the weekly meter tells which
  * config dir the CLI ran under (95 for the base dir, 100 for `.../second`).
+ * With `usageFails` it records the call and exits 1, so the probe is unavailable.
  */
-async function fakeCli(version = "2.1.285") {
+async function fakeCli(version = "2.1.285", { usageFails = false } = {}) {
   const fixture = await readFile(join(import.meta.dir, "fixtures/cli-2.1.302/m-fresh200b.jsonl"), "utf8");
   const resetsAt = new Date(Date.now() + 48 * HOUR).toISOString();
   const render = (weekly: number) =>
@@ -70,7 +77,7 @@ for arg in "$@"; do [ "$arg" = --version ] && { echo ${sh(`${version} (Claude Co
   for arg in "$@"; do printf 'arg=%s\\n' "$arg"; done
   echo end
 } >> ${sh(join(root, "calls"))}
-case "\${CLAUDE_CONFIG_DIR-}" in
+${usageFails ? "exit 1\n" : ""}case "\${CLAUDE_CONFIG_DIR-}" in
   */second) exec cat ${sh(join(root, "usage-100.jsonl"))} ;;
   *) exec cat ${sh(join(root, "usage-95.jsonl"))} ;;
 esac
@@ -89,6 +96,24 @@ async function readCalls(): Promise<{ dir: string | null; args: string[] }[]> {
     else if (line === "end") calls.push(call!);
   }
   return calls;
+}
+
+/** stop() of every usage timer a test started; afterEach runs them all. */
+const timers: (() => Promise<unknown>)[] = [];
+function startTimer(env: Record<string, string | undefined>): () => Promise<unknown> {
+  const stop = startUsageProbe(env);
+  timers.push(stop);
+  return stop;
+}
+
+/** Poll until `done()` or `ms` pass, whichever is first; true when `done()` held. */
+async function waitFor(done: () => boolean, ms = OBSERVE_DEADLINE_MS): Promise<boolean> {
+  const deadline = Date.now() + ms;
+  while (!done()) {
+    if (Date.now() >= deadline) return false;
+    await Bun.sleep(20);
+  }
+  return true;
 }
 
 beforeAll(async () => {
@@ -113,10 +138,13 @@ beforeEach(async () => {
   resetAccountState();
   resetUsageProbe();
 });
-afterEach(() => {
+afterEach(async () => {
+  // A test that failed before its own stop() must not leave a timer (or the
+  // batch it started) running into the next test.
+  await Promise.all(timers.splice(0).map((stop) => stop()));
   resetAccountState();
   resetUsageProbe();
-});
+}, SPAWNS_TIMEOUT_MS);
 
 test("parses /usage into rate_limit_event window names", () => {
   const resets = new Date(Date.now() + HOUR).toISOString();
@@ -212,14 +240,32 @@ test("an old CLI is never sent /usage", async () => {
 
 test("the timer probes once at start and can be disabled", async () => {
   await fakeCli();
-  startUsageProbe({ USAGE_PROBE_DISABLE: "1", USAGE_PROBE_INITIAL_DELAY_MS: "0" })();
+  await startTimer({ USAGE_PROBE_DISABLE: "1", USAGE_PROBE_INITIAL_DELAY_MS: "0" })();
   await Bun.sleep(300);
   expect(existsSync(join(root, "calls"))).toBe(false);
-  const stop = startUsageProbe({ USAGE_PROBE_INITIAL_DELAY_MS: "0" });
-  // No fixed budget here: the test's timeout bounds the wait.
-  while (!accountStatus()[0].observedAt) await Bun.sleep(20);
-  await stop();
+  const stop = startTimer({ USAGE_PROBE_INITIAL_DELAY_MS: "0" });
+  let observed = false;
+  try {
+    observed = await waitFor(() => !!accountStatus()[0].observedAt);
+  } finally {
+    await stop();
+  }
+  if (!observed) throw new Error(`the timer's probe installed no usage within ${OBSERVE_DEADLINE_MS} ms`);
   expect(accountStatus()[0].windows.seven_day?.usedPercent).toBe(95);
+}, SPAWNS_TIMEOUT_MS);
+
+test("a timer probe that comes back unavailable installs nothing", async () => {
+  await fakeCli("2.1.285", { usageFails: true });
+  const stop = startTimer({ USAGE_PROBE_INITIAL_DELAY_MS: "0" });
+  let called = false;
+  try {
+    called = await waitFor(() => existsSync(join(root, "calls")));
+  } finally {
+    await stop(); // Also waits for the batch that made the call to finish.
+  }
+  if (!called) throw new Error(`the timer sent no /usage within ${OBSERVE_DEADLINE_MS} ms`);
+  expect((await readCalls()).map((call) => call.dir)).toEqual([join(root, "base")]);
+  expect(accountStatus()[0].observedAt).toBeNull();
 }, SPAWNS_TIMEOUT_MS);
 
 // alex-0230: two proxy copies during a handoff share one probe lease.
@@ -241,9 +287,9 @@ test("a batch skipped for another copy's lease does not stop later probes", asyn
 test("no probe runs while the old single copy (first move) is still draining", async () => {
   await fakeCli();
   const legacy = Bun.spawn(["sleep", "30"], { stdio: ["ignore", "ignore", "ignore"] });
-  const stop = startUsageProbe({ USAGE_PROBE_INITIAL_DELAY_MS: "0", LEGACY_PID: String(legacy.pid) });
+  const stop = startTimer({ USAGE_PROBE_INITIAL_DELAY_MS: "0", LEGACY_PID: String(legacy.pid) });
   await Bun.sleep(400);
-  stop();
+  await stop();
   legacy.kill("SIGKILL");
   expect(accountStatus()[0].observedAt).toBeNull();
   expect(existsSync(join(root, "calls"))).toBe(false);
