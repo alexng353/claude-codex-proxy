@@ -1,11 +1,11 @@
 import { dlopen, FFIType } from "bun:ffi";
 import { afterAll } from "bun:test";
 import {
-  closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, rmdirSync, unlinkSync,
-  writeFileSync, writeSync,
+  closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, rmdirSync,
+  unlinkSync, writeFileSync, writeSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 // Tests must never inherit live account or state paths, even without shell overrides.
 // The default scratch is RAM-backed: the code under test fsyncs on every request
@@ -77,17 +77,34 @@ function clear(dir: string): boolean {
 /**
  * After a last rmdir failed with the .lease already gone (an entry made meanwhile, a parent
  * we cannot write): makes a .lease again, so the dir is not left as one the sweep never
- * touches. Only while the path still leads to that same dir.
+ * touches. Only in that same dir: it is opened (no symlink), checked by dev and inode, and
+ * the .lease is made through the open dir, so a rename or swap of the path after the check
+ * cannot send it elsewhere (Linux: /proc/self/fd).
  */
 function restoreLease(dir: string, id: { dev: bigint; ino: bigint }): boolean {
+  let dfd: number | undefined;
   try {
-    const now = lstatSync(dir, { bigint: true });
+    dfd = openSync(dir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    const now = fstatSync(dfd, { bigint: true });
     if (now.dev !== id.dev || now.ino !== id.ino) return false;
-    closeSync(openSync(join(dir, ".lease"), constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600));
+    const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW;
+    closeSync(openSync(`/proc/self/fd/${dfd}/.lease`, flags, 0o600));
     return true;
   } catch {
     return false;
+  } finally {
+    if (dfd !== undefined) closeSync(dfd);
   }
+}
+
+// Tests only (preload-lease.test.ts): one entry made right before the last rmdir of the named
+// dir ("@root" for this run's root, else a dir name), so that rmdir fails with ENOTEMPTY at
+// exactly that point. Read once and taken out of the environment, so nothing else sees it.
+const lateEntryIn = process.env.PRELOAD_TEST_LATE_ENTRY;
+delete process.env.PRELOAD_TEST_LATE_ENTRY;
+function lateEntry(dir: string, isRoot: boolean) {
+  if (lateEntryIn && (isRoot ? lateEntryIn === "@root" : basename(dir) === lateEntryIn))
+    writeFileSync(join(dir, "late-entry"), "");
 }
 
 /** Removes `dir` unless a live process holds its .lease; its .lease goes last. */
@@ -113,6 +130,7 @@ function removeTree(dir: string): boolean {
     }
     unlinkSync(join(dir, ".lease"));
     try {
+      lateEntry(dir, false);
       rmdirSync(dir);
     } catch {
       restoreLease(dir, id);
@@ -142,6 +160,7 @@ afterAll(() => {
       }
       unlinkSync(join(root, ".lease"));
       try {
+        lateEntry(root, true);
         rmdirSync(root);
         return;
       } catch (error) {

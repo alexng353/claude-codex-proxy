@@ -133,52 +133,37 @@ test("a root whose last rmdir fails (parent not writable) gets its .lease back",
   }
 }, 30_000);
 
-/** A fixture that starts a detached writer filling `dir` with files until it is killed. */
-function writer(dir: string, pidFile: string): string {
-  return 'import { test } from "bun:test";\nimport { mkdirSync, writeFileSync } from "node:fs";\n' +
-    `test("starts a writer", async () => {\n  const dir = ${dir};\n  mkdirSync(dir, { recursive: true });\n` +
-    '  Bun.spawnSync(["sh", "-c", \'i=0; while :; do i=$((i+1)); : > "$1/w$i" 2>/dev/null || exit 0; done </dev/null >/dev/null 2>&1 & echo $! > "$2"\', "sh", dir, ' +
-    `${JSON.stringify(pidFile)}]);\n  await Bun.sleep(100);\n});\n`;
-}
-
-function stopWriter(pidFile: string) {
-  try {
-    process.kill(Number(readFileSync(pidFile, "utf8")), "SIGKILL");
-  } catch {}
-}
+// ENOTEMPTY at exactly the last rmdir: the preload's test-only hook makes one entry in the
+// named dir right after its .lease is unlinked. No writer process, nothing left running.
+const noop = 'import { test } from "bun:test";\ntest("noop", () => {});\n';
 
 test("a root whose last rmdir fails (ENOTEMPTY) gets its .lease back", () => {
-  const side = mkdtempSync(join(process.env.TMPDIR ?? "", "side-"));
-  const pid = join(side, "writer.pid");
-  try {
-    const { scratch, run, stderr } = nested({ "w.test.ts": writer("process.env.TMPDIR", pid) });
-    expect(run.exitCode).toBe(0);
-    const [root] = roots(scratch);
-    expect(root).toBeDefined();
-    expect(lstatSync(join(scratch, root, ".lease")).isFile()).toBe(true);
-    expect(stderr).toContain("ENOTEMPTY on the last rmdir");
-  } finally {
-    stopWriter(pid);
-  }
+  const { scratch, run, stderr } = nested({ "noop.test.ts": noop }, { PRELOAD_TEST_LATE_ENTRY: "@root" });
+  expect(run.exitCode).toBe(0);
+  const [root] = roots(scratch);
+  expect(root).toBeDefined();
+  expect(readdirSync(join(scratch, root)).sort()).toEqual([".lease", "late-entry"]);
+  expect(stderr).toContain("ENOTEMPTY on the last rmdir; its .lease was made again");
 }, 30_000);
 
 test("a dead nested root whose last rmdir fails (ENOTEMPTY) gets its .lease back", () => {
-  const side = mkdtempSync(join(process.env.TMPDIR ?? "", "side-"));
-  const pid = join(side, "writer.pid");
   const dead = 'import { test } from "bun:test";\nimport { mkdirSync, writeFileSync } from "node:fs";\n' +
     'test("leaves a dead nested run\'s root", () => {\n  mkdirSync(`${process.env.TMPDIR}/proxy-tests-dead01`);\n' +
-    '  writeFileSync(`${process.env.TMPDIR}/proxy-tests-dead01/.lease`, "");\n});\n';
-  try {
-    const { scratch, run } = nested({
-      "a.test.ts": dead,
-      "b.test.ts": writer("`${process.env.TMPDIR}/proxy-tests-dead01`", pid),
-    });
-    expect(run.exitCode).toBe(0);
-    const [root] = roots(scratch);
-    expect(root).toBeDefined();
-    expect(lstatSync(join(scratch, root, "proxy-tests-dead01/.lease")).isFile()).toBe(true);
-    expect(lstatSync(join(scratch, root, ".lease")).isFile()).toBe(true);
-  } finally {
-    stopWriter(pid);
-  }
+    '  writeFileSync(`${process.env.TMPDIR}/proxy-tests-dead01/.lease`, "");\n' +
+    '  writeFileSync(`${process.env.TMPDIR}/proxy-tests-dead01/work`, "w");\n});\n';
+  const { scratch, run } = nested({ "dead.test.ts": dead }, { PRELOAD_TEST_LATE_ENTRY: "proxy-tests-dead01" });
+  expect(run.exitCode).toBe(0);
+  const [root] = roots(scratch);
+  expect(root).toBeDefined(); // kept: a subtree did not go
+  expect(readdirSync(join(scratch, root, "proxy-tests-dead01")).sort()).toEqual([".lease", "late-entry"]);
+  expect(lstatSync(join(scratch, root, ".lease")).isFile()).toBe(true);
+}, 30_000);
+
+test("the late-entry hook is not passed on to code under test", () => {
+  const check = 'import { expect, test } from "bun:test";\n' +
+    'test("no hook in the env", () => expect(process.env.PRELOAD_TEST_LATE_ENTRY).toBeUndefined());\n';
+  const { scratch, run, stderr } = nested({ "check.test.ts": check }, { PRELOAD_TEST_LATE_ENTRY: "no-such-dir" });
+  expect(run.exitCode).toBe(0);
+  expect(stderr).toContain("1 pass");
+  expect(roots(scratch)).toEqual([]);
 }, 30_000);
