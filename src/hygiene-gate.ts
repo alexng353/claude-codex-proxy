@@ -298,6 +298,27 @@ const stateFields: Record<keyof GateState, true> = {
   screenTime: true, settingsLock: true, screenTimePause: true, adultFilter: true, bedtime: true,
 };
 
+/**
+ * The text this process last wrote to each state path, with the file's identity
+ * right after the write. A save whose text matches, while the file still has that
+ * identity, has nothing new for the disk and is skipped: rewriting ~1 MB through
+ * a rename for nothing was most of the gate's disk traffic (Forge stall #4, Dec 7).
+ * Any other writer (a handoff peer, a hand edit), a missing file or a failed
+ * write changes or clears the entry, so the next save writes.
+ */
+const lastWritten = new Map<string, { text: string; ino: number; mtimeMs: number; size: number }>();
+
+function unchangedOnDisk(path: string, text: string): boolean {
+  const last = lastWritten.get(path);
+  if (!last || last.text !== text) return false;
+  try {
+    const now = statSync(path);
+    if (now.ino === last.ino && now.mtimeMs === last.mtimeMs && now.size === last.size) return true;
+  } catch {}
+  lastWritten.delete(path);
+  return false;
+}
+
 function saveState(state: GateState): void {
   const path = statePath();
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
@@ -316,10 +337,16 @@ function saveState(state: GateState): void {
   state.bypass.history = state.bypass.history.filter((at) => Date.parse(at) >= cutoff);
   if (state.bypass.hygieneHistory) state.bypass.hygieneHistory = state.bypass.hygieneHistory.filter((at) => Date.parse(at) >= cutoff);
   if (state.moves) state.moves = state.moves.filter((m) => Date.parse(m.at) >= cutoff);
-  const temporary = `${path}.${process.pid}.tmp`;
-  writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
-  renameSync(temporary, path);
-  cache = { path, mtimeMs: statSync(path).mtimeMs, state };
+  const text = `${JSON.stringify(state, null, 2)}\n`;
+  if (!unchangedOnDisk(path, text)) {
+    lastWritten.delete(path);
+    const temporary = `${path}.${process.pid}.tmp`;
+    writeFileSync(temporary, text, { mode: 0o600 });
+    renameSync(temporary, path);
+    const written = statSync(path);
+    lastWritten.set(path, { text, ino: written.ino, mtimeMs: written.mtimeMs, size: written.size });
+  }
+  cache = { path, mtimeMs: lastWritten.get(path)!.mtimeMs, state };
   setZoneHistory(state.zones);
   sendNotices(state);
 }
@@ -459,6 +486,7 @@ export async function noteDeviceZone(raw: string): Promise<void> {
 /** For tests: forget the cached state so a new HYGIENE_GATE_STATE takes effect. */
 export function resetGateCache(): void {
   cache = null;
+  lastWritten.clear();
 }
 
 let queue: Promise<unknown> = Promise.resolve();
