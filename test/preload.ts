@@ -19,6 +19,7 @@ function defaultScratch(): string {
 const scratch = process.env.TMPDIR ?? defaultScratch();
 mkdirSync(scratch, { recursive: true, mode: 0o700 });
 const root = mkdtempSync(join(scratch, "proxy-tests-"));
+const rootId = lstatSync(root, { bigint: true });
 // A run killed before its exit hook leaks this dir into RAM (5.8 GB of them at the Dec 6
 // Forge I/O stall). today-tmpfs-test-sweep removes such a dir only once it can take this
 // flock, which the kernel drops when this process ends however it ends. The fd stays open
@@ -73,8 +74,30 @@ function clear(dir: string): boolean {
   return done;
 }
 
+/**
+ * After a last rmdir failed with the .lease already gone (an entry made meanwhile, a parent
+ * we cannot write): makes a .lease again, so the dir is not left as one the sweep never
+ * touches. Only while the path still leads to that same dir.
+ */
+function restoreLease(dir: string, id: { dev: bigint; ino: bigint }): boolean {
+  try {
+    const now = lstatSync(dir, { bigint: true });
+    if (now.dev !== id.dev || now.ino !== id.ino) return false;
+    closeSync(openSync(join(dir, ".lease"), constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Removes `dir` unless a live process holds its .lease; its .lease goes last. */
 function removeTree(dir: string): boolean {
+  let id: { dev: bigint; ino: bigint };
+  try {
+    id = lstatSync(dir, { bigint: true });
+  } catch {
+    return false;
+  }
   let fd: number | undefined;
   try {
     fd = openSync(join(dir, ".lease"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -84,8 +107,17 @@ function removeTree(dir: string): boolean {
   try {
     if (fd !== undefined && flock && flock(fd, LOCK_EX | LOCK_NB) !== 0) return false; // a live run
     if (!clear(dir)) return false;
-    if (fd !== undefined) unlinkSync(join(dir, ".lease"));
-    rmdirSync(dir);
+    if (fd === undefined) {
+      rmdirSync(dir);
+      return true;
+    }
+    unlinkSync(join(dir, ".lease"));
+    try {
+      rmdirSync(dir);
+    } catch {
+      restoreLease(dir, id);
+      return false;
+    }
     return true;
   } catch {
     return false;
@@ -98,14 +130,27 @@ function removeTree(dir: string): boolean {
 // afterAll in a preload runs once, after the last test file. The root's .lease goes last
 // and only when everything else went: a dir left without one is one the sweep never
 // removes. Whatever stays (an entry that would not go, a nested run still going) keeps the
-// lease, so today-tmpfs-test-sweep finishes it later. It never fails the run.
+// lease (made again if the last rmdir fails after the lease went), so today-tmpfs-test-sweep
+// finishes it later. It never fails the run.
 afterAll(() => {
+  let why = "a live nested run, or an entry that would not go; its .lease stays";
   try {
     if (clear(root)) {
-      if (flock) unlinkSync(join(root, ".lease"));
-      rmdirSync(root);
-      return;
+      if (!flock) {
+        rmdirSync(root);
+        return;
+      }
+      unlinkSync(join(root, ".lease"));
+      try {
+        rmdirSync(root);
+        return;
+      } catch (error) {
+        why = `${(error as NodeJS.ErrnoException).code} on the last rmdir; ` +
+          (restoreLease(root, rootId) ? "its .lease was made again" : "its .lease could NOT be made again");
+      }
     }
-  } catch {}
-  console.warn(`test preload: left ${root} with its .lease (a live nested run, or an entry that would not go)`);
+  } catch (error) {
+    why = `cleanup failed: ${error}`;
+  }
+  console.warn(`test preload: left ${root} (${why})`);
 });
