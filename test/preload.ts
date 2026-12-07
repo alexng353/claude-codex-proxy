@@ -1,4 +1,6 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { dlopen, FFIType } from "bun:ffi";
+import { afterAll } from "bun:test";
+import { constants, existsSync, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -14,6 +16,15 @@ function defaultScratch(): string {
 const scratch = process.env.TMPDIR ?? defaultScratch();
 mkdirSync(scratch, { recursive: true, mode: 0o700 });
 const root = mkdtempSync(join(scratch, "proxy-tests-"));
+// A run killed before its exit hook leaks this dir into RAM (5.8 GB of them at the Dec 6
+// Forge I/O stall). today-tmpfs-test-sweep removes such a dir only once it can take this
+// flock, which the kernel drops when this process ends however it ends. The fd stays open
+// for the life of the run on purpose. Its own flock, not src/filelock, so no code under
+// test can let it go.
+const lease = openSync(join(root, ".lease"), constants.O_RDWR | constants.O_CREAT | constants.O_EXCL, 0o600);
+const { flock } = dlopen("libc.so.6", { flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 } }).symbols;
+if (flock(lease, 2 /* LOCK_EX */) !== 0) throw new Error(`test preload: cannot lock ${root}/.lease`);
+writeSync(lease, String(process.pid));
 process.env.TODAY_DAEMON_BIN = join(root, "test-only-today-daemon");
 writeFileSync(process.env.TODAY_DAEMON_BIN, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
 process.env.TMPDIR = root;
@@ -31,4 +42,13 @@ delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
 delete process.env.HYGIENE_CAIRN_AGENT_CONFIG;
 // Shared scrubbers must not discover real credentials during fake CLI tests.
 process.env.SECRET_SCRUB_FILES = "";
-process.on("exit", () => rmSync(root, { recursive: true, force: true }));
+// bun test never fires process.on("exit") here (bun 1.4.3), so every run leaked this dir.
+// afterAll in a preload runs once, after the last test file. A failed removal (a child
+// still writing) must not fail the run: the lease lets today-tmpfs-test-sweep finish it.
+afterAll(() => {
+  try {
+    rmSync(root, { recursive: true, force: true });
+  } catch (error) {
+    console.warn(`test preload: left ${root}: ${error}`);
+  }
+});
