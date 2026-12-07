@@ -3,10 +3,10 @@ import { chmodSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSyn
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { GymState } from "../src/gym";
-import { setGymFetcher } from "../src/gym-sync";
+import { FRESH_READ_MS, gymOutstanding, type GymState, type UpliftingFeed } from "../src/gym";
+import { setGymFetcher, syncGym } from "../src/gym-sync";
 import { zonedTime } from "../src/hygiene";
-import { gymHost, loadState, resetGateCache, setGateDeps } from "../src/hygiene-gate";
+import { gymHost, loadState, resetGateCache, setGateDeps, startGymPolling } from "../src/hygiene-gate";
 
 // Forge stall #4 (Dec 7): hygiene-gate.json (~1 MB) was rewritten whole for saves that
 // changed nothing on disk. These tests pin which saves reach the disk.
@@ -135,5 +135,95 @@ describe("saveState writes only what changed", () => {
     await gymHost.apply(edit);
     expect(disk().gym.settings.earlyMin).toBe(9);
     expect(loadState().gym?.settings?.earlyMin).toBe(9);
+  });
+});
+
+describe("gym reads that only move their timestamps", () => {
+  const MIN = 60_000;
+  let feed: UpliftingFeed | Error;
+  const t0 = at(DAY, "12:00");
+  const poll = async (minutes: number) => {
+    clock = t0 + minutes * MIN;
+    await syncGym(gymHost);
+  };
+  const missedPlan = { id: `${DAY}-1`, start: iso(at(DAY, "10:00")), graceMin: 30, status: "planned", createdAt: iso(at(DAY, "08:00")), log: [] };
+
+  beforeEach(async () => {
+    feed = { checkins: [], workouts: [] };
+    setGymFetcher(async () => {
+      if (feed instanceof Error) throw feed;
+      return feed;
+    });
+    await writeFile(file(), JSON.stringify({ ...disk(), gym: { plans: [missedPlan], sessions: [], checkins: [] } }));
+    resetGateCache();
+    await poll(0); // the first read is written: there was no syncedAt
+  });
+
+  test("a read that changes only readAt/syncedAt is held in memory for up to 5 min, then written", async () => {
+    expect(disk().gym.syncedAt).toBe(iso(t0));
+    const written = identity();
+    await poll(2);
+    await poll(4.9);
+    expect(identity()).toBe(written);
+    expect(disk().gym.syncedAt).toBe(iso(t0));
+    // This process decides on the newest read.
+    expect(loadState().gym!.syncedAt).toBe(iso(t0 + 4.9 * MIN));
+    expect(loadState().gym!.readAt).toBe(iso(t0 + 4.9 * MIN));
+    await poll(6);
+    expect(disk().gym.syncedAt).toBe(iso(t0 + 6 * MIN));
+    expect(disk().gym.readAt).toBe(iso(t0 + 6 * MIN));
+  });
+
+  test("a read error, its clearing and a new check-in are written at once", async () => {
+    feed = new Error("Uplifting is down");
+    await poll(1);
+    expect(disk().gym.syncError).toBe("Uplifting is down");
+    expect(disk().gym.readAt).toBe(iso(t0 + MIN));
+    feed = { checkins: [], workouts: [] };
+    await poll(2);
+    expect(disk().gym.syncError).toBeUndefined();
+    expect(disk().gym.syncedAt).toBe(iso(t0 + 2 * MIN));
+    feed = {
+      checkins: [{ client_workout_id: "w1", kind: "start", at: iso(t0 + 2.5 * MIN) }],
+      workouts: [],
+    } as unknown as UpliftingFeed;
+    await poll(3);
+    expect(disk().gym.checkins.map((c: { clientId: string }) => c.clientId)).toEqual(["w1"]);
+    expect(disk().gym.syncedAt).toBe(iso(t0 + 3 * MIN));
+  });
+
+  test("a read that is the evidence of a miss (syncedAt passes the deadline) is written at once", async () => {
+    // Deadline 12:02 (start 11:32 + 30 min grace); the file's last read is 12:00.
+    const late = { ...missedPlan, id: `${DAY}-2`, start: iso(at(DAY, "11:32")) };
+    await writeFile(file(), JSON.stringify({ ...disk(), gym: { ...disk().gym, plans: [late] } }));
+    resetGateCache();
+    expect(gymOutstanding(loadState().gym!, t0 + 2.5 * MIN).length).toBe(0); // upcoming: no read after the deadline yet
+    await poll(2.5);
+    expect(disk().gym.syncedAt).toBe(iso(t0 + 2.5 * MIN));
+    resetGateCache(); // what a peer or a restart sees
+    expect(gymOutstanding(loadState().gym!, t0 + 2.5 * MIN).length).toBe(1);
+  });
+
+  test("a reader of the file (restart, handoff peer) at the worst-case age still sees a fresh read", async () => {
+    // The last read written is under 5 min old when the next 2-min poll comes; give a slow read 30 s more.
+    await poll(2);
+    await poll(4.9);
+    const worst = t0 + (5 + 2 + 0.5) * MIN;
+    expect(worst - t0).toBeLessThan(FRESH_READ_MS);
+    resetGateCache(); // a fresh process: only the file
+    clock = worst;
+    const gym = loadState().gym!;
+    expect(gym.syncedAt).toBe(iso(t0));
+    expect(gymOutstanding(gym, worst).length).toBe(1);
+  });
+
+  test("stopping the poller (graceful shutdown) writes the timestamps held in memory", async () => {
+    clock = t0 + 2 * MIN;
+    const stop = startGymPolling(3_600_000); // polls once now
+    await syncGym(gymHost); // the poll already in flight
+    expect(disk().gym.syncedAt).toBe(iso(t0));
+    await stop();
+    expect(disk().gym.syncedAt).toBe(iso(t0 + 2 * MIN));
+    expect(disk().gym.readAt).toBe(iso(t0 + 2 * MIN));
   });
 });

@@ -131,6 +131,7 @@ import {
   editPlan,
   emptyGym,
   evaluateGym,
+  gymOutstanding,
   distanceM,
   gymPhotoWanted,
   recordGymPhoto,
@@ -249,6 +250,7 @@ export function loadState(): GateState {
   } catch {}
   // A handoff peer can rename within the same mtime tick. Writers must see its bytes.
   if (!heldHere(`${path}.lock`) && cache && cache.path === path && cache.mtimeMs === mtimeMs) {
+    overlayGymStamps(cache.state, path);
     setZoneHistory(cache.state.zones);
     return repairView(cache.state);
   }
@@ -269,6 +271,8 @@ export function loadState(): GateState {
     r.credited = { by: m[2], reason: m[3], at: m[1] };
     delete r.manual;
   }
+  diskGymStamps = { path, readAt: state.gym?.readAt, syncedAt: state.gym?.syncedAt };
+  overlayGymStamps(state, path);
   cache = { path, mtimeMs, state };
   setZoneHistory(state.zones);
   return repairView(state);
@@ -307,6 +311,65 @@ const stateFields: Record<keyof GateState, true> = {
  * write changes or clears the entry, so the next save writes.
  */
 const lastWritten = new Map<string, { text: string; ino: number; mtimeMs: number; size: number }>();
+
+/**
+ * A gym read that moves only `readAt`/`syncedAt` (same feed, same error state)
+ * is held in memory and written at most this often: each 2-minute poll used to
+ * rewrite the whole ~1 MB state file for two timestamps (Forge, Dec 7). Any other
+ * gym change (a check-in, a session, a plan, an error set or cleared, a plan's
+ * verdict) writes at once. Readers of the file (a restarted proxy, a handoff peer) can see a
+ * `syncedAt` up to this plus one poll old, well under gym.ts FRESH_READ_MS; a
+ * stale read fails open for the gym (gymOutstanding), never closed. Stopping the
+ * poller writes what is held (startGymPolling).
+ */
+export const GYM_STAMP_WRITE_MS = 5 * 60_000;
+type GymStamps = { path: string; readAt?: string; syncedAt?: string };
+/** Read stamps newer than the file, applied over every load of that path. */
+let gymStamps: GymStamps | null = null;
+/** The stamps as the file has them (last read or written). */
+let diskGymStamps: GymStamps | null = null;
+
+const STAMP_KEYS = ["readAt", "syncedAt"] as const;
+
+function overlayGymStamps(state: GateState, path: string): void {
+  if (!gymStamps || gymStamps.path !== path || !state.gym) return;
+  for (const key of STAMP_KEYS) {
+    const held = gymStamps[key];
+    const current = state.gym[key];
+    if (held && !(current && Date.parse(current) >= Date.parse(held))) state.gym[key] = held;
+  }
+}
+
+/**
+ * Whether this gym edit moved only the read stamps, changed no plan's verdict
+ * (a newer syncedAt is the evidence that turns a plan from upcoming to missed),
+ * and the file's copy is recent enough to keep.
+ */
+function holdGymStamps(before: GymState, after: GymState, now: number): boolean {
+  const path = statePath();
+  const moved = STAMP_KEYS.filter((key) => before[key] !== after[key]);
+  const rest = (gym: GymState) => JSON.stringify({ ...gym, readAt: undefined, syncedAt: undefined });
+  if (!moved.length || rest(before) !== rest(after)) return false;
+  const verdict = (gym: GymState) =>
+    JSON.stringify([evaluateGym(gym, now).map((r) => [r.plan.id, r.status]), gymOutstanding(gym, now).length]);
+  if (verdict(before) !== verdict(after)) return false;
+  if (diskGymStamps?.path !== path) return false;
+  for (const key of moved) {
+    const onDisk = diskGymStamps[key];
+    if (!onDisk || !(now - Date.parse(onDisk) < GYM_STAMP_WRITE_MS)) return false;
+  }
+  gymStamps = { path, readAt: after.readAt, syncedAt: after.syncedAt };
+  return true;
+}
+
+/** Write read stamps held in memory (graceful shutdown). */
+export async function flushGymStamps(): Promise<void> {
+  if (!gymStamps) return;
+  await serialized(async () => {
+    if (!gymStamps || gymStamps.path !== statePath()) return;
+    saveState(structuredClone(loadState()));
+  });
+}
 
 function unchangedOnDisk(path: string, text: string): boolean {
   const last = lastWritten.get(path);
@@ -347,6 +410,9 @@ function saveState(state: GateState): void {
     lastWritten.set(path, { text, ino: written.ino, mtimeMs: written.mtimeMs, size: written.size });
   }
   cache = { path, mtimeMs: lastWritten.get(path)!.mtimeMs, state };
+  diskGymStamps = { path, readAt: state.gym?.readAt, syncedAt: state.gym?.syncedAt };
+  if (gymStamps?.path === path && STAMP_KEYS.every((key) => !gymStamps![key] || state.gym?.[key] === gymStamps![key]))
+    gymStamps = null;
   setZoneHistory(state.zones);
   sendNotices(state);
 }
@@ -487,6 +553,8 @@ export async function noteDeviceZone(raw: string): Promise<void> {
 export function resetGateCache(): void {
   cache = null;
   lastWritten.clear();
+  gymStamps = null;
+  diskGymStamps = null;
 }
 
 let queue: Promise<unknown> = Promise.resolve();
@@ -1663,8 +1731,11 @@ async function mutateGym<T>(edit: (gym: GymState, now: number) => { changed: boo
     const state = structuredClone(loadState());
     const now = deps.now();
     state.gym ??= emptyGym();
+    const before = structuredClone(state.gym);
     const { changed, result } = edit(state.gym, now);
     if (changed) {
+      // Only the read stamps moved: nothing the gate decides on changed, so no release either.
+      if (holdGymStamps(before, state.gym, now)) return result;
       saveState(state);
       release(state, now, reason);
     }
@@ -1697,7 +1768,11 @@ export const gymHost: GymSyncHost = {
 /** Polls Uplifting while there are plans (authority only; followers ask the authority). */
 export function startGymPolling(intervalMs?: number): () => Promise<void> {
   if (remoteGate()) return async () => {};
-  return startGymSync(gymHost, intervalMs);
+  const stop = startGymSync(gymHost, intervalMs);
+  return async () => {
+    await stop();
+    await flushGymStamps();
+  };
 }
 
 /**
