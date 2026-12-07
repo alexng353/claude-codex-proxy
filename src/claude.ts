@@ -57,6 +57,7 @@ import { markThreadInFlight } from "./in-flight";
 import { codexSpawnCorrection, noteAgentCodexStarts } from "./codex-cap";
 import { NativeToolGuard, newNudgeState, noteThirdPerson, type NudgeState } from "./native-tools";
 import { recordForkSource, retireForkSourcesOf } from "./prediction-fork";
+import { recordWorkerEvent, type CloseReason } from "./worker-events";
 import {
   conversationRequest,
   deltaRequest,
@@ -372,6 +373,13 @@ class ClaudeWorker {
    * what the transcript holds, so a prediction fork can find its entry. Unset when
    * the answer came without one (then the transcript has no entry for it). */
   private rawAnswer: string | undefined;
+  /** Server-owned rulings (runIsolatedClaude): no session, no telemetry. */
+  private readonly ephemeral: boolean;
+  private readonly startedAt = Date.now();
+  private parkedAt: number | undefined;
+  /** A run is in progress, for the launch line's count of parallel workers. */
+  private busy = false;
+  private closeLogged = false;
 
   constructor(
     request: ResponsesRequest,
@@ -381,6 +389,7 @@ class ClaudeWorker {
     ephemeral = false,
   ) {
     this.account = account;
+    this.ephemeral = ephemeral;
     const credentials = credentialStatus(account);
     this.spawnCredentials = credentials.version;
     this.spawnAuthMode = credentials.authMode;
@@ -425,6 +434,8 @@ class ClaudeWorker {
       this.closed = true;
       idleWorkers.delete(this);
       liveWorkers.delete(this);
+      // Exited before anything closed it: the CLI died or quit by itself.
+      this.recordClose("process-exit");
       if (this.pending) {
         const message =
           this.stderr.trim() || `Claude CLI exited with code ${exitCode}`;
@@ -445,6 +456,22 @@ class ClaudeWorker {
     this.turn = turn;
     if (turn.tally) turn.tally.runs++;
     turn.account = this.account;
+    if (this.workerTurn === 0 && !this.ephemeral)
+      recordWorkerEvent({
+        kind: "launch",
+        ts: Date.now(),
+        worker: this.workerId,
+        thread: turn.threadId,
+        session: this.sessionId,
+        resumed_from: this.resumedFrom,
+        account: this.account.name,
+        model: this.model,
+        parallel: turn.threadId
+          ? [...liveWorkers].filter((other) => other !== this && other.busy && other.turn.threadId === turn.threadId).length
+          : 0,
+      });
+    this.busy = true;
+    this.parkedAt = undefined;
     // The chat moved past its last answer (a new turn, a correction, a compaction):
     // no prediction may fork it any more until this worker parks a final answer again.
     if (turn.threadId) recordForkSource(turn.threadId, undefined);
@@ -469,7 +496,7 @@ class ClaudeWorker {
     const timeoutMs = Number(process.env.CLAUDE_TIMEOUT_MS ?? 900_000);
     return await new Promise<ClaudeResult>((resolve, reject) => {
       const timeout = setTimeout(
-        () => this.fail(new Error(`Claude CLI timed out after ${timeoutMs}ms`)),
+        () => this.fail(new Error(`Claude CLI timed out after ${timeoutMs}ms`), "timeout"),
         timeoutMs,
       );
       this.pending = {
@@ -494,6 +521,8 @@ class ClaudeWorker {
   /** Park the worker until the conversation's next request, or evict it. */
   park(input: ResponseInputItem[], lastTurn: LastTurn): void {
     if (this.closed) return;
+    this.busy = false;
+    this.parkedAt = Date.now();
     this.seenCount = input.length;
     this.prefixHash = prefixHash(input, input.length);
     this.lastTurn = lastTurn;
@@ -539,27 +568,48 @@ class ClaudeWorker {
     const maxIdle = Number(process.env.CLAUDE_MAX_IDLE_WORKERS ?? 8);
     for (const oldest of idleWorkers) {
       if (idleWorkers.size <= maxIdle) break;
-      oldest.close();
+      oldest.close("evicted");
     }
     // Claude Code writes cache entries with a 1-hour TTL; keep the process just
     // under that so a user returning within the hour still hits its cache.
     const idleMs = Number(process.env.CLAUDE_SESSION_IDLE_MS ?? 3_300_000);
-    this.idleTimer = setTimeout(() => this.close(), idleMs);
+    this.idleTimer = setTimeout(() => this.close("idle-expiry"), idleMs);
     this.idleTimer.unref?.();
   }
 
-  close(): void {
+  /** Close the worker; the first close's `reason` is logged (worker-events.ts). */
+  close(reason: CloseReason): void {
     idleWorkers.delete(this);
     if (this.closed) return;
     this.closed = true;
+    this.busy = false;
+    this.recordClose(reason);
     if (this.idleTimer) clearTimeout(this.idleTimer);
     try {
       this.subprocess.stdin.end();
     } catch {}
   }
 
-  abort(): void {
-    this.close();
+  private recordClose(reason: CloseReason): void {
+    if (this.closeLogged || this.ephemeral) return;
+    this.closeLogged = true;
+    const now = Date.now();
+    recordWorkerEvent({
+      kind: "close",
+      ts: now,
+      worker: this.workerId,
+      thread: this.turn.threadId,
+      session: this.sessionId,
+      account: this.account.name,
+      reason,
+      idle_ms: this.parkedAt === undefined ? null : now - this.parkedAt,
+      turns: this.workerTurn,
+      age_ms: now - this.startedAt,
+    });
+  }
+
+  abort(reason: CloseReason): void {
+    this.close(reason);
     try {
       this.subprocess.kill();
     } catch {}
@@ -570,10 +620,10 @@ class ClaudeWorker {
     try { this.subprocess.kill("SIGKILL"); } catch {}
   }
 
-  private fail(cause: unknown): void {
+  private fail(cause: unknown, reason: CloseReason = "error"): void {
     const pending = this.pending;
     this.pending = undefined;
-    this.abort();
+    this.abort(reason);
     pending?.reject(cause instanceof Error ? cause : new Error(String(cause)));
   }
 
@@ -772,7 +822,7 @@ function claimWorker(
     const changedAuth = worker.spawnAuthMode !== credentials.authMode ||
       (worker.spawnAuthMode === "token" && worker.spawnCredentials !== credentials.version);
     if (changedAuth || isUnavailable(worker.account)) {
-      worker.close();
+      worker.close(changedAuth ? "auth-changed" : "account-unavailable");
       continue;
     }
     if (
@@ -900,7 +950,7 @@ function failoverAccount(
 
 /** Close idle workers; their sessions stay resumable. Used on shutdown and in tests. */
 export function closeIdleWorkers(): void {
-  for (const worker of [...idleWorkers]) worker.close();
+  for (const worker of [...idleWorkers]) worker.close("shutdown");
 }
 
 function toolSignature(request: ResponsesRequest): string {
@@ -1122,12 +1172,12 @@ async function runClaudeTurn(
       try {
         result = await worker.run(prepared.content, turn, attempt);
       } catch (error) {
-        worker.close();
         const next = failoverAccount(
           turn.requestId,
           worker.account,
           errorCategory(error),
         );
+        worker.close(next ? "failover" : "error");
         if (next) {
           worker = await replayWorker(next);
           continue;
@@ -1147,7 +1197,7 @@ async function runClaudeTurn(
         // The estimate was optimistic (or a resumed session outgrew Claude's
         // window): replay once more with the error's own sizes as the scale.
         shrunk = true;
-        worker.close();
+        worker.close("prompt-too-long");
         await prepared.cleanup();
         const sent = delta ? replayTokens(request) : replaySent;
         prepared = await replayPrompt(retryBudget(sent, tooLong, request.model));
@@ -1162,13 +1212,13 @@ async function runClaudeTurn(
         failureCategory(result.api_error_status, resultErrorText(result)),
       );
       if (!next) break;
-      worker.close();
+      worker.close("failover");
       // Keep the original checkpoint and delta across every rejected account.
       worker = await replayWorker(next);
     }
     structured = parseStructuredOutput(result);
   } catch (error) {
-    worker.close();
+    worker.close("error");
     throw error;
   } finally {
     await prepared.cleanup();
@@ -1255,7 +1305,7 @@ async function corrected(
       structured = parseStructuredOutput(result);
     }
   } catch (error) {
-    worker.close();
+    worker.close("correction-failed");
     throw error;
   }
 }
@@ -1294,7 +1344,7 @@ async function compactionOutput(
       : undefined,
   native);
   // The summary replaces this history, so no later request can extend this worker.
-  worker.close();
+  worker.close("compacted");
   return {
     text: "",
     toolCalls: [],
