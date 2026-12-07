@@ -63,6 +63,9 @@ export function setGymFetcher(next: FeedFetcher = httpFetcher): void {
   lastAttempt = 0;
   inflight = null;
   inflightSince = 0;
+  // A read an earlier test left hanging (a fetcher that never answers) must not
+  // hold this test's stop for its 20 s bound: bun runs every file in one process.
+  running.clear();
 }
 
 /**
