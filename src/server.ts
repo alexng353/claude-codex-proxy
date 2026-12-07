@@ -14,6 +14,7 @@ import { healthInfo, isDraining, runningCommit, setDraining } from "./handoff";
 import { drainPerpetual, perpetualBusy } from "./perpetual";
 import { startUsageProbe } from "./usage-probe";
 import { drainUsage } from "./usage";
+import { flushWorkerEvents } from "./worker-events";
 import { startKeepwarm } from "./keepwarm";
 import { startZoneCheck } from "./zone-check";
 
@@ -124,6 +125,8 @@ async function drain(signal: string): Promise<void> {
   // Usage records are written on their own thread. Never exit with one
   // unwritten: past 30 s the rest are written inline.
   await drainUsage(30_000);
+  // Worker launch/close lines are queued too (worker-events.ts); bounded like usage.
+  await flushWorkerEvents(10_000);
   console.log("Drained: every request finished");
   own?.stop(true);
   process.exit(0);

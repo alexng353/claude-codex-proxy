@@ -653,6 +653,19 @@ class ClaudeWorker {
     });
   }
 
+  /** This worker's turn is replayed on `next` (worker-events.ts, WorkerFailover). */
+  noteFailover(next: Account): void {
+    if (this.ephemeral) return;
+    recordWorkerEvent({
+      kind: "failover",
+      ts: Date.now(),
+      worker: this.workerId,
+      thread: this.turn.threadId,
+      from: this.account.name,
+      to: next.name,
+    });
+  }
+
   abort(reason: CloseReason): void {
     this.close(reason);
     try {
@@ -1216,13 +1229,15 @@ async function runClaudeTurn(
       try {
         result = await worker.run(prepared.content, turn, attempt);
       } catch (error) {
+        // Closed first, as before telemetry; the failover event below records a replay.
+        worker.close("error");
         const next = failoverAccount(
           turn.requestId,
           worker.account,
           errorCategory(error),
         );
-        worker.close(next ? "failover" : "error");
         if (next) {
+          worker.noteFailover(next);
           worker = await replayWorker(next);
           continue;
         }
@@ -1257,6 +1272,7 @@ async function runClaudeTurn(
       );
       if (!next) break;
       worker.close("failover");
+      worker.noteFailover(next);
       // Keep the original checkpoint and delta across every rejected account.
       worker = await replayWorker(next);
     }

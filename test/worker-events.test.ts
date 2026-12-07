@@ -7,15 +7,31 @@ import { coldRecreates, type UsageTurn, type WorkerEvent } from "../src/worker-e
 
 /**
  * A fake Claude CLI that answers each line. "slow turn" takes 400 ms; "then exit"
- * answers and then quits by itself.
+ * answers and then quits by itself. On the default account (not `spare`): "auth expire"
+ * exits with an expired-OAuth error on stderr; "too long" fails the first launch with
+ * Claude's prompt-too-long error. "bad tool" keeps calling a tool that doesn't exist.
  */
 async function fakeCli(root: string) {
   const fake = join(root, "fake.mjs");
   await writeFile(fake, `#!${process.execPath}
+import { existsSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
+const spare = process.env.CLAUDE_CONFIG_DIR.endsWith("/spare");
+const marker = ${JSON.stringify(join(root, "too-long.done"))};
+let badTool = false;
 for await (const line of createInterface({ input: process.stdin })) {
   if (line.includes("slow turn")) await new Promise((resolve) => setTimeout(resolve, 400));
-  const output = { text: "done for now", tool_calls: [] };
+  if (!spare && line.includes("auth expire")) {
+    console.error("Failed to authenticate. API Error: 401 OAuth access token has expired. Re-authenticate to continue.");
+    process.exit(1);
+  }
+  if (line.includes("too long") && !existsSync(marker)) {
+    writeFileSync(marker, "1");
+    console.log(JSON.stringify({ type: "result", is_error: true, result: "Prompt is too long: 250,000 tokens > 200,000 maximum" }));
+    continue;
+  }
+  if (line.includes("bad tool")) badTool = true;
+  const output = badTool ? { text: "", tool_calls: [{ name: "nope", arguments: "{}" }] } : { text: "done for now", tool_calls: [] };
   console.log(JSON.stringify({ type: "result", is_error: false, structured_output: output,
     usage: { input_tokens: 15, cache_read_input_tokens: 5000, cache_creation_input_tokens: 1000, output_tokens: 40 } }));
   if (line.includes("then exit")) process.exit(0);
@@ -25,9 +41,12 @@ for await (const line of createInterface({ input: process.stdin })) {
   return fake;
 }
 
-const KEYS = ["CLAUDE_BIN", "CLAUDE_CONFIG_DIR", "PROXY_STATE_DIR", "CLAUDE_SESSION_IDLE_MS", "CLAUDE_MAX_IDLE_WORKERS", "CLAUDE_TIMEOUT_MS"];
+const KEYS = [
+  "CLAUDE_BIN", "CLAUDE_CONFIG_DIR", "PROXY_STATE_DIR", "CLAUDE_SESSION_IDLE_MS", "CLAUDE_MAX_IDLE_WORKERS", "CLAUDE_TIMEOUT_MS",
+  "WORKER_EVENTS_MAX_QUEUE", "WORKER_EVENTS_MAX_BYTES",
+];
 
-async function withProxy<T>(body: (state: string) => Promise<T>): Promise<T> {
+async function withProxy<T>(body: (state: string, root: string) => Promise<T>): Promise<T> {
   const root = await mkdtemp(join(tmpdir(), "worker-events-"));
   const state = join(root, "state");
   await mkdir(join(root, "base"), { recursive: true });
@@ -39,10 +58,14 @@ async function withProxy<T>(body: (state: string) => Promise<T>): Promise<T> {
   const { closeIdleWorkers } = await import("../src/claude");
   const { resetAccountState } = await import("../src/accounts");
   try {
-    return await body(state);
+    return await body(state, root);
   } finally {
     closeIdleWorkers();
     resetAccountState();
+    // Nothing a test queued may land in the next test's state dir.
+    const module = (await import("../src/worker-events")) as Record<string, any>;
+    if (module.workerEventsTestHooks) module.workerEventsTestHooks.write = undefined;
+    await module.flushWorkerEvents?.(5_000);
     for (const [key, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
@@ -52,6 +75,8 @@ async function withProxy<T>(body: (state: string) => Promise<T>): Promise<T> {
 }
 
 const events = async (state: string): Promise<WorkerEvent[]> => {
+  // Events are written off the request thread: wait for the queue (new code only).
+  await ((await import("../src/worker-events")) as Record<string, any>).flushWorkerEvents?.(5_000);
   const path = join(state, "worker-events.jsonl");
   return existsSync(path) ? (await readFile(path, "utf8")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : [];
 };
@@ -208,4 +233,167 @@ test("cold recreates are split by why the chat's previous worker went away", () 
   });
   // The window's start: earlier turns are context only.
   expect(coldRecreates(turns, events, 3_600_000, t0 + 600_500).cold).toBe(1);
+});
+
+// Review r1 (Carson) fixes.
+
+const MIN = 60_000;
+const coldTurn = { cacheRead: 600, cacheWrite: 100_000 };
+const warmTurn = { cacheRead: 50_000, cacheWrite: 1_000 };
+
+test("r1-M2: a close after the replacement launched never explains it (long first turn)", () => {
+  const t0 = 1_000_000;
+  // A parks at t0. B launches at 54 min on an incompatible history, runs 2 min, and
+  // finishes cold at 56 min; A only expires at 55 min, after B launched.
+  const turns: UsageTurn[] = [
+    { ts: t0, thread: "a", worker: "A", workerTurn: 1, ...warmTurn, costUsd: 0.1 },
+    { ts: t0 + 56 * MIN, thread: "a", worker: "B", workerTurn: 1, ...coldTurn, costUsd: 2 },
+  ];
+  const events: WorkerEvent[] = [
+    { kind: "launch", ts: t0 + 54 * MIN, worker: "B", thread: "a", session: "B", account: "x", model: "m", parallel: 0 },
+    { kind: "close", ts: t0 + 55 * MIN, worker: "A", thread: "a", session: "A", account: "x", reason: "idle-expiry", idle_ms: 55 * MIN, turns: 1, age_ms: 55 * MIN },
+  ];
+  expect(coldRecreates(turns, events).byReason).toEqual({ unknown: { cold: 1, usd: 2 } });
+});
+
+test("r1-M1: a replay on another account is attributed to failover, whatever closed the old worker", () => {
+  const t0 = 1_000_000;
+  const turns: UsageTurn[] = [
+    { ts: t0, thread: "f", worker: "f1", workerTurn: 1, ...warmTurn, costUsd: 0.1 },
+    { ts: t0 + 2 * MIN, thread: "f", worker: "f2", workerTurn: 1, ...coldTurn, costUsd: 3 },
+  ];
+  const events = [
+    { kind: "close", ts: t0 + MIN, worker: "f1", thread: "f", session: "f1", account: "default", reason: "process-exit", idle_ms: null, turns: 2, age_ms: MIN },
+    { kind: "failover", ts: t0 + MIN + 1, worker: "f1", thread: "f", from: "default", to: "spare" },
+    { kind: "launch", ts: t0 + MIN + 2, worker: "f2", thread: "f", session: "f2", account: "spare", model: "m", parallel: 0 },
+  ] as WorkerEvent[];
+  expect(coldRecreates(turns, events).byReason).toEqual({ failover: { cold: 1, usd: 3 } });
+});
+
+test("r1-M1: an expired-OAuth exit on stderr logs the old worker's failover to the spare account", async () => {
+  await withProxy(async (state) => {
+    await mkdir(join(state, "accounts/spare"), { recursive: true });
+    await writeFile(join(state, "accounts/spare/.credentials.json"), "{}");
+    const thread = crypto.randomUUID();
+    expect((await turn(thread, "auth expire")).account).toBe("spare");
+    const list = await until(() => events(state), (value) => value.some((event) => event.kind === "close"));
+    const [first, second] = list.filter((event) => event.kind === "launch");
+    expect(first).toMatchObject({ account: "default", thread });
+    expect(second).toMatchObject({ account: "spare", thread });
+    expect(list.find((event) => (event.kind as string) === "failover"))
+      .toMatchObject({ worker: first!.worker, thread, from: "default", to: "spare" });
+  });
+});
+
+test("r1-M3: a worker whose account credentials changed closes as auth-changed when the chat comes back", async () => {
+  await withProxy(async (state, root) => {
+    const thread = crypto.randomUUID();
+    await turn(thread);
+    // The default account switches from its login to an installed token.
+    await writeFile(join(root, "base", "oauth-token"), "fake-token", { mode: 0o600 });
+    const { runClaude } = await import("../src/claude");
+    await runClaude({
+      model: "sonnet",
+      input: [{ role: "user", content: "do the thing" }, { role: "assistant", content: "done for now" }, { role: "user", content: "next" }],
+      prompt_cache_key: thread,
+    });
+    expect((await closes(state)).map((close) => close.reason)).toEqual(["auth-changed"]);
+  });
+});
+
+test("r1-M3: a prompt Claude finds too long closes its worker as prompt-too-long", async () => {
+  await withProxy(async (state) => {
+    const thread = crypto.randomUUID();
+    expect((await turn(thread, "far too long")).text).toBe("done for now");
+    expect((await closes(state)).map((close) => close.reason)).toEqual(["prompt-too-long"]);
+    expect(await launches(state)).toHaveLength(2);
+  });
+});
+
+test("r1-M3: a worker that never fixes its answer closes as correction-failed", async () => {
+  await withProxy(async (state) => {
+    const { runClaude } = await import("../src/claude");
+    const tools = [{ type: "function", name: "valid", parameters: { type: "object", properties: {} } }];
+    await expect(runClaude({ model: "sonnet", input: "bad tool", prompt_cache_key: crypto.randomUUID(), tools })).rejects.toThrow();
+    expect((await closes(state)).map((close) => close.reason)).toEqual(["correction-failed"]);
+  });
+});
+
+test("r1-M3: a compaction turn closes its worker as compacted", async () => {
+  await withProxy(async (state) => {
+    const { runClaude } = await import("../src/claude");
+    await runClaude({
+      model: "sonnet",
+      input: [{ role: "user", content: "summarize" }, { type: "compaction_trigger" }],
+      prompt_cache_key: crypto.randomUUID(),
+    } as never);
+    expect((await closes(state)).map((close) => close.reason)).toEqual(["compacted"]);
+  });
+});
+
+test("r1-M3: an isolated hygiene ruling logs no launch and no close", async () => {
+  await withProxy(async (state) => {
+    const { runIsolatedClaude } = await import("../src/claude");
+    await runIsolatedClaude({ model: "sonnet", input: "rule on this" }, new AbortController().signal);
+    await Bun.sleep(100);
+    expect(await events(state)).toEqual([]);
+  });
+});
+
+test("r1-H1: a blocked event writer delays no launch, no timeout kill and no /health", async () => {
+  await withProxy(async (state) => {
+    const module = (await import("../src/worker-events")) as Record<string, any>;
+    const writes: string[] = [];
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => (release = resolve));
+    module.workerEventsTestHooks.write = async (_path: string, data: string) => {
+      writes.push(data);
+      await blocked;
+    };
+    const started = Date.now();
+    expect((await turn(crypto.randomUUID())).text).toBe("done for now");
+    process.env.CLAUDE_TIMEOUT_MS = "100";
+    await expect(turn(crypto.randomUUID(), "slow turn")).rejects.toThrow(/timed out/);
+    const { handleRequest } = await import("../src/app");
+    expect((await handleRequest(new Request("http://127.0.0.1:3456/health"), "127.0.0.1")).status).toBe(200);
+    expect(Date.now() - started).toBeLessThan(3_000);
+    // The writer took the first batch and is stuck in it; nothing reached the file.
+    expect(writes.join("")).toContain('"kind":"launch"');
+    expect(existsSync(join(state, "worker-events.jsonl"))).toBe(false);
+    module.workerEventsTestHooks.write = undefined;
+    release();
+    const reasons = (await until(() => closes(state), (list) => list.length > 0)).map((close) => close.reason);
+    expect(reasons).toContain("timeout");
+  });
+});
+
+test("r1-H1: past the queue bound, events are dropped and counted, never blocking", async () => {
+  await withProxy(async (state) => {
+    process.env.WORKER_EVENTS_MAX_QUEUE = "3";
+    const module = (await import("../src/worker-events")) as Record<string, any>;
+    for (let i = 0; i < 10; i++)
+      module.recordWorkerEvent({ kind: "launch", ts: i, worker: `w${i}`, session: "s", account: "a", model: "m", parallel: 0 });
+    const list = (await events(state)) as Array<Record<string, any>>;
+    const kept = list.filter((event) => event.kind === "launch").length;
+    const dropped = list.filter((event) => event.kind === "dropped").reduce((sum, event) => sum + event.count, 0);
+    expect(kept).toBe(3);
+    expect(dropped).toBe(7);
+  });
+});
+
+test("r1-Low: the file rotates past its size cap and the report reads both files", async () => {
+  await withProxy(async (state) => {
+    process.env.WORKER_EVENTS_MAX_BYTES = "200";
+    const module = (await import("../src/worker-events")) as Record<string, any>;
+    for (let i = 0; i < 4; i++) {
+      module.recordWorkerEvent({ kind: "launch", ts: i, worker: `w${i}`, session: "s", account: "a", model: "m", parallel: 0 });
+      await module.flushWorkerEvents(5_000);
+    }
+    expect(existsSync(join(state, "worker-events.jsonl.1"))).toBe(true);
+    const read = module.readWorkerEvents(state, 0, 10) as WorkerEvent[];
+    expect(read.map((event) => event.worker).sort()).toEqual(["w0", "w1", "w2", "w3"].slice(-read.length).sort());
+    expect(read.length).toBeGreaterThanOrEqual(2);
+    // The window: only events at or after `since`.
+    expect((module.readWorkerEvents(state, 3, 10) as WorkerEvent[]).map((event) => event.worker)).toEqual(["w3"]);
+  });
 });

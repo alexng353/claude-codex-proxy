@@ -6,10 +6,9 @@
  * over the week after step 2.
  */
 import { Database } from "bun:sqlite";
-import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { stateDir } from "../src/sessions";
-import { coldRecreates, type UsageTurn, type WorkerEvent } from "../src/worker-events";
+import { coldRecreates, readWorkerEvents, type UsageTurn } from "../src/worker-events";
 
 const arg = (name: string) => {
   const at = process.argv.indexOf(name);
@@ -28,16 +27,8 @@ const turns = (db.query(
    FROM turns WHERE ts >= ? AND ts < ? AND thread_id IS NOT NULL ORDER BY ts`,
 ).all(since - 3_600_000, until) as UsageTurn[]);
 db.close();
-const eventsPath = join(dir, "worker-events.jsonl");
-const events: WorkerEvent[] = existsSync(eventsPath)
-  ? readFileSync(eventsPath, "utf8").split("\n").flatMap((line) => {
-      try {
-        return line ? [JSON.parse(line) as WorkerEvent] : [];
-      } catch {
-        return [];
-      }
-    })
-  : [];
+// Both generations (worker-events.jsonl.1 and the live file), only the window and its lead hour.
+const events = readWorkerEvents(dir, since - 3_600_000, until);
 // Only recreates inside the window count; the hour before only supplies previous turns.
 const report = coldRecreates(turns, events, 3_600_000, since);
 console.log(JSON.stringify({

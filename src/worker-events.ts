@@ -11,8 +11,16 @@
  *
  * coldRecreates() reads these lines with usage turns for the before/after report
  * (scripts/worker-cold-report.ts).
+ *
+ * Nothing here touches the disk on the request thread (review r1, H1): a launch or a
+ * close only queues its line, and one async append at a time drains the queue (the
+ * write runs on libuv's pool, so a stalled disk holds one pool thread, never the event
+ * loop). Past WORKER_EVENTS_MAX_QUEUE lines the newest are dropped and counted; the
+ * count goes out as a `dropped` line. Past WORKER_EVENTS_MAX_BYTES the file moves to
+ * worker-events.jsonl.1 (one generation kept). A line still queued is lost on a crash.
  */
-import { appendFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { appendFile, rename, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { stateDir } from "./sessions";
 
@@ -59,15 +67,120 @@ export type WorkerClose = {
   age_ms: number;
 };
 
-export type WorkerEvent = WorkerLaunch | WorkerClose;
+/**
+ * The worker's turn was replayed on another account (review r1, M1). Logged apart from
+ * the close: the first close wins, and a thrown run is often closed first by
+ * process-exit or error before the proxy picks the next account.
+ */
+export type WorkerFailover = {
+  kind: "failover";
+  ts: number;
+  worker: string;
+  thread?: string;
+  from: string;
+  to: string;
+};
 
-/** Telemetry only: a failed write is logged, never thrown. */
+export type WorkerEvent = WorkerLaunch | WorkerClose | WorkerFailover;
+
+const numberEnv = (name: string, fallback: number) => {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+};
+const maxQueue = () => numberEnv("WORKER_EVENTS_MAX_QUEUE", 10_000);
+const maxBytes = () => numberEnv("WORKER_EVENTS_MAX_BYTES", 16 * 1024 * 1024);
+
+/** Lines waiting, each with the file it was meant for when it was recorded. */
+let queue: Array<{ path: string; line: string }> = [];
+let dropped: { path: string; count: number } | undefined;
+let writing: Promise<void> | undefined;
+
+/** Test seam: replaces the append (a blocked disk is a promise that never settles). */
+export const workerEventsTestHooks: { write?: (path: string, data: string) => Promise<void> } = {};
+
+/** Telemetry only: queues the line and returns; never blocks, never throws. */
 export function recordWorkerEvent(event: WorkerEvent): void {
   try {
-    appendFileSync(workerEventsPath(), `${JSON.stringify(event)}\n`, { mode: 0o600 });
+    const path = workerEventsPath();
+    if (queue.length >= maxQueue()) {
+      dropped = { path, count: (dropped?.count ?? 0) + 1 };
+      return;
+    }
+    queue.push({ path, line: `${JSON.stringify(event)}\n` });
+    writing ??= drain();
   } catch (error) {
-    console.error("Unable to record a worker event:", (error as NodeJS.ErrnoException).code ?? "unknown error");
+    console.error("Unable to queue a worker event:", (error as Error).message);
   }
+}
+
+async function drain(): Promise<void> {
+  // Start after the caller returns: nothing below runs on its stack.
+  await Promise.resolve();
+  try {
+    while (queue.length || dropped) {
+      const batch = queue;
+      queue = [];
+      const byPath = new Map<string, string>();
+      for (const { path, line } of batch) byPath.set(path, (byPath.get(path) ?? "") + line);
+      if (dropped) {
+        const line = `${JSON.stringify({ kind: "dropped", ts: Date.now(), count: dropped.count })}\n`;
+        byPath.set(dropped.path, (byPath.get(dropped.path) ?? "") + line);
+        dropped = undefined;
+      }
+      for (const [path, data] of byPath) {
+        try {
+          await rotateIfLarge(path);
+          await (workerEventsTestHooks.write ?? ((file, text) => appendFile(file, text, { mode: 0o600 })))(path, data);
+        } catch (error) {
+          console.error("Unable to record worker events:", (error as NodeJS.ErrnoException).code ?? "unknown error");
+        }
+      }
+    }
+  } finally {
+    writing = undefined;
+    if (queue.length || dropped) writing = drain();
+  }
+}
+
+async function rotateIfLarge(path: string): Promise<void> {
+  let size: number;
+  try {
+    size = (await stat(path)).size;
+  } catch {
+    return;
+  }
+  if (size >= maxBytes()) await rename(path, `${path}.1`);
+}
+
+/** Waits until every queued line is written, up to `timeoutMs`. True when it got there. */
+export async function flushWorkerEvents(timeoutMs = 30_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (writing) {
+    const left = deadline - Date.now();
+    if (left <= 0) return false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([writing, new Promise((resolve) => (timer = setTimeout(resolve, left)))]);
+    clearTimeout(timer);
+  }
+  return true;
+}
+
+/** The events of `directory` (rotated file first) with `since <= ts < until`. Report only. */
+export function readWorkerEvents(directory: string, since: number, until: number): WorkerEvent[] {
+  const events: WorkerEvent[] = [];
+  const path = join(directory, "worker-events.jsonl");
+  for (const file of [`${path}.1`, path]) {
+    if (!existsSync(file)) continue;
+    for (const line of readFileSync(file, "utf8").split("\n")) {
+      if (!line) continue;
+      try {
+        const event = JSON.parse(line) as WorkerEvent;
+        if (typeof event.ts === "number" && event.ts >= since && event.ts < until && event.kind !== ("dropped" as never))
+          events.push(event);
+      } catch {}
+    }
+  }
+  return events;
 }
 
 /** A usage turn, as the report reads it from usage.sqlite. */
@@ -103,11 +216,16 @@ export function coldRecreates(
   fromTs = -Infinity,
 ): ColdRecreates {
   const launches = new Map<string, WorkerLaunch>();
-  const closes = new Map<string, WorkerClose[]>();
+  const causes = new Map<string, Array<WorkerClose | WorkerFailover>>();
   for (const event of events) {
     if (event.kind === "launch") launches.set(event.worker, event);
-    else if (event.thread) closes.set(event.thread, [...(closes.get(event.thread) ?? []), event]);
+    else if ((event.kind === "close" || event.kind === "failover") && event.thread) {
+      const list = causes.get(event.thread);
+      if (list) list.push(event);
+      else causes.set(event.thread, [event]);
+    }
   }
+  for (const list of causes.values()) list.sort((a, b) => a.ts - b.ts);
   const result: ColdRecreates = { recreates: 0, cold: 0, coldUsd: 0, byReason: {} };
   const last = new Map<string, UsageTurn>();
   for (const turn of [...turns].sort((a, b) => a.ts - b.ts)) {
@@ -121,12 +239,21 @@ export function coldRecreates(
     result.cold++;
     result.coldUsd += turn.costUsd;
     let reason = "unknown";
-    if ((launches.get(turn.worker)?.parallel ?? 0) > 0) reason = "parallel";
+    const launch = launches.get(turn.worker);
+    if ((launch?.parallel ?? 0) > 0) reason = "parallel";
     else {
-      // The previous worker's close, else the chat's latest close before this turn.
-      const chat = (closes.get(turn.thread) ?? []).filter((close) => close.ts <= turn.ts);
-      const close = chat.find((entry) => entry.worker === previous.worker) ?? chat.at(-1);
-      if (close) reason = close.reason;
+      // Only what happened before this worker launched can explain it (a close after the
+      // launch is the old worker expiring beside it). Usage stamps a turn when it ends.
+      const bound = launch?.ts ?? turn.ts;
+      const chat = (causes.get(turn.thread) ?? []).filter((cause) => cause.ts <= bound);
+      // An account replay since the chat's last request wins: whatever closed the old
+      // worker (process-exit, error), the new one exists because the account was switched.
+      if (chat.some((cause) => cause.kind === "failover" && cause.ts >= previous.ts)) reason = "failover";
+      else {
+        const closes = chat.filter((cause): cause is WorkerClose => cause.kind === "close");
+        const close = closes.find((entry) => entry.worker === previous.worker) ?? closes.at(-1);
+        if (close) reason = close.reason;
+      }
     }
     const bucket = (result.byReason[reason] ??= { cold: 0, usd: 0 });
     bucket.cold++;
