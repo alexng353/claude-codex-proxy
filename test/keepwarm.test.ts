@@ -55,7 +55,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 
 const ENV_KEYS = [
   "CLAUDE_BIN", "CLAUDE_CONFIG_DIR", "PROXY_STATE_DIR", "TODAY_DB_PATH", "KEEPWARM_IDLE_MS", "KEEPWARM_DAILY_USD",
-  "CLAUDE_SESSION_IDLE_MS", "CLAUDE_MAX_IDLE_WORKERS", "KEEPWARM",
+  "CLAUDE_SESSION_IDLE_MS", "CLAUDE_MAX_IDLE_WORKERS", "KEEPWARM", "KEEPWARM_KILL_SWITCH", "KEEPWARM_PING_EST_USD",
 ];
 
 type Env = { root: string; state: string; engine: string; setEngine(engine: string | null): void };
@@ -87,6 +87,8 @@ async function withKeepwarm<T>(body: (env: Env) => Promise<T>): Promise<T> {
   const { resetAccountState } = await import("../src/accounts");
   const { resetKeepwarm } = await import("../src/keepwarm");
   resetKeepwarm();
+  // The proxy's first check reads Today's engine; a park only uses what a check read.
+  await tick(Date.now());
   try {
     return await body({ root, state, engine, setEngine });
   } finally {
@@ -124,6 +126,34 @@ async function nextTurn(thread: string) {
   });
 }
 const tick = async (at: number) => (await import("../src/keepwarm")).tickKeepwarm(at);
+
+/** Bubble's conversation after `extra` more user turns than the first. */
+async function turnN(thread: string, extra: number, effort = "high") {
+  const { runClaude } = await import("../src/claude");
+  const input: Array<{ role: string; content: string }> = [{ role: "user", content: "do the thing" }];
+  for (let k = 0; k < extra; k++) input.push({ role: "assistant", content: "done for now" }, { role: "user", content: `next ${k}` });
+  return runClaude({ model: "sonnet", input, prompt_cache_key: thread, tools, reasoning: { effort } });
+}
+async function hangingPid(root: string): Promise<number> {
+  for (let i = 0; i < 150 && !existsSync(join(root, "hang.pid")); i++) await Bun.sleep(20);
+  return Number(await readFile(join(root, "hang.pid"), "utf8"));
+}
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+/** The ping's own outcome, or "still running" when nothing ended it within 2 s. */
+const settled = (ticking: Promise<string>) => Promise.race([ticking, Bun.sleep(2000).then(() => "still running")]);
+async function transcriptLines() {
+  const probe = join(process.env.CLAUDE_CONFIG_DIR!, "projects", "probe");
+  const names = await readdir(probe);
+  expect(names).toHaveLength(1);
+  return (await readFile(join(probe, names[0]!), "utf8")).trim().split("\n");
+}
 
 afterEach(async () => {
   (await import("../src/keepwarm")).resetKeepwarm();
@@ -345,5 +375,132 @@ test("shutdown kills a running ping and a drain still closes the held worker", a
     closeIdleWorkers();
     await nextTurn(engine);
     expect(await workers(root)).toHaveLength(2);
+  });
+});
+
+// Review r1 (Wegener) fixes.
+
+test("r1-M1: a real turn during a ping kills the ping; the turn completes and the transcript holds only it", async () => {
+  await withKeepwarm(async ({ root, engine }) => {
+    const parked = Date.now();
+    await firstTurn(engine);
+    const before = await transcriptLines();
+    await writeFile(join(root, "hang"), "");
+    const ticking = tick(parked + 51 * MIN);
+    const pid = await hangingPid(root);
+    expect((await nextTurn(engine)).text).toBe("done for now");
+    expect(await settled(ticking)).toBe("cancelled");
+    expect(alive(pid)).toBe(false);
+    const after = await transcriptLines();
+    expect(after.slice(0, before.length)).toEqual(before);
+    expect(after).toHaveLength(before.length + 2);
+    expect(after.join("\n")).not.toContain("keepwarm");
+    // The real turn's own park starts a fresh streak: nothing is due for 50 min.
+    expect(await tick(Date.now() + 10 * MIN)).toBe("none");
+    expect(await forks(root)).toHaveLength(1);
+  });
+});
+
+test("r1-M1: a real turn on another worker of the same chat also kills the ping", async () => {
+  await withKeepwarm(async ({ root, state, engine }) => {
+    const parked = Date.now();
+    await firstTurn(engine);
+    await writeFile(join(root, "hang"), "");
+    const ticking = tick(parked + 51 * MIN);
+    const pid = await hangingPid(root);
+    // A different effort can't reuse the parked worker: a new one serves the chat.
+    await turnN(engine, 1, "low");
+    expect(await workers(root)).toHaveLength(2);
+    expect(await settled(ticking)).toBe("cancelled");
+    expect(alive(pid)).toBe(false);
+    expect((await log(state)).find((entry) => entry.kind === "stop")?.reason).toBe("real-turn");
+  });
+});
+
+test("r1-M2: keepwarm-off while a ping runs kills it at the next check", async () => {
+  await withKeepwarm(async ({ root, state, engine }) => {
+    const parked = Date.now();
+    await firstTurn(engine);
+    await writeFile(join(root, "hang"), "");
+    const ticking = tick(parked + 51 * MIN);
+    const pid = await hangingPid(root);
+    await writeFile(join(state, "keepwarm-off"), "");
+    expect(await tick(parked + 52 * MIN)).toBe("stopped:disabled");
+    expect(await settled(ticking)).toBe("cancelled");
+    expect(alive(pid)).toBe(false);
+  });
+});
+
+test("r1-M2: a stop condition that turns up during the checkpoint read stops the ping before it spawns", async () => {
+  await withKeepwarm(async ({ root, engine, setEngine }) => {
+    const { keepwarmTestHooks } = await import("../src/keepwarm");
+    const parked = Date.now();
+    await firstTurn(engine);
+    keepwarmTestHooks.afterCheckpoint = () => setEngine(crypto.randomUUID());
+    try {
+      expect(await tick(parked + 51 * MIN)).toBe("stopped:engine-changed");
+    } finally {
+      keepwarmTestHooks.afterCheckpoint = undefined;
+    }
+    expect(await forks(root)).toHaveLength(0);
+  });
+});
+
+test("r1-M4: a ping cut before its price is charged an estimate, which a restart still counts", async () => {
+  await withKeepwarm(async ({ root, state, engine }) => {
+    // Real milliseconds, so every check falls on today.
+    process.env.KEEPWARM_IDLE_MS = "50";
+    process.env.KEEPWARM_PING_EST_USD = "0.3";
+    process.env.KEEPWARM_DAILY_USD = "0.3";
+    await firstTurn(engine);
+    await writeFile(join(root, "hang"), "");
+    await Bun.sleep(80);
+    const ticking = tick(Date.now());
+    await hangingPid(root);
+    await nextTurn(engine);
+    expect(await settled(ticking)).toBe("cancelled");
+    const cancelled = (await log(state)).find((entry) => entry.kind === "ping");
+    expect(cancelled).toMatchObject({ outcome: "cancelled", cost_usd_est: 0.3 });
+    await rm(join(root, "hang"));
+    // A restart forgets the running total; the log keeps it.
+    const { resetKeepwarm } = await import("../src/keepwarm");
+    resetKeepwarm();
+    await tick(Date.now());
+    await turnN(engine, 2);
+    await Bun.sleep(80);
+    expect(await tick(Date.now())).toBe("skipped:daily-cap");
+    expect(await forks(root)).toHaveLength(1);
+  });
+});
+
+test("r1-M5: the breaker stops pings even when the kill switch can't be written", async () => {
+  await withKeepwarm(async ({ root, state, engine }) => {
+    process.env.KEEPWARM_KILL_SWITCH = join(root, "missing-dir", "keepwarm-off");
+    await writeFile(join(root, "fork-usage.json"), JSON.stringify({ input_tokens: 3, cache_read_input_tokens: 600, cache_creation_input_tokens: 5000, output_tokens: 1 }));
+    let parked = Date.now();
+    await firstTurn(engine);
+    expect(await tick(parked + 51 * MIN)).toBe("miss");
+    parked = Date.now();
+    await turnN(engine, 1);
+    expect(await tick(parked + 51 * MIN)).toBe("miss");
+    expect(existsSync(process.env.KEEPWARM_KILL_SWITCH)).toBe(false);
+    expect(existsSync(join(state, "keepwarm-off"))).toBe(false);
+    parked = Date.now();
+    await turnN(engine, 2);
+    expect(await tick(parked + 51 * MIN)).toBe("none");
+    expect(await forks(root)).toHaveLength(2);
+  });
+});
+
+test("r1-M3: a park never opens Today's database; only the check reads it", async () => {
+  await withKeepwarm(async ({ engine }) => {
+    const { keepwarmEngineReads } = await import("../src/keepwarm");
+    const reads = keepwarmEngineReads();
+    expect(reads).toBeGreaterThan(0);
+    await firstTurn(engine);
+    await nextTurn(engine);
+    expect(keepwarmEngineReads()).toBe(reads);
+    await tick(Date.now());
+    expect(keepwarmEngineReads()).toBe(reads + 1);
   });
 });
