@@ -41,6 +41,7 @@ import { BUBBLE } from "./hygiene-bubble";
 import { answerCheckpoint, forkArgs } from "./prediction-fork";
 import { stateDir, threadPin } from "./sessions";
 import { currentEngine } from "./today-threads";
+import type { CloseReason } from "./worker-events";
 
 export const KEEPWARM_PROMPT =
   "<keepwarm/>\nThis message is from the proxy, not from Alex, and no one reads the answer. Reply with nothing.";
@@ -76,7 +77,7 @@ export type KeepwarmWorker = {
   isClosed(): boolean;
   /** The account's credentials changed since spawn (claimWorker closes such a worker). */
   authChanged(): boolean;
-  close(): void;
+  close(reason: CloseReason): void;
 };
 
 /** A worker parked for `threadId` (an engine id). */
@@ -146,7 +147,7 @@ function end(reason: string, closeWorker = false): void {
   streak = undefined;
   lastSkip = undefined;
   log({ kind: "stop", reason, engine: current.threadId, pings: current.pings });
-  if (closeWorker) current.worker.close();
+  if (closeWorker) current.worker.close("account-unavailable");
 }
 
 function skip(reason: string): string {
