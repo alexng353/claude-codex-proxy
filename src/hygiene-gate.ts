@@ -583,7 +583,13 @@ export async function permitProbe(): Promise<{ busy: boolean; gate: GateView }> 
 }
 
 /** Tests only (X-3, Z-1): the save path and the conflict check, which nothing else may call. */
-export const testOnlyRunInternals = { saveState: (state: GateState) => saveState(state), conflicting, serialized };
+export const testOnlyRunInternals = {
+  saveState: (state: GateState) => saveState(state),
+  conflicting,
+  serialized,
+  /** The gate's own `armed` (B-edge, B-oracle); evaluate under the state's zones. */
+  armed: (state: GateState, now: number) => armed(state, now),
+};
 
 /**
  * Photo verdicts waiting for their state to be saved. Keyed by the state
