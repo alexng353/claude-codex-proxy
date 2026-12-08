@@ -968,7 +968,7 @@ function requirementTiming(state: GateState, requirement: Requirement, now: numb
 export function clearUntil(state: GateState, now: number, pending: ReturnType<typeof timedDueToday>, gymResults = evaluateGym(state.gym, now)) {
   // Yesterday's plans can still lock, even when dueToday omits them or stale sync hides a miss.
   // Without a failure time for an upcoming plan, suppress rather than promise past a possible lock.
-  if (gymResults.some(r => r.status === "in-progress" ||
+  if (gymResults.some(r => r.status === "in-progress" || r.status === "making-up" ||
     (r.status === "missed" && missLocks(r, now)) ||
     (r.status === "upcoming" && r.deadline <= now))) return null;
   const photos = pending.filter(r => r.kind !== "gym" && r.locks_at !== null && Date.parse(r.locks_at) > now);

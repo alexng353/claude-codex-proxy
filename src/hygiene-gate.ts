@@ -1664,7 +1664,7 @@ function applyMove(state: GateState, now: number, cmd: MoveCommand, by: string):
     // Uplifting's read after its deadline is a likely miss and never moves).
     const open = todays.find((r) => r.status === "upcoming" && now < r.deadline);
     if (!open) {
-      const missed = todays.find((r) => r.status === "missed" || (r.status === "upcoming" && now >= r.deadline));
+      const missed = todays.find((r) => r.status === "missed" || r.status === "making-up" || (r.status === "upcoming" && now >= r.deadline));
       const going = todays.find((r) => r.status === "in-progress");
       return {
         ok: false,
@@ -2077,7 +2077,7 @@ export const gymHost: GymSyncHost = {
     try {
       const gym = loadState().gym;
       const early = gymSettings(gym).earlyMin * 60_000;
-      const open = evaluateGym(gym, deps.now()).filter((r) => r.status === "missed" || r.status === "upcoming" || r.status === "in-progress");
+      const open = evaluateGym(gym, deps.now()).filter((r) => r.status === "missed" || r.status === "making-up" || r.status === "upcoming" || r.status === "in-progress");
       return open.length ? Math.min(...open.map((r) => Date.parse(r.plan.start) - early)) : null;
     } catch {
       return null;

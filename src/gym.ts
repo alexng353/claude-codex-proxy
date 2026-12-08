@@ -199,6 +199,11 @@ export type PlanStatus =
   | "in-progress"
   | "kept"
   | "missed"
+  /**
+   * Missed, but an Uplifting Start at the gym after the plan opened has no Finish yet: the
+   * workout that would make it up is running, so it doesn't lock (late make-up hold).
+   */
+  | "making-up"
   /** Missed, then cleared by a later qualifying session. */
   | "made-up"
   | "cancelled"
@@ -217,6 +222,8 @@ export type PlanResult = {
   failedAt?: number;
   /** The session that kept or made up the plan. */
   sessionId?: string;
+  /** Making-up only: the client id of the open Start that holds the lock off. */
+  holdStart?: string;
 };
 
 export type SessionCheck = { session: GymSession; qualifies: boolean; reason?: string };
@@ -396,6 +403,8 @@ export function evaluateGym(gym: GymState | undefined, now: number): PlanResult[
     return found;
   };
   const used = new Set<string>();
+  /** Starts that already hold a plan open (in-progress, or a late make-up hold). */
+  const heldStarts = new Set<string>();
   const finishedClients = new Map(gym.sessions.filter((x) => x.clientId).map((x) => [x.clientId!, x]));
   const plans = [...gym.plans].sort((a, b) => ms(a.start) - ms(b.start));
   const results: PlanResult[] = [];
@@ -450,6 +459,7 @@ export function evaluateGym(gym: GymState | undefined, now: number): PlanResult[
     const unfinished = started.filter((c) => !sessionFor(c));
     const open = unfinished.find((c) => now < ms(c.at) + s.maxOpenMin * MIN);
     if (open) {
+      heldStarts.add(open.clientId);
       results.push({ plan, status: "in-progress", deadline });
       continue;
     }
@@ -515,6 +525,38 @@ export function evaluateGym(gym: GymState | undefined, now: number): PlanResult[
     result.status = "made-up";
     result.sessionId = makeup.session.id;
   }
+
+  // Late make-up hold (Dec 8 13:41, q hygiene-gym-photo-judge): a miss that would lock while its
+  // make-up is running at the gym waits for that workout instead. Only an Uplifting Start (a
+  // chat photo carries no location) at the gym, at or after the plan opened, with no Finish yet
+  // and inside its maxOpenMin. Once it finishes and syncs, the make-up rule above decides
+  // unchanged; a session that doesn't qualify, or 4 h without a Finish, brings the lock back.
+  // The lock's 24 h (missLocks) still runs from the original failure. Each Start holds one plan,
+  // and never one an in-progress plan already has. A Start after the lock ended can't matter:
+  // only a miss that still locks is held, and a Start is never in the future.
+  const finishedStart = (c: GymCheckin) =>
+    finishedClients.has(c.clientId) || gym.checkins.some((x) => x.kind === "finish" && x.clientId === c.clientId);
+  for (const result of misses) {
+    if (result.status !== "missed" || !missLocks(result, now)) continue;
+    const opens = ms(result.plan.start) - s.earlyMin * MIN;
+    const hold = gym.checkins
+      .filter(
+        (c) =>
+          c.kind === "start" &&
+          !isPhoto(c) &&
+          atGym(gym, c) &&
+          !heldStarts.has(c.clientId) &&
+          !finishedStart(c) &&
+          ms(c.at) >= opens &&
+          ms(c.at) <= now &&
+          now < ms(c.at) + s.maxOpenMin * MIN,
+      )
+      .sort((a, b) => ms(a.at) - ms(b.at))[0];
+    if (!hold) continue;
+    heldStarts.add(hold.clientId);
+    result.status = "making-up";
+    result.holdStart = hold.clientId;
+  }
   return results;
 }
 
@@ -561,7 +603,7 @@ export const gymSlot = (planId: string) => `gym/${planId}`;
 export function makeUpText(gym: GymState | undefined, plan: GymPlan): string {
   const s = gymSettings(gym);
   const tagged = (plan.proof ?? s.proof) === "workout-tag" ? `tagged ${s.gym.name}, ` : "";
-  return `finish a workout at the gym in Uplifting (${tagged}at least ${s.minMinutes} min and ${s.minSets} sets; it counts once Uplifting syncs)`;
+  return `finish a workout at the gym in Uplifting (${tagged}at least ${s.minMinutes} min and ${s.minSets} sets; it counts once Uplifting syncs, and a workout started there holds the lock off for up to ${Math.round(s.maxOpenMin / 60)} h)`;
 }
 
 /** Polls run every 2 minutes; a read older than this can't lock the gate. */
@@ -607,6 +649,7 @@ export function gymDueToday(gym: GymState | undefined, now: number, results?: Pl
     .filter(
       (r) =>
         r.status === "in-progress" ||
+        r.status === "making-up" ||
         (r.status === "upcoming" && localTime(ms(r.plan.start)).day === today),
     )
     .map((r) => ({
@@ -615,7 +658,9 @@ export function gymDueToday(gym: GymState | undefined, now: number, results?: Pl
       label:
         r.status === "in-progress"
           ? "gym session in progress (tap Finish in Uplifting)"
-          : now >= r.deadline
+          : r.status === "making-up"
+            ? `gym make-up in progress for ${when(r.plan.start)} (tap Finish in Uplifting; it must count, or the lock comes back)`
+            : now >= r.deadline
             ? `gym session at ${clockLabel(ms(r.plan.start))} (checking Uplifting)`
             : `gym session at ${clockLabel(ms(r.plan.start))} (tap Start in Uplifting at the gym by ${clockLabel(r.deadline)})`,
     }));
@@ -895,6 +940,7 @@ export function gymPhotoWanted(gym: GymState | undefined, now: number): boolean 
   return evaluateGym(gym, now).some(
     (r) =>
       r.status === "in-progress" ||
+      r.status === "making-up" ||
       (r.status === "missed" && missLocks(r, now)) ||
       (r.status === "upcoming" && now >= ms(r.plan.start) - early),
   );
@@ -1000,7 +1046,7 @@ export function pruneGym(gym: GymState, now: number): boolean {
     }
   }
   // A miss past the data window no longer locks (24 h cap) and can't pin old data forever.
-  const missed = results.filter((r) => r.status === "missed" && ms(r.plan.start) >= cutoff);
+  const missed = results.filter((r) => (r.status === "missed" || r.status === "making-up") && ms(r.plan.start) >= cutoff);
   const needed = missed.length ? Math.min(...missed.map((r) => ms(r.plan.start))) - gymSettings(gym).earlyMin * MIN : Infinity;
   const keepFrom = Math.min(cutoff, needed);
   const before = gym.sessions.length + gym.checkins.length;

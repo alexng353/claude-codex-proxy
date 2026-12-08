@@ -17,7 +17,7 @@ export const TOOLS = [
   {
     name: "gym_status",
     description:
-      "Alex's planned gym sessions and what Uplifting reported: each plan's id, start, status (upcoming, in-progress, kept, missed, made-up, cancelled, paused, skipped) and deadline.",
+      "Alex's planned gym sessions and what Uplifting reported: each plan's id, start, status (upcoming, in-progress, kept, missed, making-up, made-up, cancelled, paused, skipped) and deadline.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
