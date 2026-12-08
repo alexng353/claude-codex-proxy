@@ -4,7 +4,8 @@
  * rule (lane ruling 12:14 MST Dec 8: every member is `no_row` until M3's journal).
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync, existsSync } from "node:fs";
+import { dlopen, FFIType } from "bun:ffi";
+import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setGymFetcher } from "../src/gym-sync";
@@ -176,15 +177,23 @@ test("P-12: the route reads the state uncached: an arming rename with the cached
 
 // ---- P-9 ----
 
-test("P-9: a slow decision holds serialized() and the state lock; a permit answers within 100 ms", async () => {
-  let finish!: () => void;
-  const slow = testOnlyRunInternals.serialized(() => new Promise<void>((resolve) => (finish = resolve)));
-  await Bun.sleep(20);
-  const started = performance.now();
-  expect((await release()).ok).toBe(true);
-  expect(performance.now() - started).toBeLessThan(100);
-  finish();
-  await slow;
+test("P-9: a slow photo check holds the state lock (a peer copy) and serialized(); a permit answers within 100 ms", async () => {
+  // The state lock taken from another open file, as a peer copy's run holds it.
+  const libc = dlopen("libc.so.6", { flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 } });
+  const fd = openSync(`${statePath()}.lock`, constants.O_RDWR | constants.O_CREAT, 0o600);
+  expect(libc.symbols.flock(fd, 2 | 4)).toBe(0);
+  // A decision of this copy queues behind it.
+  const queued = testOnlyRunInternals.serialized(async () => {});
+  try {
+    await Bun.sleep(30);
+    const started = performance.now();
+    const answer = await Promise.race([release(), Bun.sleep(1_000).then(() => "stuck" as const)]);
+    expect(answer).not.toBe("stuck");
+    expect(performance.now() - started).toBeLessThan(100);
+  } finally {
+    closeSync(fd);
+  }
+  await queued;
 });
 
 // ---- P-13 and W2: the hold marker, and a boundary moved inside a window ----
@@ -266,12 +275,14 @@ describe("P-15, P-21, P-22", () => {
     expect(permitFile().hold?.pid).toBe(process.pid);
   });
 
-  test("P-21: an earlier boot's permits (granted at uptime 10 days) never hold a save once uptime is past G, and are pruned", async () => {
-    const old: Permit = { id: "old", kind: "release", shas: [], boot: OTHER_BOOT, grantedAtMono: 10 * 86_400_000, grantedAtWall: 0, by: { boot: OTHER_BOOT, pid: 1, start: "1" } };
+  test("P-21: an earlier boot's permit whose stored grant reads as just now never holds a save once uptime is past G, and is pruned", async () => {
+    // Granted at the same uptime as now, in an earlier boot: on this boot's clock it would read open for G.
+    const old: Permit = { id: "old", kind: "release", shas: [], boot: OTHER_BOOT, grantedAtMono: monoMs(), grantedAtWall: 0, by: { boot: OTHER_BOOT, pid: 1, start: "1" } };
     writeFile({ permits: [old] });
     expect(monoMs()).toBeGreaterThan(PERMIT_MS);
     const started = Date.now();
-    await testOnlyRunInternals.serialized(async () => testOnlyRunInternals.saveState({ ...(loadState() as GateState), debts: [penance()] } as GateState));
+    const save = testOnlyRunInternals.serialized(async () => testOnlyRunInternals.saveState({ ...(loadState() as GateState), debts: [penance()] } as GateState));
+    expect(await Promise.race([save.then(() => "saved"), Bun.sleep(2_000).then(() => "held")])).toBe("saved");
     expect(Date.now() - started).toBeLessThan(500);
     expect(disk().debts).toHaveLength(1);
     await release(); // any permit-file write prunes
