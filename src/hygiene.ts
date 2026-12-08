@@ -1185,6 +1185,18 @@ export function parseMoveItems(words: string[]): Pick<MoveCommand, "items" | "gy
 }
 
 /**
+ * A move request's body (`{item?, to}`) to a command: Cairn's POST /move and Bubble's
+ * hygiene_move read it here, so both reach moveRequest with the same command and errors.
+ */
+export function parseMoveBody(body: { item?: unknown; to?: unknown } | null | undefined): { cmd: MoveCommand } | { error: string } {
+  if (typeof body?.to !== "string" || (body.item !== undefined && body.item !== null && typeof body.item !== "string"))
+    return { error: "to (string) is required; item is an optional string" };
+  const items = parseMoveItems(typeof body.item === "string" ? body.item.trim().split(/\s+/) : []);
+  if (!items) return { error: "item must be teeth, morning teeth, night teeth, shower, weight, creatine, walk, morning, gym or all" };
+  return { cmd: { ...items, time: body.to.slice(0, 40), otherDay: false } };
+}
+
+/**
  * A MOVE/LATER reply: `LATER 18:30`, `MOVE gym 19:00`, `MOVE morning teeth to 21:00`.
  * Only that exact shape counts (every word an item, a filler or the time), so
  * ordinary text such as "later today I'll fix it" reaches the chat as before.

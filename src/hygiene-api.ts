@@ -10,7 +10,7 @@
 import { weightReviews } from "./weight-worker";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { addDays, localTime, parseMoveItems, type ProofKind } from "./hygiene";
+import { addDays, localTime, parseMoveBody, type ProofKind } from "./hygiene";
 import { adultFilterBypass, screenTimeReport, bedtimeAction, chargeMoves, refreshFaults, gateDisabled, gateStatus, moveRequest, noteDeviceZone, proofDays, proofFile, screenTimeLockStatus, settingsLockAction, shieldBypass, submitProof, type ProofTarget } from "./hygiene-gate";
 import { parseScreenTime } from "./hygiene-screen-time";
 import { passThrough, remoteGate } from "./hygiene-remote";
@@ -258,12 +258,9 @@ export async function handleHygieneApi(request: Request, url: URL): Promise<Resp
     } catch {
       return json({ error: "body must be JSON" }, 400);
     }
-    if (typeof body?.to !== "string" || (body.item !== undefined && body.item !== null && typeof body.item !== "string"))
-      return json({ error: "to (string) is required; item is an optional string" }, 400);
-    const items = parseMoveItems(typeof body.item === "string" ? body.item.trim().split(/\s+/) : []);
-    if (!items)
-      return json({ error: "item must be teeth, morning teeth, night teeth, shower, weight, creatine, walk, morning, gym or all" }, 400);
-    const result = await moveRequest({ ...items, time: body.to.slice(0, 40), otherDay: false }, `cairn:${who.name}`.slice(0, 80));
+    const parsed = parseMoveBody(body);
+    if ("error" in parsed) return json({ error: parsed.error }, 400);
+    const result = await moveRequest(parsed.cmd, `cairn:${who.name}`.slice(0, 80));
     if (!result.ok) return json({ error: result.error }, 400);
     return json({ ok: true, message: result.message, moved: result.moved, ...(result.plan ? { plan: result.plan } : {}), gate: status(who) });
   }
