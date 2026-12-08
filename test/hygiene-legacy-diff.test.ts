@@ -107,6 +107,19 @@ const SCENARIOS: Record<string, Step[]> = {
   ],
   "kill switch": [{ at: [5, 30], killSwitch: true, request: turn(A, [text("hi")]) }],
   "a non-human turn passes (reapply)": [{ at: [5, 30], request: turn(A, [text("<heartbeat>\n<automation_id>x</automation_id>")], "automation_heartbeat_scheduled") }],
+  // r1 L2 (Darwin): the command saves a release can follow, and the ASK route.
+  "MOVE (LATER 21:00) releases another chat's held message": [
+    { at: [5, 30], request: turn(B, [text("waiting")]) },
+    { at: [5, 31], request: turn(A, [text("LATER 21:00")]) },
+    { at: [5, 32], flush: true },
+    { at: [5, 33], request: turn(A, [text("after the move")]) },
+  ],
+  "DELAY releases another chat's held message": [
+    { at: [5, 30], request: turn(B, [text("waiting")]) },
+    { at: [5, 31], request: turn(A, [text("DELAY")]) },
+    { at: [5, 32], flush: true },
+  ],
+  "ASK STATUS while armed": [{ at: [5, 30], request: turn(A, [text("ASK STATUS")]) }],
 };
 
 async function play(route: string, steps: Step[], dir: string) {

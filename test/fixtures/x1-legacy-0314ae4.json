@@ -603,6 +603,172 @@
   "held": null,
   "sent": []
  },
+ "codex / MOVE (LATER 21:00) releases another chat's held message": {
+  "answers": [
+   {
+    "action": "respond",
+    "text": "🪥 gate armed: morning teeth photo\nSend a fresh photo to unlock, or reply BYPASS maple river otter.\nDoing it later today? Reply LATER and a time before midnight, e.g. LATER 21:00 (not a bypass)."
+   },
+   {
+    "action": "respond",
+    "text": "⏩ moved morning teeth (Oct 8) to 21:00. No bypass, no debt (1 more move today); if it isn't done by midnight it counts as a skip."
+   },
+   {
+    "action": "forward",
+    "request": {
+     "model": "opus",
+     "prompt_cache_key": "01a10494-b499-7af3-986b-3c30d8c94b91",
+     "client_metadata": {
+      "x-codex-turn-metadata": "{\"request_kind\":\"turn\",\"thread_source\":\"user\",\"turn_trigger\":\"composer\"}"
+     },
+     "input": [
+      {
+       "type": "message",
+       "role": "user",
+       "content": [
+        {
+         "type": "input_text",
+         "text": "<environment_context>\n  <cwd>/tmp</cwd>\n</environment_context>"
+        }
+       ]
+      },
+      {
+       "type": "message",
+       "role": "user",
+       "content": [
+        {
+         "type": "input_text",
+         "text": "after the move"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": [],
+    "retired": [
+     "maple river otter"
+    ]
+   },
+   "delay": {
+    "count": 0,
+    "until": null,
+    "day": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": [],
+   "moves": [
+    {
+     "slot": "2026-10-08/morning-teeth",
+     "from": "2026-10-08T12:00:00.000Z",
+     "to": "2026-10-09T04:00:00.000Z",
+     "by": "chat:01a10494-b499-7af3-986b-3c30d8c94b91",
+     "at": "2026-10-08T12:31:00.000Z"
+    }
+   ]
+  },
+  "held": "{\n  \"held\": [],\n  \"wakes\": [\n    {\n      \"id\": \"hygiene-unlock-1791462660000-423220658c26\",\n      \"thread\": \"01a15cc2-0000-7000-8000-000000000001\",\n      \"at\": \"2026-10-08T12:31:00.000Z\",\n      \"sentAt\": \"2026-10-08T12:31:00.000Z\"\n    }\n  ]\n}\n",
+  "sent": [
+   {
+    "id": "hygiene-unlock-1791462660000-423220658c26",
+    "thread": "01a15cc2-0000-7000-8000-000000000001",
+    "text": "Hygiene gate unlocked at 05:31 (MOVE). While it was armed it held these messages from Alex in this chat and answered them only with its lock text, so nobody has acted on them yet:\n- 05:30 Thu, Oct 8: waiting\nAnswer them now, before anything else."
+   }
+  ]
+ },
+ "codex / DELAY releases another chat's held message": {
+  "answers": [
+   {
+    "action": "respond",
+    "text": "🪥 gate armed: morning teeth photo\nSend a fresh photo to unlock, or reply BYPASS maple river otter.\nDoing it later today? Reply LATER and a time before midnight, e.g. LATER 21:00 (not a bypass)."
+   },
+   {
+    "action": "respond",
+    "text": "⏰ delay: gate open until 07:31. Send the teeth photo before then."
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": [],
+    "retired": [
+     "maple river otter"
+    ]
+   },
+   "delay": {
+    "count": 1,
+    "until": "2026-10-08T14:31:00.000Z",
+    "day": "2026-10-08",
+    "history": [
+     "2026-10-08"
+    ]
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": "{\n  \"held\": [],\n  \"wakes\": [\n    {\n      \"id\": \"hygiene-unlock-1791462660000-423220658c26\",\n      \"thread\": \"01a15cc2-0000-7000-8000-000000000001\",\n      \"at\": \"2026-10-08T12:31:00.000Z\",\n      \"sentAt\": \"2026-10-08T12:31:00.000Z\"\n    }\n  ]\n}\n",
+  "sent": [
+   {
+    "id": "hygiene-unlock-1791462660000-423220658c26",
+    "thread": "01a15cc2-0000-7000-8000-000000000001",
+    "text": "Hygiene gate unlocked at 05:31 (DELAY). While it was armed it held these messages from Alex in this chat and answered them only with its lock text, so nobody has acted on them yet:\n- 05:30 Thu, Oct 8: waiting\nAnswer them now, before anything else."
+   }
+  ]
+ },
+ "codex / ASK STATUS while armed": {
+  "answers": [
+   {
+    "action": "respond",
+    "text": "🪥 gate armed: morning teeth photo\nSend a fresh photo to unlock, or reply BYPASS maple river otter.\nDoing it later today? Reply LATER and a time before midnight, e.g. LATER 21:00 (not a bypass)."
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": [],
+    "phrase": {
+     "words": "maple river otter",
+     "issuedAt": "2026-10-08T12:30:00.000Z",
+     "slots": [
+      "2026-10-08/morning-teeth"
+     ]
+    }
+   },
+   "delay": {
+    "count": 0,
+    "until": null,
+    "day": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": "{\n  \"held\": [\n    {\n      \"thread\": \"01a10494-b499-7af3-986b-3c30d8c94b91\",\n      \"key\": \"cc30791e27899d14516d5f673101f5b85bd41abf09cfb3428f12e34df471b2e7:0\",\n      \"at\": \"2026-10-08T12:30:00.000Z\",\n      \"text\": \"ASK STATUS\",\n      \"attachments\": 0\n    }\n  ],\n  \"wakes\": []\n}\n",
+  "sent": []
+ },
  "router-hop / ordinary text, clear": {
   "answers": [
    {
@@ -1160,6 +1326,161 @@
    "extraGatedTriggers": []
   },
   "held": null,
+  "sent": []
+ },
+ "router-hop / MOVE (LATER 21:00) releases another chat's held message": {
+  "answers": [
+   {
+    "status": 200,
+    "body": {
+     "action": "respond",
+     "text": "🪥 gate armed: morning teeth photo\nSend a fresh photo to unlock, or reply BYPASS maple river otter.\nDoing it later today? Reply LATER and a time before midnight, e.g. LATER 21:00 (not a bypass)."
+    }
+   },
+   {
+    "status": 200,
+    "body": {
+     "action": "respond",
+     "text": "⏩ moved morning teeth (Oct 8) to 21:00. No bypass, no debt (1 more move today); if it isn't done by midnight it counts as a skip."
+    }
+   },
+   {
+    "status": 200,
+    "body": {
+     "action": "forward"
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": [],
+    "retired": [
+     "maple river otter"
+    ]
+   },
+   "delay": {
+    "count": 0,
+    "until": null,
+    "day": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": [],
+   "moves": [
+    {
+     "slot": "2026-10-08/morning-teeth",
+     "from": "2026-10-08T12:00:00.000Z",
+     "to": "2026-10-09T04:00:00.000Z",
+     "by": "chat:01a10494-b499-7af3-986b-3c30d8c94b91",
+     "at": "2026-10-08T12:31:00.000Z"
+    }
+   ]
+  },
+  "held": "{\n  \"held\": [],\n  \"wakes\": [\n    {\n      \"id\": \"hygiene-unlock-1791462660000-423220658c26\",\n      \"thread\": \"01a15cc2-0000-7000-8000-000000000001\",\n      \"at\": \"2026-10-08T12:31:00.000Z\",\n      \"sentAt\": \"2026-10-08T12:31:00.000Z\"\n    }\n  ]\n}\n",
+  "sent": [
+   {
+    "id": "hygiene-unlock-1791462660000-423220658c26",
+    "thread": "01a15cc2-0000-7000-8000-000000000001",
+    "text": "Hygiene gate unlocked at 05:31 (MOVE). While it was armed it held these messages from Alex in this chat and answered them only with its lock text, so nobody has acted on them yet:\n- 05:30 Thu, Oct 8: waiting\nAnswer them now, before anything else."
+   }
+  ]
+ },
+ "router-hop / DELAY releases another chat's held message": {
+  "answers": [
+   {
+    "status": 200,
+    "body": {
+     "action": "respond",
+     "text": "🪥 gate armed: morning teeth photo\nSend a fresh photo to unlock, or reply BYPASS maple river otter.\nDoing it later today? Reply LATER and a time before midnight, e.g. LATER 21:00 (not a bypass)."
+    }
+   },
+   {
+    "status": 200,
+    "body": {
+     "action": "respond",
+     "text": "⏰ delay: gate open until 07:31. Send the teeth photo before then."
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": [],
+    "retired": [
+     "maple river otter"
+    ]
+   },
+   "delay": {
+    "count": 1,
+    "until": "2026-10-08T14:31:00.000Z",
+    "day": "2026-10-08",
+    "history": [
+     "2026-10-08"
+    ]
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": "{\n  \"held\": [],\n  \"wakes\": [\n    {\n      \"id\": \"hygiene-unlock-1791462660000-423220658c26\",\n      \"thread\": \"01a15cc2-0000-7000-8000-000000000001\",\n      \"at\": \"2026-10-08T12:31:00.000Z\",\n      \"sentAt\": \"2026-10-08T12:31:00.000Z\"\n    }\n  ]\n}\n",
+  "sent": [
+   {
+    "id": "hygiene-unlock-1791462660000-423220658c26",
+    "thread": "01a15cc2-0000-7000-8000-000000000001",
+    "text": "Hygiene gate unlocked at 05:31 (DELAY). While it was armed it held these messages from Alex in this chat and answered them only with its lock text, so nobody has acted on them yet:\n- 05:30 Thu, Oct 8: waiting\nAnswer them now, before anything else."
+   }
+  ]
+ },
+ "router-hop / ASK STATUS while armed": {
+  "answers": [
+   {
+    "status": 200,
+    "body": {
+     "action": "respond",
+     "text": "🪥 gate armed: morning teeth photo\nSend a fresh photo to unlock, or reply BYPASS maple river otter.\nDoing it later today? Reply LATER and a time before midnight, e.g. LATER 21:00 (not a bypass)."
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": [],
+    "phrase": {
+     "words": "maple river otter",
+     "issuedAt": "2026-10-08T12:30:00.000Z",
+     "slots": [
+      "2026-10-08/morning-teeth"
+     ]
+    }
+   },
+   "delay": {
+    "count": 0,
+    "until": null,
+    "day": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": "{\n  \"held\": [\n    {\n      \"thread\": \"01a10494-b499-7af3-986b-3c30d8c94b91\",\n      \"key\": \"cc30791e27899d14516d5f673101f5b85bd41abf09cfb3428f12e34df471b2e7:0\",\n      \"at\": \"2026-10-08T12:30:00.000Z\",\n      \"text\": \"ASK STATUS\",\n      \"attachments\": 0\n    }\n  ],\n  \"wakes\": []\n}\n",
   "sent": []
  },
  "follower-hop / ordinary text, clear": {
@@ -1724,6 +2045,163 @@
   "held": null,
   "sent": []
  },
+ "follower-hop / MOVE (LATER 21:00) releases another chat's held message": {
+  "answers": [
+   {
+    "status": 200,
+    "body": {
+     "action": "respond",
+     "text": "🪥 gate armed: morning teeth photo\nSend a fresh photo to unlock, or reply BYPASS maple river otter.\nDoing it later today? Reply LATER and a time before midnight, e.g. LATER 21:00 (not a bypass)."
+    }
+   },
+   {
+    "status": 200,
+    "body": {
+     "action": "respond",
+     "text": "⏩ moved morning teeth (Oct 8) to 21:00. No bypass, no debt (1 more move today); if it isn't done by midnight it counts as a skip."
+    }
+   },
+   {
+    "status": 200,
+    "body": {
+     "action": "forward"
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": [],
+    "retired": [
+     "maple river otter"
+    ]
+   },
+   "delay": {
+    "count": 0,
+    "until": null,
+    "day": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": [],
+   "moves": [
+    {
+     "slot": "2026-10-08/morning-teeth",
+     "from": "2026-10-08T12:00:00.000Z",
+     "to": "2026-10-09T04:00:00.000Z",
+     "by": "chat:01a10494-b499-7af3-986b-3c30d8c94b91",
+     "at": "2026-10-08T12:31:00.000Z"
+    }
+   ]
+  },
+  "held": "{\n  \"held\": [],\n  \"wakes\": [\n    {\n      \"id\": \"hygiene-unlock-1791462660000-3e1271c88bad\",\n      \"thread\": \"01a15cc2-0000-7000-8000-000000000001\",\n      \"machine\": \"arch\",\n      \"at\": \"2026-10-08T12:31:00.000Z\",\n      \"sentAt\": \"2026-10-08T12:31:00.000Z\"\n    }\n  ]\n}\n",
+  "sent": [
+   {
+    "id": "hygiene-unlock-1791462660000-3e1271c88bad",
+    "thread": "01a15cc2-0000-7000-8000-000000000001",
+    "machine": "arch",
+    "text": "Hygiene gate unlocked at 05:31 (MOVE). While it was armed it held these messages from Alex in this chat and answered them only with its lock text, so nobody has acted on them yet:\n- 05:30 Thu, Oct 8: waiting\nAnswer them now, before anything else."
+   }
+  ]
+ },
+ "follower-hop / DELAY releases another chat's held message": {
+  "answers": [
+   {
+    "status": 200,
+    "body": {
+     "action": "respond",
+     "text": "🪥 gate armed: morning teeth photo\nSend a fresh photo to unlock, or reply BYPASS maple river otter.\nDoing it later today? Reply LATER and a time before midnight, e.g. LATER 21:00 (not a bypass)."
+    }
+   },
+   {
+    "status": 200,
+    "body": {
+     "action": "respond",
+     "text": "⏰ delay: gate open until 07:31. Send the teeth photo before then."
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": [],
+    "retired": [
+     "maple river otter"
+    ]
+   },
+   "delay": {
+    "count": 1,
+    "until": "2026-10-08T14:31:00.000Z",
+    "day": "2026-10-08",
+    "history": [
+     "2026-10-08"
+    ]
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": "{\n  \"held\": [],\n  \"wakes\": [\n    {\n      \"id\": \"hygiene-unlock-1791462660000-3e1271c88bad\",\n      \"thread\": \"01a15cc2-0000-7000-8000-000000000001\",\n      \"machine\": \"arch\",\n      \"at\": \"2026-10-08T12:31:00.000Z\",\n      \"sentAt\": \"2026-10-08T12:31:00.000Z\"\n    }\n  ]\n}\n",
+  "sent": [
+   {
+    "id": "hygiene-unlock-1791462660000-3e1271c88bad",
+    "thread": "01a15cc2-0000-7000-8000-000000000001",
+    "machine": "arch",
+    "text": "Hygiene gate unlocked at 05:31 (DELAY). While it was armed it held these messages from Alex in this chat and answered them only with its lock text, so nobody has acted on them yet:\n- 05:30 Thu, Oct 8: waiting\nAnswer them now, before anything else."
+   }
+  ]
+ },
+ "follower-hop / ASK STATUS while armed": {
+  "answers": [
+   {
+    "status": 200,
+    "body": {
+     "action": "respond",
+     "text": "🪥 gate armed: morning teeth photo\nSend a fresh photo to unlock, or reply BYPASS maple river otter.\nDoing it later today? Reply LATER and a time before midnight, e.g. LATER 21:00 (not a bypass)."
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": [],
+    "phrase": {
+     "words": "maple river otter",
+     "issuedAt": "2026-10-08T12:30:00.000Z",
+     "slots": [
+      "2026-10-08/morning-teeth"
+     ]
+    }
+   },
+   "delay": {
+    "count": 0,
+    "until": null,
+    "day": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": "{\n  \"held\": [\n    {\n      \"thread\": \"01a10494-b499-7af3-986b-3c30d8c94b91\",\n      \"key\": \"cc30791e27899d14516d5f673101f5b85bd41abf09cfb3428f12e34df471b2e7:0\",\n      \"at\": \"2026-10-08T12:30:00.000Z\",\n      \"text\": \"ASK STATUS\",\n      \"attachments\": 0,\n      \"machine\": \"arch\"\n    }\n  ],\n  \"wakes\": []\n}\n",
+  "sent": []
+ },
  "follower-native-gate / ordinary text, clear": {
   "answers": [
    {
@@ -2281,6 +2759,161 @@
    "extraGatedTriggers": []
   },
   "held": null,
+  "sent": []
+ },
+ "follower-native-gate / MOVE (LATER 21:00) releases another chat's held message": {
+  "answers": [
+   {
+    "status": 200,
+    "body": {
+     "action": "respond",
+     "text": "🪥 gate armed: morning teeth photo\nSend a fresh photo to unlock, or reply BYPASS maple river otter.\nDoing it later today? Reply LATER and a time before midnight, e.g. LATER 21:00 (not a bypass)."
+    }
+   },
+   {
+    "status": 200,
+    "body": {
+     "action": "respond",
+     "text": "⏩ moved morning teeth (Oct 8) to 21:00. No bypass, no debt (1 more move today); if it isn't done by midnight it counts as a skip."
+    }
+   },
+   {
+    "status": 200,
+    "body": {
+     "action": "forward"
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": [],
+    "retired": [
+     "maple river otter"
+    ]
+   },
+   "delay": {
+    "count": 0,
+    "until": null,
+    "day": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": [],
+   "moves": [
+    {
+     "slot": "2026-10-08/morning-teeth",
+     "from": "2026-10-08T12:00:00.000Z",
+     "to": "2026-10-09T04:00:00.000Z",
+     "by": "chat:01a10494-b499-7af3-986b-3c30d8c94b91",
+     "at": "2026-10-08T12:31:00.000Z"
+    }
+   ]
+  },
+  "held": "{\n  \"held\": [],\n  \"wakes\": [\n    {\n      \"id\": \"hygiene-unlock-1791462660000-423220658c26\",\n      \"thread\": \"01a15cc2-0000-7000-8000-000000000001\",\n      \"at\": \"2026-10-08T12:31:00.000Z\",\n      \"sentAt\": \"2026-10-08T12:31:00.000Z\"\n    }\n  ]\n}\n",
+  "sent": [
+   {
+    "id": "hygiene-unlock-1791462660000-423220658c26",
+    "thread": "01a15cc2-0000-7000-8000-000000000001",
+    "text": "Hygiene gate unlocked at 05:31 (MOVE). While it was armed it held these messages from Alex in this chat and answered them only with its lock text, so nobody has acted on them yet:\n- 05:30 Thu, Oct 8: waiting\nAnswer them now, before anything else."
+   }
+  ]
+ },
+ "follower-native-gate / DELAY releases another chat's held message": {
+  "answers": [
+   {
+    "status": 200,
+    "body": {
+     "action": "respond",
+     "text": "🪥 gate armed: morning teeth photo\nSend a fresh photo to unlock, or reply BYPASS maple river otter.\nDoing it later today? Reply LATER and a time before midnight, e.g. LATER 21:00 (not a bypass)."
+    }
+   },
+   {
+    "status": 200,
+    "body": {
+     "action": "respond",
+     "text": "⏰ delay: gate open until 07:31. Send the teeth photo before then."
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": [],
+    "retired": [
+     "maple river otter"
+    ]
+   },
+   "delay": {
+    "count": 1,
+    "until": "2026-10-08T14:31:00.000Z",
+    "day": "2026-10-08",
+    "history": [
+     "2026-10-08"
+    ]
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": "{\n  \"held\": [],\n  \"wakes\": [\n    {\n      \"id\": \"hygiene-unlock-1791462660000-423220658c26\",\n      \"thread\": \"01a15cc2-0000-7000-8000-000000000001\",\n      \"at\": \"2026-10-08T12:31:00.000Z\",\n      \"sentAt\": \"2026-10-08T12:31:00.000Z\"\n    }\n  ]\n}\n",
+  "sent": [
+   {
+    "id": "hygiene-unlock-1791462660000-423220658c26",
+    "thread": "01a15cc2-0000-7000-8000-000000000001",
+    "text": "Hygiene gate unlocked at 05:31 (DELAY). While it was armed it held these messages from Alex in this chat and answered them only with its lock text, so nobody has acted on them yet:\n- 05:30 Thu, Oct 8: waiting\nAnswer them now, before anything else."
+   }
+  ]
+ },
+ "follower-native-gate / ASK STATUS while armed": {
+  "answers": [
+   {
+    "status": 200,
+    "body": {
+     "action": "respond",
+     "text": "🪥 gate armed: morning teeth photo\nSend a fresh photo to unlock, or reply BYPASS maple river otter.\nDoing it later today? Reply LATER and a time before midnight, e.g. LATER 21:00 (not a bypass)."
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": [],
+    "phrase": {
+     "words": "maple river otter",
+     "issuedAt": "2026-10-08T12:30:00.000Z",
+     "slots": [
+      "2026-10-08/morning-teeth"
+     ]
+    }
+   },
+   "delay": {
+    "count": 0,
+    "until": null,
+    "day": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": "{\n  \"held\": [\n    {\n      \"thread\": \"01a10494-b499-7af3-986b-3c30d8c94b91\",\n      \"key\": \"cc30791e27899d14516d5f673101f5b85bd41abf09cfb3428f12e34df471b2e7:0\",\n      \"at\": \"2026-10-08T12:30:00.000Z\",\n      \"text\": \"ASK STATUS\",\n      \"attachments\": 0\n    }\n  ],\n  \"wakes\": []\n}\n",
   "sent": []
  },
  "native-prepare / ordinary text, clear": {
@@ -2885,6 +3518,172 @@
    "extraGatedTriggers": []
   },
   "held": null,
+  "sent": []
+ },
+ "native-prepare / MOVE (LATER 21:00) releases another chat's held message": {
+  "answers": [
+   {
+    "action": "respond",
+    "text": "🪥 gate armed: morning teeth photo\nSend a fresh photo to unlock, or reply BYPASS maple river otter.\nDoing it later today? Reply LATER and a time before midnight, e.g. LATER 21:00 (not a bypass)."
+   },
+   {
+    "action": "respond",
+    "text": "⏩ moved morning teeth (Oct 8) to 21:00. No bypass, no debt (1 more move today); if it isn't done by midnight it counts as a skip."
+   },
+   {
+    "action": "forward",
+    "request": {
+     "model": "opus",
+     "prompt_cache_key": "01a10494-b499-7af3-986b-3c30d8c94b91",
+     "client_metadata": {
+      "x-codex-turn-metadata": "{\"request_kind\":\"turn\",\"thread_source\":\"user\",\"turn_trigger\":\"composer\"}"
+     },
+     "input": [
+      {
+       "type": "message",
+       "role": "user",
+       "content": [
+        {
+         "type": "input_text",
+         "text": "<environment_context>\n  <cwd>/tmp</cwd>\n</environment_context>"
+        }
+       ]
+      },
+      {
+       "type": "message",
+       "role": "user",
+       "content": [
+        {
+         "type": "input_text",
+         "text": "after the move"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": [],
+    "retired": [
+     "maple river otter"
+    ]
+   },
+   "delay": {
+    "count": 0,
+    "until": null,
+    "day": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": [],
+   "moves": [
+    {
+     "slot": "2026-10-08/morning-teeth",
+     "from": "2026-10-08T12:00:00.000Z",
+     "to": "2026-10-09T04:00:00.000Z",
+     "by": "chat:01a10494-b499-7af3-986b-3c30d8c94b91",
+     "at": "2026-10-08T12:31:00.000Z"
+    }
+   ]
+  },
+  "held": "{\n  \"held\": [],\n  \"wakes\": [\n    {\n      \"id\": \"hygiene-unlock-1791462660000-423220658c26\",\n      \"thread\": \"01a15cc2-0000-7000-8000-000000000001\",\n      \"at\": \"2026-10-08T12:31:00.000Z\",\n      \"sentAt\": \"2026-10-08T12:31:00.000Z\"\n    }\n  ]\n}\n",
+  "sent": [
+   {
+    "id": "hygiene-unlock-1791462660000-423220658c26",
+    "thread": "01a15cc2-0000-7000-8000-000000000001",
+    "text": "Hygiene gate unlocked at 05:31 (MOVE). While it was armed it held these messages from Alex in this chat and answered them only with its lock text, so nobody has acted on them yet:\n- 05:30 Thu, Oct 8: waiting\nAnswer them now, before anything else."
+   }
+  ]
+ },
+ "native-prepare / DELAY releases another chat's held message": {
+  "answers": [
+   {
+    "action": "respond",
+    "text": "🪥 gate armed: morning teeth photo\nSend a fresh photo to unlock, or reply BYPASS maple river otter.\nDoing it later today? Reply LATER and a time before midnight, e.g. LATER 21:00 (not a bypass)."
+   },
+   {
+    "action": "respond",
+    "text": "⏰ delay: gate open until 07:31. Send the teeth photo before then."
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": [],
+    "retired": [
+     "maple river otter"
+    ]
+   },
+   "delay": {
+    "count": 1,
+    "until": "2026-10-08T14:31:00.000Z",
+    "day": "2026-10-08",
+    "history": [
+     "2026-10-08"
+    ]
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": "{\n  \"held\": [],\n  \"wakes\": [\n    {\n      \"id\": \"hygiene-unlock-1791462660000-423220658c26\",\n      \"thread\": \"01a15cc2-0000-7000-8000-000000000001\",\n      \"at\": \"2026-10-08T12:31:00.000Z\",\n      \"sentAt\": \"2026-10-08T12:31:00.000Z\"\n    }\n  ]\n}\n",
+  "sent": [
+   {
+    "id": "hygiene-unlock-1791462660000-423220658c26",
+    "thread": "01a15cc2-0000-7000-8000-000000000001",
+    "text": "Hygiene gate unlocked at 05:31 (DELAY). While it was armed it held these messages from Alex in this chat and answered them only with its lock text, so nobody has acted on them yet:\n- 05:30 Thu, Oct 8: waiting\nAnswer them now, before anything else."
+   }
+  ]
+ },
+ "native-prepare / ASK STATUS while armed": {
+  "answers": [
+   {
+    "action": "respond",
+    "text": "🪥 gate armed: morning teeth photo\nSend a fresh photo to unlock, or reply BYPASS maple river otter.\nDoing it later today? Reply LATER and a time before midnight, e.g. LATER 21:00 (not a bypass)."
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": [],
+    "phrase": {
+     "words": "maple river otter",
+     "issuedAt": "2026-10-08T12:30:00.000Z",
+     "slots": [
+      "2026-10-08/morning-teeth"
+     ]
+    }
+   },
+   "delay": {
+    "count": 0,
+    "until": null,
+    "day": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": "{\n  \"held\": [\n    {\n      \"thread\": \"01a10494-b499-7af3-986b-3c30d8c94b91\",\n      \"key\": \"cc30791e27899d14516d5f673101f5b85bd41abf09cfb3428f12e34df471b2e7:0\",\n      \"at\": \"2026-10-08T12:30:00.000Z\",\n      \"text\": \"ASK STATUS\",\n      \"attachments\": 0\n    }\n  ],\n  \"wakes\": []\n}\n",
   "sent": []
  }
 }
