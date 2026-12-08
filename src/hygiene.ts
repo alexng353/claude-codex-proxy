@@ -193,6 +193,13 @@ export type HiddenNote = { thread: string; key: string; debtId: string; text: st
 
 export type GateState = {
   asks?: ItemAsk[];
+  /**
+   * The admit journal (dhg3 design-r5 §16): one row per daemon admission, keyed by
+   * `evalId = <thread>/<dispatch>/<generation>`, written in the same save as the decision.
+   * Forward rows are what a release permit checks its members against (§4.2). Kept 7 days
+   * from `firstAt`. Absent until the first admission; legacy (Codex) turns never write it.
+   */
+  commands?: Record<string, JournalRow>;
   contextualImages?: Array<{ sha256: string; source: { thread: string; key: string }; at: string }>;
   version: 1;
   /** Requirements whose arm moment precedes this instant are never enforced. */
@@ -288,6 +295,7 @@ export function recordBypass(state: GateState, at: string, scope: "hygiene" | "b
 }
 
 export function emptyState(startsAt: string): GateState {
+  // (`commands`, the admit journal, is left absent: legacy states stay byte-identical.)
   return {
     version: 1,
     startsAt,
@@ -302,6 +310,54 @@ export function emptyState(startsAt: string): GateState {
 }
 
 // ---- Time ----
+
+// ---- The admit journal (dhg3 design-r5 §16) ----
+
+/** One part of an admitted message as the decision answered it (§3.4). */
+export type JournalPart = { part: number; sha256: string; kind: "original" | "withheld" | "unchecked"; marker?: string };
+
+/** One admission's outcome, in the same save as the decision (§16). */
+export type JournalRow = {
+  thread: string;
+  dispatch: string;
+  generation: number;
+  /** The machine whose daemon admitted it. */
+  machine: string;
+  /** The admission's origin kind (§3.1 `origin.kind`). */
+  kind: string;
+  action: "forward" | "respond";
+  /** What a `respond` answered (the held or restricted text). */
+  answer?: string;
+  parts: JournalPart[];
+  /** The first admission of this evalId; retention runs from here. */
+  firstAt: string;
+  /** Replaced after a lost commit (§6.3): no permit may carry it. */
+  void?: boolean;
+};
+
+/** A journal row is kept this long from `firstAt` (§16; the daemon gives up at 6 days). */
+export const JOURNAL_KEEP_MS = 7 * 86_400_000;
+
+/** Whether a release permit may carry `evalId` (§4.2): a kept, non-void `forward` row. */
+export function forwardRow(state: GateState, evalId: string, now: number): boolean {
+  const row = Object.hasOwn(state.commands ?? {}, evalId) ? state.commands![evalId] : undefined;
+  if (!row || row.action !== "forward" || row.void) return false;
+  const first = Date.parse(row.firstAt);
+  return Number.isFinite(first) && now - first < JOURNAL_KEEP_MS;
+}
+
+/** Drops rows past retention (or with an unreadable `firstAt`); whether any went. */
+export function pruneJournal(state: GateState, now: number): boolean {
+  if (!state.commands) return false;
+  let dropped = false;
+  for (const [evalId, row] of Object.entries(state.commands)) {
+    const first = Date.parse(row.firstAt);
+    if (Number.isFinite(first) && now - first < JOURNAL_KEEP_MS) continue;
+    delete state.commands[evalId];
+    dropped = true;
+  }
+  return dropped;
+}
 
 // ---- The phone's zone (Alex travels: Jakarta Nov 14 to Dec 3, 2026) ----
 

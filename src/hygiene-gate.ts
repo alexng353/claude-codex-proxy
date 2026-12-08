@@ -85,6 +85,7 @@ import {
   timedDueToday,
   clearUntil,
   emptyState,
+  forwardRow,
   hasNote,
   imageMarker,
   isDelayText,
@@ -341,7 +342,7 @@ const RETAIN_MS = 400 * 86_400_000;
 
 // Exhaustive so new schema fields stop being treated as opaque handoff data.
 const stateFields: Record<keyof GateState, true> = {
-  asks: true, contextualImages: true, version: true, startsAt: true, weighInStartsAt: true, creatineStartsAt: true,
+  asks: true, commands: true, contextualImages: true, version: true, startsAt: true, weighInStartsAt: true, creatineStartsAt: true,
   walkStartsAt: true, cancellations: true, skips: true, suspensions: true,
   images: true, filled: true, bypass: true, delay: true, moves: true, debts: true,
   notes: true, extraGatedTriggers: true, zones: true, gym: true, shieldBypasses: true,
@@ -536,10 +537,9 @@ export async function permitRequest(body: PermitBody): Promise<PermitAnswer> {
         return refuse("refresh", now + 5_000);
       }
       if (refresh.kind === "running") return refuse("refresh", refresh.until);
-      // Q8. Temporary rule (lane ruling 12:14 MST Dec 8): the journal lands in M3, so every
-      // member is `no_row` until then. M3's first journal commit replaces this with the real
-      // check (a non-void `forward` row per member; an `outageForward` member stays `no_row`).
-      if (body.members.length) return refuse("no_row");
+      // Q8 (§4.2): every member needs a kept, non-void `forward` journal row (§16). A member
+      // the daemon forwarded in an outage has none by definition, and is re-admitted (§4.9).
+      if (body.members.some((m) => m.outageForward || !forwardRow(state, m.evalId, now))) return refuse("no_row");
       if (gate.armed) return refuse("armed");
       const boundary = withZones(state.zones, () => nextBoundary(state, now));
       if (boundary === null) return refuse("boundary", now + PERMIT_MS);
