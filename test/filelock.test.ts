@@ -60,10 +60,15 @@ test("a pre-flock copy's pid lock is honoured while it runs", async () => {
 test("a pid left behind by a holder that died does not block", async () => {
   const path = join(await dir(), "lock");
   const other = Bun.spawn(["sleep", "30"], { stdio: ["ignore", "ignore", "ignore"] }); // alive, not a proxy copy
+  // Until it has exec'd, the child's cmdline is still bun's, and a bun pid is honoured as a
+  // pre-flock copy (legacyHolder). Wait for sleep's own argv, as the test above waits for bun's.
+  for (let i = 0; i < 200 && !(await Bun.file(`/proc/${other.pid}/cmdline`).text()).split("\0")[0].endsWith("sleep"); i++)
+    await Bun.sleep(10);
   writeFileSync(path, String(other.pid));
   expect(tryLock(path).held).toBe(true);
   unlock(path);
   other.kill();
+  await other.exited;
 });
 
 test("withLock waits for another process, then runs", async () => {

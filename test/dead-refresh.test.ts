@@ -1,4 +1,4 @@
-import {afterEach,expect,test} from 'bun:test';
+import {afterEach,expect,setDefaultTimeout,test} from 'bun:test';
 import {chmodSync,mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
@@ -6,6 +6,12 @@ import {accountStatus,listAccounts,resetAccountState,markAuthSucceeded} from '..
 import {credentialStatus,flushAuthWarnings,validateSubscriptionAuth} from '../src/auth-health';
 import {probeAccount,resetUsageProbe,startUsageProbe} from '../src/usage-probe';
 import {spyOn} from 'bun:test';
+
+// Every probe here runs the fake CLI as real child processes, within the code's own budgets
+// (5 s for --version, PROBE_TIMEOUT_MS for /usage). Bun's 5 s default could end a slow but
+// correct test mid-probe; the abandoned probe then finished inside the next test and reported
+// that test's account state (handoff of 1b79f93 on Forge, Dec 8). This file only.
+setDefaultTimeout(30_000);
 
 const saved={...process.env};
 const realNow=Date.now;
@@ -21,12 +27,16 @@ function setup({age=3600000,refresh=true,rotate=false,token=false,code=0,stderr=
   writeFileSync(file,JSON.stringify({claudeAiOauth:{accessToken:'FAKE',...(refresh?{refreshToken:'FAKE-REFRESH'}:{}),expiresAt}}));
   if(token) writeFileSync(join(process.env.CLAUDE_CONFIG_DIR,'oauth-token'),'FAKE-SETUP-TOKEN',{mode:0o600});
   const cli=join(root,'cli');
-  writeFileSync(cli,`#!${process.execPath}
-if(process.argv.includes('--version')) { console.log('2.1.312 (Claude Code)');process.exit(0); }
-if(${rotate}) require('node:fs').writeFileSync(${JSON.stringify(file)},JSON.stringify({claudeAiOauth:{accessToken:'NEW-FAKE',refreshToken:'FAKE-REFRESH',expiresAt:Date.now()+3600000}}));
-process.stdout.write(${JSON.stringify(fixture)});
-process.stderr.write(${JSON.stringify(stderr)});
-process.exit(${code});
+  // A /bin/sh fake, not a bun script: a probe starts it twice (--version, then /usage), and a
+  // fresh bun runtime per start was the slow, load-sensitive part of these tests.
+  writeFileSync(join(root,'cli-stdout'),fixture);
+  writeFileSync(join(root,'cli-stderr'),stderr);
+  if(rotate) writeFileSync(join(root,'rotated.json'),JSON.stringify({claudeAiOauth:{accessToken:'NEW-FAKE',refreshToken:'FAKE-REFRESH',expiresAt:realNow()+3600000}}));
+  writeFileSync(cli,`#!/bin/sh
+for arg in "$@"; do [ "$arg" = --version ] && { echo '2.1.312 (Claude Code)'; exit 0; }; done
+${rotate?`cp '${join(root,'rotated.json')}' '${file}'\n`:''}cat '${join(root,'cli-stdout')}'
+cat '${join(root,'cli-stderr')}' >&2
+exit ${code}
 `);
   chmodSync(cli,0o755);process.env.CLAUDE_BIN=cli;
   resetAccountState();resetUsageProbe();
@@ -140,8 +150,7 @@ function meters() {
     for(const row of event.usage_report?.rate_limits?.limits??[]) row.resets_at=new Date(Date.now()+3600000).toISOString();
     return JSON.stringify(event);
   }).join('\n');
-  const cli=process.env.CLAUDE_BIN!;
-  writeFileSync(cli,readFileSync(cli,'utf8').replace(JSON.stringify(fixture),JSON.stringify(text)));
+  writeFileSync(join(root,'cli-stdout'),text);
 }
 
 for(const validation of ['healthy','unknown'] as const) test(`rotated credentials plus meters clear incident with ${validation} validator`,async()=>{
