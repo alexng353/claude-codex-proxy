@@ -10,8 +10,9 @@
  * them. Every section under the permit lock is synchronous (no await between lock and
  * unlock). Lock order: the state lock, then this one.
  *
- * M1 ships the reader, the open test and the marker a waiting save sets; the routes that
- * grant permits come with M2. Until then no permit exists and saves never wait.
+ * M1 shipped the reader, the open test and the marker a waiting save sets. M2 adds what the
+ * permit route (hygiene-gate.ts `permitRequest`) needs: grants, commit and abort, pruning
+ * (E4), and the registered copies (E5). Nothing calls the route before M7.
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -91,6 +92,71 @@ export function markerLive(marker: HoldMarker | null, mono = monoMs()): marker i
 
 export const ownMarker = (marker: HoldMarker | null) =>
   !!marker && marker.boot === self.boot && marker.pid === self.pid && marker.start === self.start;
+
+/** A registered copy is live while its process is and its heartbeat is under 15 s old (§4.3). */
+export const copyLive = (copy: PermitCopy, mono = monoMs()) => processLive(copy) && mono - copy.heartbeatMono < MARKER_STALE_MS;
+const isSelf = (id: ProcessId) => id.boot === self.boot && id.pid === self.pid && id.start === self.start;
+
+/**
+ * Under the permit lock, before a write: drops closed and expired permits, dead copies and a
+ * dead marker (logged). An earlier boot's permits stay until the uptime reaches G (E4): until
+ * then one may still be open in real time. Returns whether the file changed.
+ */
+export function prune(file: PermitFile, mono = monoMs()): boolean {
+  const before = JSON.stringify(file);
+  file.permits = file.permits.filter((p) => remainingMs(p, mono) > 0);
+  file.copies = file.copies.filter((c) => copyLive(c, mono));
+  const hold = file.hold;
+  if (hold && !markerLive(hold, mono)) {
+    console.error(`hygiene-permits: removed a dead hold marker (pid ${(hold as HoldMarker).pid}, boot ${(hold as HoldMarker).boot.slice(0, 8)})`);
+    file.hold = null;
+  }
+  return JSON.stringify(file) !== before;
+}
+
+/** Records a granted permit (§4.2 Q10). */
+export function grantPermit(file: PermitFile, permit: Omit<Permit, "id" | "boot" | "grantedAtMono" | "grantedAtWall" | "by">, mono = monoMs()): Permit {
+  const entry: Permit = { id: `${self.pid}-${mono}-${++markerSeq}`, ...permit, boot: self.boot, grantedAtMono: mono, grantedAtWall: Date.now(), by: { ...self } };
+  file.permits.push(entry);
+  return entry;
+}
+
+/** Commit or abort: the permit closes (§4.3). Only shortens a hold; false when unknown. */
+export function closePermit(file: PermitFile, id: string): boolean {
+  const permit = file.permits.find((p) => p.id === id);
+  if (!permit) return false;
+  permit.closed = true;
+  return true;
+}
+
+/** This copy waits for the state lock: register it (once) so the marker outlives its queue (E5). */
+export function registerCopy(file: PermitFile, mono = monoMs()): boolean {
+  const mine = file.copies.find(isSelf);
+  if (mine) {
+    mine.heartbeatMono = mono;
+    return true;
+  }
+  file.copies.push({ ...self, sinceMono: mono, heartbeatMono: mono });
+  return true;
+}
+
+/** Another live copy than this one is registered (the marker must stay). */
+export const otherCopyLive = (file: PermitFile, mono = monoMs()) => file.copies.some((c) => !isSelf(c) && copyLive(c, mono));
+
+/**
+ * This copy's queue is empty: unregister it, and clear the marker when that leaves no other
+ * live copy and the holder is idle (or is this copy). Returns whether the file changed.
+ */
+export function unregisterCopy(file: PermitFile, mono = monoMs()): boolean {
+  const before = file.copies.length;
+  file.copies = file.copies.filter((c) => !isSelf(c));
+  let changed = file.copies.length !== before;
+  if (file.hold && !otherCopyLive(file, mono) && (ownMarker(file.hold) || file.hold.holderIdle)) {
+    file.hold = null;
+    changed = true;
+  }
+  return changed;
+}
 
 /** One non-blocking try (the synchronous save path never spins). */
 export const tryPermitLock = (statePath: string): boolean => {
