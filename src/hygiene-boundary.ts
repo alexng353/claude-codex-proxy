@@ -13,7 +13,7 @@
  * Any value that does not parse makes the result unbounded (`null`): no permit, no fail-open.
  * Call it under the state's own zones (`withZones`).
  */
-import { evaluateGym, FRESH_READ_MS, LOCK_MAX_MS } from "./gym";
+import { DEFAULT_GYM_SETTINGS, evaluateGym, FRESH_READ_MS, LOCK_MAX_MS } from "./gym";
 import { addDays, localTime, MORNING_MINUTE, moveDeadline, zonedTime, type GateState } from "./hygiene";
 
 export type BoundaryKind =
@@ -54,7 +54,12 @@ export function boundaryValues(state: GateState, now: number): Array<{ kind: Bou
   for (const m of state.moves ?? []) {
     iso("move", m.at);
     iso("move", m.to);
-    add("lapse", moveDeadline(m));
+    // An unparsable `to` with no deadline makes moveDeadline throw (Invalid Date): unbounded.
+    let deadline = Number.NaN;
+    try {
+      deadline = moveDeadline(m);
+    } catch {}
+    add("lapse", deadline);
   }
   // B-gym: plan start, deadline, failure, the end of a miss's lock, and travel pauses.
   const gym = state.gym;
@@ -70,6 +75,14 @@ export function boundaryValues(state: GateState, now: number): Array<{ kind: Bou
       iso("gym", p.to);
       iso("gym", p.at);
     }
+    // evaluateGym also reads a Start check-in from its `at` until its open hours end, and a
+    // session from its start (data from the future never arrives, but the reads compare `now`).
+    const maxOpenMin = gym.settings?.maxOpenMin ?? DEFAULT_GYM_SETTINGS.maxOpenMin;
+    for (const c of gym.checkins ?? []) {
+      iso("gym", c.at);
+      add("gym", Date.parse(c.at) + maxOpenMin * 60_000);
+    }
+    for (const s of gym.sessions ?? []) iso("gym", s.start);
     // B-gym-fresh: a read goes stale (only ever an unlock; kept to stay conservative).
     if (gym.syncedAt) add("gym-fresh", Date.parse(gym.syncedAt) + FRESH_READ_MS);
   }
@@ -78,10 +91,16 @@ export function boundaryValues(state: GateState, now: number): Array<{ kind: Bou
   return out;
 }
 
-/** The earliest boundary after `now`; null when any value fails to parse (unbounded). */
+/** The earliest boundary after `now`; null when any value fails to parse or a read throws (unbounded). */
 export function nextBoundary(state: GateState, now: number): number | null {
+  let values: Array<{ at: number }>;
+  try {
+    values = boundaryValues(state, now);
+  } catch {
+    return null;
+  }
   let next = Number.POSITIVE_INFINITY;
-  for (const { at } of boundaryValues(state, now)) {
+  for (const { at } of values) {
     if (!Number.isFinite(at)) return null;
     if (at > now && at < next) next = at;
   }
