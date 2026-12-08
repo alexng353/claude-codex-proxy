@@ -188,7 +188,7 @@ describe("tools reach only their fixed local routes", () => {
     expect(Object.values(ROUTES).map((r) => `${r.method} ${r.path}`)).toEqual([
       "GET /hygiene/status", "POST /hygiene/asks/v1/manual-rule", "POST /hygiene/skip", "POST /hygiene/unskip", "POST /hygiene/bedtime/approve", "POST /hygiene/bedtime/deny",
       "POST /hygiene/screen-time/change/approve", "POST /hygiene/screen-time/change/deny", "POST /hygiene/screen-time/set", "POST /hygiene/screen-time/pause",
-      "POST /hygiene/screen-time/passcode/reset", "GET /hygiene/screen-time/lock",
+      "POST /hygiene/screen-time/passcode/reset", "GET /hygiene/screen-time/lock", "POST /hygiene/move",
     ]);
     // The provisioning route is the script's, never a tool's.
     expect(Object.values(ROUTES).map((r): string => r.path)).not.toContain("/hygiene/screen-time/passcode");

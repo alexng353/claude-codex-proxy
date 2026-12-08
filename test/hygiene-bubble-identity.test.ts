@@ -79,6 +79,7 @@ const TOOLS: Array<[string, Record<string, unknown>]> = [
   ["screen_time_change_approve", { id: "chg-1", reason: "Travel" }],
   ["screen_time_change_deny", { id: "chg-1", reason: "No" }],
   ["screen_time_passcode_reset", { reason: "Alex mistyped offline" }],
+  ["hygiene_move", { item: "teeth", to: "18:30", reason: "Alex asked to push it" }],
 ];
 /** The same, at the local authority routes the tools reach. */
 const ROUTE_BODIES: Array<[string, Record<string, unknown>]> = [
@@ -89,6 +90,7 @@ const ROUTE_BODIES: Array<[string, Record<string, unknown>]> = [
   ["/hygiene/screen-time/change/approve", { id: "chg-1", reason: "x" }],
   ["/hygiene/screen-time/change/deny", { id: "chg-1", reason: "x" }],
   ["/hygiene/screen-time/passcode/reset", { reason: "x" }],
+  ["/hygiene/move", { item: "teeth", to: "18:30", reason: "x" }],
 ];
 async function pending() {
   expect((await bedtimeRequest("bed-1")).code).toBe(200);
@@ -97,7 +99,7 @@ async function pending() {
 /** Everything a Bubble-only call could change. */
 const touched = () => {
   const s = loadState();
-  return JSON.stringify([s.screenTimePause, s.settingsLock?.requests, s.settingsLock?.resetGeneration, s.bedtime?.requests, s.bypass, s.debts]);
+  return JSON.stringify([s.screenTimePause, s.settingsLock?.requests, s.settingsLock?.resetGeneration, s.bedtime?.requests, s.bypass, s.debts, s.moves]);
 };
 
 test("Bubble's current engine passes screen_time_pause, screen_time_set and bedtime_unlock_approve, and records keep the engine", async () => {
@@ -142,7 +144,8 @@ test("the local authority routes accept Bubble's engine", async () => {
   await pending();
   const by = `chat:${BUBBLE_ENGINE}`;
   for (const [path, body] of ROUTE_BODIES) {
-    if (path.endsWith("/deny")) continue;
+    // A move needs a movable item; hygiene-bubble-move.test.ts moves one through this route.
+    if (path.endsWith("/deny") || path === "/hygiene/move") continue;
     const r = await local(path, { ...body, by });
     expect({ path, code: r.code, error: r.body.error }).toEqual({ path, code: 200, error: undefined });
   }
