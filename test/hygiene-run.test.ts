@@ -207,11 +207,39 @@ describe("a save that makes an open permit wrong waits for it; nothing else does
     await Bun.sleep(300);
     // Still the pre-ruling state on disk while the permit is open.
     expect(disk().debts[0].status).toBe("open");
+    // The waiting save set this process's hold marker (no new permit while it lives).
+    const during = JSON.parse(readFileSync(permitsPath(statePath()), "utf8"));
+    expect(during.hold?.pid).toBe(process.pid);
+    expect(during.hold?.phase).toBe("holding");
     const response = await answer;
     expect(response.status).toBe(200);
     expect(Date.now() - started).toBeGreaterThanOrEqual(800);
     expect(disk().debts[0].status).toBe("penance");
     expect(gateStatus().armed).toBe(true);
+    // The queue is empty: the marker is gone.
+    await Bun.sleep(50);
+    expect(JSON.parse(readFileSync(permitsPath(statePath()), "utf8")).hold).toBeNull();
+  });
+
+  test("P-18: a run that throws after staging still commits, after the permit closes, then rethrows", async () => {
+    openPermit(permit(500));
+    putStore([heldEntry(B, "k3", "held in B")]);
+    clock = at("04:59");
+    const order: string[] = [];
+    const started = Date.now();
+    const run = testOnlyRunInternals.serialized(async () => {
+      const state = disk();
+      state.debts.push({ id: "z", at: new Date(clock - 60_000).toISOString(), skipped: [], items: [], status: "open" });
+      // Arms the gate (a penance due now) while the release permit is open: staged.
+      state.debts.push({ id: "p", at: new Date(clock - 60_000).toISOString(), skipped: [], items: [], status: "penance", ruledAt: new Date(clock - 60_000).toISOString(), penance: { description: "x", setAt: new Date(clock - 60_000).toISOString() } } as never);
+      testOnlyRunInternals.saveState(state);
+      order.push("staged");
+      throw new Error("boom after staging");
+    });
+    await expect(run).rejects.toThrow("boom after staging");
+    expect(Date.now() - started).toBeGreaterThanOrEqual(400);
+    expect(disk().debts.map((d) => d.id)).toEqual(["z", "p"]);
+    expect(order).toEqual(["staged"]);
   });
 
   test("P-17 / T-2: a disarming or neutral save never waits on an open permit", async () => {

@@ -453,7 +453,7 @@ function conflicting(next: GateState, old: GateState, open: Permit[]): Permit[] 
 }
 
 /** Tests only (X-3, Z-1): the save path and the conflict check, which nothing else may call. */
-export const testOnlyRunInternals = { saveState: (state: GateState) => saveState(state), conflicting };
+export const testOnlyRunInternals = { saveState: (state: GateState) => saveState(state), conflicting, serialized };
 
 /**
  * Photo verdicts waiting for their state to be saved. Keyed by the state
