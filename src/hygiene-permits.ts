@@ -46,6 +46,12 @@ export const permitLockPath = (statePath: string) => join(dirname(statePath), "h
 
 const empty = (): PermitFile => ({ v: 2, permits: [], hold: null, copies: [] });
 
+/** Test-only: runs before each permit-file read (a slow read in m3 H2's rows). */
+let permitReadHook: (() => void) | null = null;
+export const testOnlyPermitReadHook = (hook: (() => void) | null): void => {
+  permitReadHook = hook;
+};
+
 /**
  * The permit file; empty when absent. An unparseable file throws, so a save cannot rename
  * past a permit it failed to read. A file of another version (a later milestone's, left by
@@ -53,6 +59,7 @@ const empty = (): PermitFile => ({ v: 2, permits: [], hold: null, copies: [] });
  * never closes would wedge every save (r1 L3).
  */
 export function readPermits(statePath: string): PermitFile {
+  permitReadHook?.();
   const path = permitsPath(statePath);
   if (!existsSync(path)) return empty();
   const raw = JSON.parse(readFileSync(path, "utf8")) as Partial<PermitFile>;

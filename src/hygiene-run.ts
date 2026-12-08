@@ -113,8 +113,14 @@ export const self: ProcessId = { boot: readBootId(), pid: process.pid, start: pr
  * so a permit's age means the same thing on both sides.
  */
 export function monoMs(): number {
-  return Math.round(Number(readFileSync("/proc/uptime", "utf8").split(" ")[0]) * 1000);
+  return Math.round(Number(readFileSync("/proc/uptime", "utf8").split(" ")[0]) * 1000) + monoShift;
 }
+
+/** Test-only: moves this process's view of the boot clock (a slow read in m3 H2's rows). */
+let monoShift = 0;
+export const testOnlyShiftMono = (ms: number | null): void => {
+  monoShift = ms === null ? 0 : monoShift + ms;
+};
 
 /** Whether a process named by `id` is the same process and still running. */
 export function processLive(id: ProcessId): boolean {
