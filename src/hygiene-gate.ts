@@ -948,16 +948,20 @@ function stopHeartbeat(): void {
 
 /** This process's queue is empty: clear its marker (no other copy is registered before M2). */
 async function queueEmptied(): Promise<void> {
-  // The queue count reached 0: this process's epoch is over, whatever happens below (r1
-  // Boole M1). A marker the cap removed stopped the heartbeat, so the return just below
-  // would otherwise keep the old start, and the next epoch's marker would be born dead.
-  endEpoch();
-  if (!markerTimer) return;
+  // The epoch ends once the queue is empty and stays so: here with no marker timer (r1 Boole
+  // M1: a marker the cap removed stopped the heartbeat, and keeping the old start would make
+  // the next epoch's marker born dead), else under the permit lock below. A run queued while
+  // this waits for that lock is the same busy epoch, so its start stays (m3 Mencius L1).
+  if (!markerTimer) {
+    endEpoch();
+    return;
+  }
   const path = statePath();
   try {
     await acquirePermitLock(path);
     try {
       if (queued) return;
+      endEpoch();
       const file = readPermits(path);
       const mono = monoMs();
       let changed = prune(file, mono);
@@ -980,6 +984,7 @@ async function queueEmptied(): Promise<void> {
     }
   } catch (error) {
     console.error("hygiene-gate: could not clear the hold marker or this copy's entry (each dies within 15 s):", (error as Error).message);
+    if (!queued) endEpoch();
     copyRegistered = false;
     stopHeartbeat();
   }
