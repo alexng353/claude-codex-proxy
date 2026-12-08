@@ -407,8 +407,11 @@ function stageSave(run: RunStore, state: GateState): void {
   setZoneHistory(state.zones);
 }
 
-/** Writes `state` to disk unless it is already there; true when the file was renamed. */
-function writeStateFile(state: GateState): boolean {
+/**
+ * Writes `state` to disk unless it is already there; true when the file was renamed.
+ * `onRenamed` runs as soon as the rename returns, before the bookkeeping that can still throw.
+ */
+function writeStateFile(state: GateState, onRenamed?: () => void): boolean {
   const path = statePath();
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   // Older serving copies must carry fields introduced by a newer copy through saves.
@@ -427,6 +430,7 @@ function writeStateFile(state: GateState): boolean {
     const temporary = `${path}.${process.pid}.tmp`;
     writeFileSync(temporary, text, { mode: 0o600 });
     renameSync(temporary, path);
+    onRenamed?.();
     runTestHooks.afterRename?.();
     const written = statSync(path);
     lastWritten.set(path, { text, ino: written.ino, mtimeMs: written.mtimeMs, size: written.size });
@@ -648,6 +652,11 @@ async function endRun<T>(store: RunStore, outcome: Outcome<T>): Promise<T> {
     try {
       await commitStaged(store);
     } catch (error) {
+      // The state reached disk before the throw: that is DONE, not FAILED (r2 B-M1).
+      if (store.committed) {
+        console.error("hygiene-gate: after a committed save:", (error as Error).message);
+        return doneRun(store, outcome);
+      }
       return failRun(store, error, outcome);
     }
   }
@@ -672,7 +681,7 @@ async function commitStaged(store: RunStore): Promise<void> {
       const blocking = open.length ? conflicting(staged, readStateUncached(), open) : [];
       if (!blocking.length) {
         runTestHooks.commitWrite?.();
-        if (writeStateFile(staged)) store.renames++;
+        if (writeStateFile(staged, () => (store.committed = true))) store.renames++;
         // The state is on disk: this run is DONE whatever happens to the marker (r1 O-M1). A
         // marker left "holding" only bounds new permits until its heartbeat or queue clears it.
         if (ownMarker(file.hold))
