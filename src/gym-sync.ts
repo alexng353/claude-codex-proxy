@@ -111,6 +111,29 @@ export function syncGym(host: GymSyncHost, timeoutMs = 15_000): Promise<void> {
 }
 
 /**
+ * The release permit's view of `refreshIfDeciding` (dhg3 §3.2 Q7), without starting or
+ * awaiting anything: `go` when no read is needed (or one was tried recently and did not help:
+ * decide on what the gate has, as the 5 s cap does); `running` while a read started under
+ * `timeoutMs` ago is still pending; `due` when the caller should start one.
+ */
+export function refreshStatus(
+  gym: GymState | undefined,
+  now: number,
+  maxAgeMs = 60_000,
+  timeoutMs = 5_000,
+): { kind: "go" } | { kind: "due" } | { kind: "running"; until: number } {
+  if (!gym) return { kind: "go" };
+  const pending = evaluateGym(gym, now).some(
+    (r) => (r.status === "missed" || r.status === "upcoming" || r.status === "in-progress") && r.deadline <= now,
+  );
+  const fresh = gym.syncedAt && now - Date.parse(gym.syncedAt) < maxAgeMs;
+  if (!pending || fresh) return { kind: "go" };
+  if (inflight && now - inflightSince < timeoutMs) return { kind: "running", until: inflightSince + timeoutMs };
+  if (now - lastAttempt < maxAgeMs / 4) return { kind: "go" };
+  return { kind: "due" };
+}
+
+/**
  * Read now if a plan's deadline has passed and the last read is older than
  * `maxAgeMs`. The whole wait, including the gate's lock, is bounded by
  * `timeoutMs`; after that the turn is decided on what the gate has, and a

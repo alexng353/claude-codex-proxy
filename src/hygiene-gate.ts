@@ -18,13 +18,21 @@ import { LOCK_OWNER, bubbleSet, changeResult, decideChange, lockLog, lockSignatu
 import { currentRun, inRun, liveRuns, monoMs, newRun, outsideRun, runTestHooks, stage, withSavePolicy, type RunStore } from "./hygiene-run";
 import {
   acquirePermitLock,
+  closePermit,
   ensureMarker,
+  grantPermit,
+  markerLive,
   openPermits,
+  otherCopyLive,
   ownMarker,
+  PERMIT_MS,
+  prune,
   readPermits,
+  registerCopy,
   releasePermitLock,
   remainingMs,
   tryPermitLock,
+  unregisterCopy,
   writePermits,
   type Permit,
   type PermitFile,
@@ -160,7 +168,8 @@ import {
   type GymState,
   type PlanEdit,
 } from "./gym";
-import { refreshIfDeciding, startGymSync, syncGym, upliftingToken, type GymSyncHost } from "./gym-sync";
+import { refreshIfDeciding, refreshStatus, startGymSync, syncGym, upliftingToken, type GymSyncHost } from "./gym-sync";
+import { nextBoundary } from "./hygiene-boundary";
 import { parseStart } from "./gym-client";
 import {
   addNotice,
@@ -444,16 +453,133 @@ const withheldShas = (state: GateState) => new Set(state.images.filter(isWithhel
 
 /**
  * The open permits a save of `next` over `old` (on disk) would make wrong (§4.4): W1, a
- * release permit and the save arms the gate; W3, any permit carrying an image the save newly
- * withholds. Each state is judged under its own zones (Z-1). W2 (boundaries) comes with M2.
+ * release permit and the save arms the gate; W2, a release permit and the save brings a
+ * boundary inside its window (§4.2.1); W3, any permit carrying an image the save newly
+ * withholds. Each state is judged under its own zones (Z-1).
  */
 function conflicting(next: GateState, old: GateState, open: Permit[]): Permit[] {
   const now = deps.now();
   const view = repairView(next);
   const arms = open.some((p) => p.kind === "release") && withZones(view.zones, () => armed(view, now)) && !withZones(old.zones, () => armed(old, now));
+  // A boundary at or before `end` (or an unbounded one) can arm the gate inside that window.
+  const inside = (state: GateState, end: number) => {
+    const boundary = withZones(state.zones, () => nextBoundary(state, now));
+    return boundary === null || boundary < end;
+  };
+  const moves = (p: Permit) => {
+    const end = now + remainingMs(p);
+    return inside(view, end) && !inside(old, end);
+  };
   const before = withheldShas(old);
   const newly = new Set([...withheldShas(view)].filter((sha) => !before.has(sha)));
-  return open.filter((p) => (p.kind === "release" && arms) || p.shas.some((sha) => newly.has(sha)));
+  return open.filter((p) => (p.kind === "release" && (arms || moves(p))) || p.shas.some((sha) => newly.has(sha)));
+}
+
+// ---- The permit route (dhg3 §3.2 Q1-Q10, §4.2, §4.3) ----
+
+export type GateView = { armed: boolean; clearUntilMs: number | null; authorityNowMs: number; disabled?: true };
+export type PermitAnswer =
+  | { ok: true; permit: string | null; withheld: Record<string, string>; gate: GateView }
+  | { ok: false; reason: "busy" | "refresh" | "armed" | "boundary" | "no_row"; gate?: GateView; retryAtMs?: number };
+export type PermitBody = { thread?: string; epoch?: number; kind: "release" | "lookup"; members: Array<{ evalId: string; outageForward?: boolean }>; shas: string[] };
+
+/** The gate as a permit or probe sees it: armed, and the next boundary when clear (§3.4). */
+function gateView(state: GateState, now: number): GateView {
+  return withZones(state.zones, () => {
+    const isArmed = armed(state, now);
+    return { armed: isArmed, clearUntilMs: isArmed ? null : nextBoundary(state, now), authorityNowMs: now };
+  });
+}
+
+const DISABLED_VIEW = (now: number): GateView => ({ armed: false, clearUntilMs: null, authorityNowMs: now, disabled: true });
+
+/**
+ * `POST /native/v1/admit/permit` on the authority. The critical section under the permit lock
+ * (Q5-Q10) has no `await`, and never waits for the state lock (lock order: state, then permit).
+ */
+export async function permitRequest(body: PermitBody): Promise<PermitAnswer> {
+  const now = deps.now();
+  // Q2: the kill switch grants and records nothing (§4.8 residual 4).
+  if (gateDisabled()) return { ok: true, permit: null, withheld: {}, gate: DISABLED_VIEW(now) };
+  const path = statePath();
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  await acquirePermitLock(path); // Q4
+  try {
+    const file = readPermits(path);
+    const mono = monoMs();
+    const pruned = prune(file, mono);
+    // Q5: no grant while a save holds back (§4.6 step 1).
+    if (markerLive(file.hold, mono)) {
+      if (pruned) writePermits(path, file);
+      return { ok: false, reason: "busy", retryAtMs: now + 1_000 };
+    }
+    const state = readStateUncached(); // Q6 (G6)
+    const gate = gateView(state, now);
+    const refuse = (reason: "refresh" | "armed" | "boundary" | "no_row", retryAtMs?: number): PermitAnswer => {
+      if (pruned) writePermits(path, file);
+      return { ok: false, reason, gate, ...(retryAtMs === undefined ? {} : { retryAtMs }) };
+    };
+    if (body.kind === "release") {
+      // Q7: start a due gym read in the background; never await it here.
+      const refresh = refreshStatus(state.gym, now);
+      if (refresh.kind === "due") {
+        void refreshIfDeciding(gymHost, state.gym, 60_000, 5_000);
+        return refuse("refresh", now + 5_000);
+      }
+      if (refresh.kind === "running") return refuse("refresh", refresh.until);
+      // Q8. Temporary rule (lane ruling 12:14 MST Dec 8): the journal lands in M3, so every
+      // member is `no_row` until then. M3's first journal commit replaces this with the real
+      // check (a non-void `forward` row per member; an `outageForward` member stays `no_row`).
+      if (body.members.length) return refuse("no_row");
+      if (gate.armed) return refuse("armed");
+      const boundary = withZones(state.zones, () => nextBoundary(state, now));
+      if (boundary === null) return refuse("boundary", now + PERMIT_MS);
+      if (boundary < now + PERMIT_MS) return refuse("boundary", boundary + 1_000);
+    }
+    // Q9: the withheld lookup, the same map `reapply` builds.
+    const withheld: Record<string, string> = {};
+    for (const sha of body.shas) {
+      const record = state.images.find((r) => r.sha256 === sha && isWithheld(r));
+      if (record) withheld[sha] = imageMarker(record, state);
+    }
+    // Q10.
+    const permit = grantPermit(file, { kind: body.kind, ...(body.thread ? { thread: body.thread } : {}), shas: [...body.shas], members: body.members.map((m) => m.evalId) }, mono);
+    writePermits(path, file);
+    return { ok: true, permit: permit.id, withheld, gate };
+  } finally {
+    releasePermitLock(path);
+  }
+}
+
+/** `/commit` and `/abort`: close the permit (§4.3). Both only shorten a hold. */
+export async function permitClose(id: string): Promise<{ ok: boolean }> {
+  const path = statePath();
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  await acquirePermitLock(path);
+  try {
+    const file = readPermits(path);
+    const closed = closePermit(file, id);
+    prune(file);
+    writePermits(path, file);
+    return { ok: closed };
+  } finally {
+    releasePermitLock(path);
+  }
+}
+
+/** `POST /native/v1/admit/probe` (§8.4): Q2, Q4-Q6, `armed` and `nextBoundary`; records nothing. */
+export async function permitProbe(): Promise<{ busy: boolean; gate: GateView }> {
+  const now = deps.now();
+  if (gateDisabled()) return { busy: false, gate: DISABLED_VIEW(now) };
+  const path = statePath();
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  await acquirePermitLock(path);
+  try {
+    const busy = markerLive(readPermits(path).hold);
+    return { busy, gate: gateView(readStateUncached(), now) };
+  } finally {
+    releasePermitLock(path);
+  }
 }
 
 /** Tests only (X-3, Z-1): the save path and the conflict check, which nothing else may call. */
@@ -610,8 +736,13 @@ let queued = 0;
 async function withStateLock<T>(work: () => Promise<T>): Promise<T> {
   const path = `${statePath()}.lock`;
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  while (!tryLock(path).held) await Bun.sleep(25);
+  while (!tryLock(path).held) {
+    // Another copy holds it (a handoff): register this copy so a marker outlives our queue (E5).
+    await registerThisCopy();
+    await Bun.sleep(25);
+  }
   try {
+    await markerBusyAgain();
     return await work();
   } finally {
     unlock(path);
@@ -753,20 +884,31 @@ function failRun<T>(store: RunStore, error: unknown, outcome: Outcome<T>): T {
   throw error;
 }
 
-// ---- The hold marker this process set (§4.3) ----
+// ---- The hold marker this process set, and this copy's registration (§4.3, E5) ----
 
 let markerTimer: ReturnType<typeof setInterval> | null = null;
+/** This copy has an entry in `copies` (it waited for the state lock); cleared at queue empty. */
+let copyRegistered = false;
+/** This process set `holderIdle` on its marker; the next run start unsets it. */
+let idleFlagged = false;
 
 /** Starts the 5 s heartbeat while the marker in `file` is ours. */
 function noteMarker(file: PermitFile): void {
-  if (!ownMarker(file.hold) || markerTimer) return;
+  if (ownMarker(file.hold)) startHeartbeat();
+}
+
+/** One `unref`'d timer refreshes this process's marker and its copy entry, while it has either. */
+function startHeartbeat(): void {
+  if (markerTimer) return;
   markerTimer = setInterval(() => {
     const path = statePath();
     if (!tryPermitLock(path)) return;
     try {
       const now = readPermits(path);
-      if (!ownMarker(now.hold)) return stopHeartbeat();
-      now.hold!.heartbeatMono = monoMs();
+      const mono = monoMs();
+      if (copyRegistered) registerCopy(now, mono);
+      if (ownMarker(now.hold)) now.hold!.heartbeatMono = mono;
+      else if (!copyRegistered) return stopHeartbeat();
       writePermits(path, now);
     } catch (error) {
       console.error("hygiene-gate: hold marker heartbeat failed:", (error as Error).message);
@@ -791,17 +933,72 @@ async function queueEmptied(): Promise<void> {
     try {
       if (queued) return;
       const file = readPermits(path);
+      const mono = monoMs();
+      let changed = prune(file, mono);
+      // E5: the holder's marker clears only when no other live copy is registered; else it
+      // waits, idle, for the last of them to unregister and clear it.
       if (ownMarker(file.hold)) {
-        file.hold = null;
-        writePermits(path, file);
+        if (otherCopyLive(file, mono)) {
+          file.hold!.holderIdle = true;
+          file.hold!.heartbeatMono = mono;
+          idleFlagged = true;
+        } else file.hold = null;
+        changed = true;
       }
-      stopHeartbeat();
+      if (copyRegistered && unregisterCopy(file, mono)) changed = true;
+      copyRegistered = false;
+      if (changed) writePermits(path, file);
+      if (!ownMarker(file.hold)) stopHeartbeat();
     } finally {
       releasePermitLock(path);
     }
   } catch (error) {
-    console.error("hygiene-gate: could not clear the hold marker (it dies within 15 s):", (error as Error).message);
+    console.error("hygiene-gate: could not clear the hold marker or this copy's entry (each dies within 15 s):", (error as Error).message);
+    copyRegistered = false;
     stopHeartbeat();
+  }
+}
+
+/** A run starts while this process's marker says idle: it is not idle any more (E5). */
+async function markerBusyAgain(): Promise<void> {
+  if (!idleFlagged) return;
+  idleFlagged = false;
+  const path = statePath();
+  try {
+    await acquirePermitLock(path);
+    try {
+      const file = readPermits(path);
+      if (!ownMarker(file.hold)) return;
+      file.hold!.holderIdle = false;
+      file.hold!.heartbeatMono = monoMs();
+      writePermits(path, file);
+    } finally {
+      releasePermitLock(path);
+    }
+  } catch (error) {
+    console.error("hygiene-gate: could not mark the hold marker busy:", (error as Error).message);
+  }
+}
+
+/** This copy failed to take the state lock: register it, once per queue (E5). Never throws. */
+async function registerThisCopy(): Promise<void> {
+  if (copyRegistered) return;
+  const path = statePath();
+  try {
+    await acquirePermitLock(path);
+    try {
+      const file = readPermits(path);
+      prune(file);
+      registerCopy(file);
+      writePermits(path, file);
+      copyRegistered = true;
+      startHeartbeat();
+    } finally {
+      releasePermitLock(path);
+    }
+  } catch (error) {
+    // Only the bound is lost (§4.6): saves still wait for every real conflict.
+    console.error("hygiene-gate: could not register this copy while it waits:", (error as Error).message);
   }
 }
 
