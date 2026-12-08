@@ -63,6 +63,12 @@ export type HeldMessage = {
    * and a wall time can both repeat, an id never does. Absent on holds an older copy made.
    */
   id?: string;
+  /**
+   * Set when the hold was made while an older copy's (unmarked) note already named its
+   * `thread/key@at`, or the state could not be read to tell (m3 H3): that name then refers to
+   * an earlier hold, so no unmarked cover matches this one. Older copies keep the field.
+   */
+  shadowed?: boolean;
   text: string;
   askId?: string;
   /** Images or files that were not proof photos. */
@@ -156,12 +162,13 @@ function update<T>(path: string, edit: (store: Store) => T, checked = false): T 
 export function holdMessage(statePath: string, message: HeldMessage, checked = false): void {
   if (!THREAD_ID.test(message.thread) || !message.key || (!message.text && !message.attachments)) return;
   const machine = remoteMachine(message.machine);
+  const shadowed = legacyNamed(statePath, message);
   try {
     update(storePath(statePath), (store) => {
       if (store.held.some((h) => h.thread === message.thread && h.key === message.key)) return;
       // The router path reaches the gate unscrubbed; the wake must not carry a secret back out.
       const { machine: _, ...rest } = message;
-      store.held.push({ ...rest, id: rest.id ?? randomUUID(), ...(machine ? { machine } : {}), text: scrubText(message.text).slice(0, MAX_TEXT) });
+      store.held.push({ ...rest, id: rest.id ?? randomUUID(), ...(shadowed ? { shadowed } : {}), ...(machine ? { machine } : {}), text: scrubText(message.text).slice(0, MAX_TEXT) });
     }, checked);
   } catch (error) {
     if (checked) throw error;
@@ -280,7 +287,7 @@ export const heldKey = (h: { thread: string; key: string }) => `${h.thread}/${h.
  * one swallowed (B-H2).
  */
 export const COVERS_V2 = "#v2";
-type Coverable = { thread: string; key: string; at: string; id?: string };
+type Coverable = { thread: string; key: string; at: string; id?: string; shadowed?: boolean };
 const atName = (h: Coverable) => `${heldKey(h)}@${h.at}`;
 const coverNames = (h: Coverable) => (h.id ? [`${heldKey(h)}#${h.id}`, atName(h)] : [atName(h)]);
 
@@ -308,9 +315,30 @@ export function coveredBy(covers: Covers, held: readonly Coverable[]): (h: Cover
   return (h) => {
     const at = atName(h);
     if (h.id && covers.named.has(`${heldKey(h)}#${h.id}`)) return true;
-    if (shared.get(at) !== 1) return false;
+    // An `@at` name says nothing of which hold it meant: never one born under an older note's
+    // same name (m3 H3), and never one of two current holds that share it.
+    if (h.shadowed || shared.get(at) !== 1) return false;
     return covers.legacy.has(at) || (!h.id && covers.named.has(at));
   };
+}
+
+/**
+ * Whether an older copy's (unmarked) note already names `h`'s `thread/key@at` (m3 H3): read
+ * without the state lock, as settle reads it (the file is replaced whole). No state file yet
+ * names nothing; one that can't be read is taken as naming it (a repeat, never a loss).
+ */
+function legacyNamed(statePath: string, h: Coverable): boolean {
+  let raw: string;
+  try {
+    raw = readFileSync(statePath, "utf8");
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ENOENT";
+  }
+  try {
+    return coveredKeys(JSON.parse(raw)).legacy.has(atName(h));
+  } catch {
+    return true;
+  }
 }
 
 /**
