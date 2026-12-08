@@ -1026,7 +1026,7 @@ function overdueLimit(name: string): number {
  * later zone change can't move it. A record without one (morning photos, and
  * every move made before the cap) keeps midnight after its moved-to time.
  */
-function moveDeadline(move: SlotMove): number {
+export function moveDeadline(move: SlotMove): number {
   const deadline = move.deadline ? Date.parse(move.deadline) : Number.NaN;
   if (Number.isFinite(deadline)) return deadline;
   return zonedTime(addDays(localTime(Date.parse(move.to)).day, 1), 0);
