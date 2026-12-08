@@ -11,8 +11,9 @@ import { join } from "node:path";
 import { setGymFetcher } from "../src/gym-sync";
 import { zonedTime, type GateState } from "../src/hygiene";
 import { loadState, permitClose, permitProbe, permitRequest, resetGateCache, setGateDeps, testOnlyRunInternals } from "../src/hygiene-gate";
-import { PERMIT_MS, permitsPath, remainingMs, type Permit, type PermitFile } from "../src/hygiene-permits";
+import { endEpoch, ensureMarker, MARKER_CAP_MS, markerLive, PERMIT_MS, permitsPath, remainingMs, type Permit, type PermitFile } from "../src/hygiene-permits";
 import { monoMs, processStart, self } from "../src/hygiene-run";
+import { setRunTestHooks } from "../src/hygiene-run";
 
 const DAY = "2026-10-08";
 const at = (time: string, day = DAY) => {
@@ -304,6 +305,51 @@ describe("P-15, P-21, P-22", () => {
 });
 
 // ---- K-6 ----
+
+// ---- r3 Dirac L2 and L8: no spurious epoch; the cap cannot reset ----
+
+describe("r3 Dirac L2, L8", () => {
+  test("L2: a save staged only because the permit lock was busy commits with no marker (no epoch)", async () => {
+    const libc = dlopen("libc.so.6", { flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 } });
+    let fd = -1;
+    setRunTestHooks({
+      beforeSave: () => {
+        if (fd >= 0) return;
+        fd = openSync(join(process.env.PROXY_STATE_DIR!, "hygiene-permits.lock"), constants.O_RDWR | constants.O_CREAT, 0o600);
+        expect(libc.symbols.flock(fd, 2 | 4)).toBe(0);
+        setTimeout(() => closeSync(fd), 50);
+      },
+    });
+    try {
+      await testOnlyRunInternals.serialized(async () => testOnlyRunInternals.saveState({ ...(loadState() as GateState), debts: [penance()] } as GateState));
+    } finally {
+      setRunTestHooks({});
+    }
+    expect(fd).toBeGreaterThanOrEqual(0); // it did stage
+    expect(disk().debts).toHaveLength(1);
+    expect(existsSync(permitsPath(statePath())) ? permitFile().hold : null).toBeNull();
+  });
+
+  test("L8: a marker set again after the route removed it keeps its epoch's start, so the 600 s cap still ends it", () => {
+    endEpoch();
+    const file: PermitFile = { v: 2, permits: [], hold: null, copies: [] };
+    const start = monoMs();
+    ensureMarker(file, start);
+    expect(file.hold!.sinceMono).toBe(start);
+    // Ten minutes on, the route found it past the cap and removed it; the waiting commit sets it again.
+    const later = start + MARKER_CAP_MS + 1_000;
+    file.hold = null;
+    ensureMarker(file, later);
+    expect(file.hold!.sinceMono).toBe(start);
+    expect(markerLive(file.hold, later)).toBe(false);
+    // A new epoch (the holder's queue emptied) starts its own cap.
+    endEpoch();
+    file.hold = null;
+    ensureMarker(file, later);
+    expect(file.hold!.sinceMono).toBe(later);
+    endEpoch();
+  });
+});
 
 describe("K-6: a due gym read at a release permit", () => {
   const gym = (start: number, syncedAt: number) => ({
