@@ -1017,6 +1017,13 @@ async function registerThisCopy(): Promise<void> {
       const file = readPermits(path);
       prune(file);
       registerCopy(file);
+      // This copy has queued work again: an idle marker of its own is busy from this same
+      // write, not only once the state lock is taken (m3 H1; markerBusyAgain is then a no-op).
+      if (ownMarker(file.hold) && file.hold!.holderIdle) {
+        file.hold!.holderIdle = false;
+        file.hold!.heartbeatMono = monoMs();
+        idleFlagged = false;
+      }
       writePermits(path, file);
       copyRegistered = true;
       startHeartbeat();
