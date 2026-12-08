@@ -269,14 +269,48 @@ export const heldKey = (h: { thread: string; key: string }) => `${h.thread}/${h.
  * What a note's `covers` names: one held record. A message key repeats once the history
  * that counted earlier copies is gone (compaction, a rebuilt input), so a key alone would
  * swallow a later hold of the same text (r1 C-H1); a wall time can repeat too (a clock
- * stepped back), so a hold with an id is named by it (r2 B-H2). A hold an older copy made
- * has no id and keeps its `@at` name, which covers already on disk use.
+ * stepped back), so a hold with an id is named by it (r2 B-H2).
+ *
+ * Mixed versions (m2 r1 Parfit H1): a copy before this one names every hold `@at` only, and
+ * keeps a hold's unknown `id` when it rewrites the store. So this copy writes both names for
+ * an id hold, which an older copy can match, and marks its notes with `COVERS_V2`, which an
+ * older copy ignores (it matches no hold). A marked note matches an id hold by id only. An
+ * `@at` name (an older copy's note, or an id-less hold) matches only a hold no other current
+ * hold shares that name with: two such holds are both released again (a repeat) rather than
+ * one swallowed (B-H2).
  */
-export const coverKey = (h: { thread: string; key: string; at: string; id?: string }) => (h.id ? `${heldKey(h)}#${h.id}` : `${heldKey(h)}@${h.at}`);
+export const COVERS_V2 = "#v2";
+type Coverable = { thread: string; key: string; at: string; id?: string };
+const atName = (h: Coverable) => `${heldKey(h)}@${h.at}`;
+const coverNames = (h: Coverable) => (h.id ? [`${heldKey(h)}#${h.id}`, atName(h)] : [atName(h)]);
 
-/** Every held record (`coverKey`) a held-messages note in `state` covers. */
-export function coveredKeys(state: { notes?: Array<{ covers?: string[] }> } | null | undefined): Set<string> {
-  return new Set((state?.notes ?? []).flatMap((n) => (Array.isArray(n.covers) ? n.covers : [])));
+/** A note's `covers` for the holds it released. */
+export const noteCovers = (holds: Coverable[]) => [COVERS_V2, ...holds.flatMap(coverNames)];
+
+/** What committed notes cover: names from this version's notes, and from older copies' notes. */
+export type Covers = { named: Set<string>; legacy: Set<string> };
+export const noCovers = (): Covers => ({ named: new Set(), legacy: new Set() });
+
+/** Every hold name a held-messages note in `state` covers, split by the note's version. */
+export function coveredKeys(state: { notes?: Array<{ covers?: string[] }> } | null | undefined, into: Covers = noCovers()): Covers {
+  for (const n of state?.notes ?? []) {
+    if (!Array.isArray(n.covers)) continue;
+    const set = n.covers.includes(COVERS_V2) ? into.named : into.legacy;
+    for (const name of n.covers) if (name !== COVERS_V2) set.add(name);
+  }
+  return into;
+}
+
+/** Whether each of `held` (the store's current holds) is covered by `covers`. */
+export function coveredBy(covers: Covers, held: readonly Coverable[]): (h: Coverable) => boolean {
+  const shared = new Map<string, number>();
+  for (const h of held) shared.set(atName(h), (shared.get(atName(h)) ?? 0) + 1);
+  return (h) => {
+    const at = atName(h);
+    if (h.id && covers.named.has(`${heldKey(h)}#${h.id}`)) return true;
+    if (shared.get(at) !== 1) return false;
+    return covers.legacy.has(at) || (!h.id && covers.named.has(at));
+  };
 }
 
 /**
@@ -290,10 +324,11 @@ function computeRelease(
   reason: string,
   current: string | undefined,
   replacements: ReadonlyMap<string, string>,
-  covered: ReadonlySet<string>,
+  covers: Covers,
 ): ReleasePlan {
   const plan: ReleasePlan = { result: null, remove: store.held.map(heldKey), noteKeys: [], wakes: [], now };
-  const held = store.held.filter((h) => !covered.has(coverKey(h)));
+  const covered = coveredBy(covers, store.held);
+  const held = store.held.filter((h) => !covered(h));
   const isFresh = (h: HeldMessage) => now - Date.parse(h.at) <= HELD_MAX_AGE_MS;
   const chat = (h: { thread: string; machine?: string }) => `${h.machine ?? ""}/${h.thread}`;
   const dropped = new Map<string, number>();
@@ -351,7 +386,7 @@ export function planRelease(
   reason: string,
   current?: string,
   replacements: ReadonlyMap<string, string> = new Map(),
-  covered: ReadonlySet<string> = new Set(),
+  covered: Covers = noCovers(),
 ): ReleasePlan | null {
   const store = read(storePath(statePath));
   if (!store.held.length) return null;
@@ -384,7 +419,7 @@ export function releaseHeld(
   if (!read(path).held.length) return null;
   try {
     return update(path, (store) => {
-      const plan = computeRelease(store, now, reason, current, replacements, new Set());
+      const plan = computeRelease(store, now, reason, current, replacements, noCovers());
       applyToStore(store, plan);
       return plan.result;
     });
@@ -422,8 +457,8 @@ export function setFenceResolver(resolver: MarkerResolver): void {
  * zone history under a run that is waiting (r1 L7). A stale view only drops less; it never
  * decides a fenced wake.
  */
-let coversSeen: { path: string; ino: number; mtimeMs: number; size: number; covers: Set<string> } | null = null;
-function committedCovers(statePath: string): Set<string> {
+let coversSeen: { path: string; ino: number; mtimeMs: number; size: number; covers: Covers } | null = null;
+function committedCovers(statePath: string): Covers {
   const stat = statSync(statePath);
   if (coversSeen && coversSeen.path === statePath && coversSeen.ino === stat.ino && coversSeen.mtimeMs === stat.mtimeMs && coversSeen.size === stat.size)
     return coversSeen.covers;
@@ -468,20 +503,22 @@ export function settleFences(statePath: string): void {
   if (!existsSync(path)) return;
   const peek = read(path);
   const ended = (w: Wake) => !!w.fence && fenceEnded(w.fence);
-  let covered = new Set<string>();
+  let covers = noCovers();
   if (peek.held.length)
     try {
-      covered = committedCovers(statePath);
+      covers = committedCovers(statePath);
     } catch {}
   const decide = markerOnDisk;
-  if (!(decide && peek.wakes.some(ended)) && !peek.held.some((h) => covered.has(coverKey(h)))) return;
+  if (!(decide && peek.wakes.some(ended)) && !peek.held.some(coveredBy(covers, peek.held))) return;
   settleTestHook?.("peek");
   update(path, (store) => {
     const ripe = new Set(decide ? store.wakes.filter(ended) : []);
     const disk = ripe.size ? readStateBytes(statePath) : null;
     settleTestHook?.("read");
+    // A copy: the cached view is shared and must not grow with this read.
+    const merged: Covers = { named: new Set(covers.named), legacy: new Set(covers.legacy) };
     if (decide && disk) {
-      for (const key of coveredKeys(disk as { notes?: Array<{ covers?: string[] }> })) covered.add(key);
+      coveredKeys(disk as { notes?: Array<{ covers?: string[] }> }, merged);
       store.wakes = store.wakes.filter((w) => {
         if (!ripe.has(w) || !w.fence) return true;
         if (!decide(w.fence.ref, disk)) return false;
@@ -489,7 +526,8 @@ export function settleFences(statePath: string): void {
         return true;
       });
     }
-    store.held = store.held.filter((h) => !covered.has(coverKey(h)));
+    const covered = coveredBy(merged, store.held);
+    store.held = store.held.filter((h) => !covered(h));
   });
 }
 

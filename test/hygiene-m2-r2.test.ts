@@ -200,6 +200,24 @@ describe("Parfit H1: covers across versions (an old copy names a hold `thread/ke
     await flushWakes();
     expect(store().held.map((h) => h.text)).toEqual(["go again"]);
   });
+
+  test("an old copy's `@at` cover swallows neither of two current holds that share that name (a clock step back)", async () => {
+    const when = iso(at("04:20"));
+    writeFileSync(
+      join(stateDir(), "hygiene-held.json"),
+      JSON.stringify({
+        held: [
+          { thread: A, key: "k1", at: when, id: "id-noted-by-old", text: "go", attachments: 0 },
+          { thread: A, key: "k1", at: when, id: "id-held-later", text: "go again", attachments: 0 },
+        ],
+        wakes: [],
+      }),
+    );
+    put({ ...baseState(), notes: [{ thread: A, key: "k9", debtId: `held:${at("04:25")}`, text: "held note", covers: [`${A}/k1@${when}`] }] });
+    await flushWakes();
+    // Which one the old note meant is unknowable: both stay (a repeat), neither is lost.
+    expect(store().held.map((h) => h.text)).toEqual(["go", "go again"]);
+  });
 });
 
 // ---- Parfit M1 / Boole L1 ----
