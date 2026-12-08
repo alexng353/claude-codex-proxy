@@ -23,7 +23,8 @@ const at = (time: string, day = DAY) => {
 const iso = (ms: number) => new Date(ms).toISOString();
 const MORNING = `${DAY}/morning-teeth`;
 
-const base = (): GateState => emptyState(iso(at("05:00")));
+// Enforced from 04:00 (not 05:00), so the start date never doubles as the morning boundary.
+const base = (): GateState => emptyState(iso(at("04:00")));
 /** This morning's teeth photo is in: nothing locks until tonight's midnight. */
 const filled = (): GateState => ({ ...base(), filled: { [MORNING]: iso(at("05:10")) } });
 const boundary = (state: GateState, now: number) => withZones(state.zones, () => nextBoundary(state, now));
