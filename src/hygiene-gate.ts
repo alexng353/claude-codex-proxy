@@ -14,6 +14,7 @@ import { ASK_OWNER, isAskSideRequest, admitAsk, askCapability, askDelivery, askE
 import { adultFilterUnlockUntil, bypassAdultFilter } from "./hygiene-adult-filter";
 import { screenTimeView, storeScreenTime, type ScreenTimeReport } from "./hygiene-screen-time";
 import { BEDTIME_MS, BEDTIME_OWNER, bedtimeFreeStatus, freeBedtime, bedtimeUnlockUntil, bypassBedtime, chargeBedtime, decideBedtime, requestBedtime, type BedtimeResult } from "./hygiene-bedtime";
+import { bubbleRefusal } from "./hygiene-bubble";
 import { LOCK_OWNER, bubbleSet, changeResult, decideChange, lockLog, lockSignature, lockView, noteLockReport, pauseLocks, recordUses, requestChange, resetPasscode, setNoticeRetentionGuard, setPasscode, type LockResult } from "./hygiene-settings-lock";
 import { currentRun, inRun, liveRuns, monoMs, newRun, outsideRun, runTestHooks, stage, withSavePolicy, type RunStore } from "./hygiene-run";
 import {
@@ -111,6 +112,7 @@ import {
   overdueMoveError,
   OVERDUE_MOVE_LIMIT_MINUTE,
   parseMoveText,
+  parseMoveBody,
   resolveMoveTime,
   penanceChoice,
   retirePenances,
@@ -1612,7 +1614,7 @@ function delayReply(state: GateState, now: number): string {
 
 export type MoveOutcome =
   | { ok: true; message: string; moved: SlotMove[]; plan?: GymPlan }
-  | { ok: false; error: string };
+  | { ok: false; error: string; statusCode?: 409 };
 
 /**
  * MOVE/LATER (hygiene.ts): reschedules photo requirements, or today's gym plan,
@@ -1726,13 +1728,27 @@ function moveReply(state: GateState, now: number, cmd: MoveCommand, by: string):
   return lockedText(due, [line], lockPhrase(state, due, now).words, now);
 }
 
-/** Cairn's Move button (POST /hygiene/api/v1/move): the same move as the chat reply. */
-export async function moveRequest(cmd: MoveCommand, by: string): Promise<MoveOutcome> {
+/**
+ * Cairn's Move button (POST /hygiene/api/v1/move) and Bubble's hygiene_move (POST /hygiene/move):
+ * the same move as the chat reply. `onlyWhenClear` (Bubble) refuses while anything locks, armed or
+ * under an open BYPASS: a photo that locks is Alex's to move. Checked on the state the move
+ * changes, inside the gate's lock.
+ */
+export async function moveRequest(cmd: MoveCommand, by: string, opts: { onlyWhenClear?: boolean } = {}): Promise<MoveOutcome> {
   return serialized(async () => {
     const state = structuredClone(loadState());
     const now = deps.now();
     const charged = chargeBrokenMoves(state, now).length > 0;
-    const outcome = applyMove(state, now, cmd, by);
+    const due = opts.onlyWhenClear ? outstanding(state, now) : [];
+    const outcome: MoveOutcome = due.length
+      ? {
+          ok: false,
+          statusCode: 409,
+          error: bypassActive(state, now)
+            ? `the gate is bypassed now (${due.map((r) => r.label).join(", ")} still due); an open BYPASS is Alex's. Nothing changed`
+            : `the gate is locked now (${due.map((r) => r.label).join(", ")}); a photo that locks is Alex's to move, with Cairn's Move or LATER in a chat. Nothing changed`,
+        }
+      : applyMove(state, now, cmd, by);
     if (!outcome.ok) {
       if (charged) saveState(state);
       return outcome;
@@ -2665,6 +2681,24 @@ export async function handleHygieneRoute(request: Request, url: URL): Promise<Re
     if (!body || typeof body !== "object" || Array.isArray(body)) return Response.json({ error: "body must be an object" }, { status: 400 });
     const result = await bedtimeAction(bedtimeDecision[1] as "approve" | "deny", body);
     return result.ok ? Response.json({ ...result, gate: gateStatus() }) : Response.json({ error: result.error }, { status: result.statusCode });
+  }
+  // Bubble's hygiene_move (hygiene-mcp.ts): Cairn's Move, by Bubble's engine, only while clear.
+  if (url.pathname === "/hygiene/move" && request.method === "POST") {
+    if (gateDisabled()) return Response.json({ error: "hygiene gate is disabled" }, { status: 503 });
+    let body;
+    try { body = await request.json(); } catch { return Response.json({ error: "body must be JSON" }, { status: 400 }); }
+    if (!body || typeof body !== "object" || Array.isArray(body)) return Response.json({ error: "body must be an object" }, { status: 400 });
+    const refused = bubbleRefusal(body.by, "only Bubble may move a hygiene item");
+    if (refused) return Response.json({ error: refused.error }, { status: refused.statusCode });
+    const reason = text(body.reason, 300);
+    if (!reason) return Response.json({ error: "a reason is required" }, { status: 400 });
+    const parsed = parseMoveBody(body);
+    if ("error" in parsed) return Response.json({ error: parsed.error }, { status: 400 });
+    const by = (body.by as string).slice(0, 80);
+    const result = await moveRequest(parsed.cmd, by, { onlyWhenClear: true });
+    console.error(`hygiene-gate: move ${JSON.stringify(body.item ?? "all").slice(0, 60)} to ${JSON.stringify(body.to).slice(0, 60)} by ${by}: ${result.ok ? "moved" : `refused (${result.error.slice(0, 120)})`}; ${reason.slice(0, 120)}`);
+    if (!result.ok) return Response.json({ error: result.error }, { status: result.statusCode ?? 400 });
+    return Response.json({ ok: true, message: result.message, moved: result.moved, ...(result.plan ? { plan: result.plan } : {}), gate: gateStatus() });
   }
   // Settings-lock administration: Bubble's MCP tools and the passcode provisioning script.
   if (url.pathname === "/hygiene/screen-time/lock" && request.method === "GET") return Response.json(lockLog(loadState(), deps.now()));

@@ -53,6 +53,7 @@ function writeState(extra: Record<string, unknown> = {}) {
       filled: {},
       bypass: { count: 3, until: null, history: [iso(at(PREV, "20:00"))] },
       debts: [{ id: `${PREV}-1`, at: iso(at(PREV, "20:00")), skipped: ["shower"], items: ["shower"], status: "open" }],
+      delay: { count: 1, until: null, day: PREV, history: [PREV] },
       notes: [],
       extraGatedTriggers: [],
       ...extra,
@@ -182,7 +183,7 @@ describe("hygiene_move", () => {
     filled: { [`${PREV}/shower`]: "x" },
     moves: [{ slot: `${PREV}/night-teeth`, from: iso(at(DAY, "00:00")), to: iso(at(DAY, "02:00")), by: "cairn:iphone", at: iso(at(DAY, "00:30")), deadline: iso(at(DAY, "04:00")) }],
   };
-  const CASES: Array<{ name: string; time: string; item?: unknown; to: unknown; extra?: Record<string, unknown> }> = [
+  const CASES: Array<{ name: string; time: string; item?: unknown; to: unknown; extra?: Record<string, unknown>; ok?: true }> = [
     { name: "a time already past", time: "04:30", item: "teeth", to: "04:00" },
     { name: "24:00 is tomorrow", time: "04:30", item: "teeth", to: "24:00" },
     { name: "another day, as ISO", time: "04:30", item: "teeth", to: iso(at(NEXT, "09:00")) },
@@ -194,9 +195,9 @@ describe("hygiene_move", () => {
     { name: "a penance is no item", time: "04:30", item: "penance", to: "07:00" },
     { name: "all, when nothing locks", time: "04:30", item: "all", to: "07:00" },
     { name: "no gym plan today", time: "04:30", item: "gym", to: "19:00" },
-    { name: "a 12-hour time", time: "04:30", item: "morning teeth", to: "9am" },
-    { name: "ISO with an offset", time: "04:30", item: "teeth", to: iso(at(DAY, "09:15")) },
-    { name: "last night's teeth before 04:00", time: "01:00", item: "night teeth", to: "03:00", extra: NIGHT },
+    { name: "a 12-hour time", time: "04:30", item: "morning teeth", to: "9am", ok: true },
+    { name: "ISO with an offset", time: "04:30", item: "teeth", to: iso(at(DAY, "09:15")), ok: true },
+    { name: "last night's teeth before 04:00", time: "01:00", item: "night teeth", to: "03:00", extra: NIGHT, ok: true },
     { name: "last night's teeth to 04:00 or later", time: "01:00", item: "night teeth", to: "04:30", extra: NIGHT },
     { name: "last night's teeth from 04:00", time: "04:30", item: "night teeth", to: "04:45", extra: NIGHT },
   ];
@@ -208,6 +209,7 @@ describe("hygiene_move", () => {
       writeState(c.extra);
       expect({ case: c.name, state: (await cairnStatus()).body.state }).toEqual({ case: c.name, state: "clear" });
       const viaCairn = await cairn(body);
+      expect({ case: c.name, code: viaCairn.code }).toEqual({ case: c.name, code: c.ok ? 200 : 400 });
       const afterCairn = state();
       writeState(c.extra);
       const viaBubble = await bubble(body);
@@ -218,13 +220,12 @@ describe("hygiene_move", () => {
         expect(mine.by).toBe(BY);
         expect({ ...afterBubble, moves: afterBubble.moves.map((m: any) => ({ ...m, by: "x" })) }).toEqual({ ...afterCairn, moves: afterCairn.moves.map((m: any) => ({ ...m, by: "x" })) });
       } else {
-        expect({ case: c.name, code: viaCairn.code }).toEqual({ case: c.name, code: 400 });
         expect({ case: c.name, isError: viaBubble.isError, text: viaBubble.text }).toEqual({ case: c.name, isError: true, text: viaCairn.body.error });
         expect(afterBubble).toEqual(afterCairn);
       }
     }
     // Both outcomes are covered, so the table is not all refusals.
-    expect(CASES.length).toBeGreaterThan(10);
+    expect(CASES.filter((c) => c.ok)).toHaveLength(3);
   });
 
   test("T5 a locked gate refuses Bubble and changes nothing; Alex's own Move still works", async () => {

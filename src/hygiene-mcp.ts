@@ -4,8 +4,8 @@
  * reason sound. Served by the already registered `gym` server, so no Codex
  * config change is needed.
  *
- * Bedtime approval/denial and the Screen Time settings tools are restricted to
- * Bubble: the stamped engine must belong to Bubble's Today chat (hygiene-bubble.ts),
+ * Bedtime approval/denial, the Screen Time settings tools and hygiene_move are restricted
+ * to Bubble: the stamped engine must belong to Bubble's Today chat (hygiene-bubble.ts),
  * checked here before any request and again by the local route, never the Cairn
  * API. Other tools cannot mint a bypass or read its words. Status is rebuilt from
  * an allowlist of fields.
@@ -42,6 +42,7 @@ export const ROUTES = {
   lockPause: { method: "POST", path: "/hygiene/screen-time/pause" },
   lockReset: { method: "POST", path: "/hygiene/screen-time/passcode/reset" },
   lockStatus: { method: "GET", path: "/hygiene/screen-time/lock" },
+  move: { method: "POST", path: "/hygiene/move" },
 } as const;
 export type Route = keyof typeof ROUTES;
 
@@ -121,6 +122,21 @@ export const HYGIENE_TOOLS = [
     inputSchema: {
       type: "object",
       properties: { ...TARGET_PROPS, reason: { type: "string", description: "Optional, logged only." } },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "hygiene_move",
+    description:
+      "Bubble only, at Alex's request: move one of today's hygiene photo requirements (or today's gym plan) to later today, exactly like his Cairn Move button or a LATER reply. Same limits: each item moves at most twice a day, counting his own moves; the time must be later than now and than the item's current due time, before midnight (last night's shower and night teeth: before 04:00); penances and missed gym plans never move. Only while the gate is clear: a photo that locks now, or an open BYPASS, is Alex's. Never a bypass: a move not kept by its deadline is charged as a debt. Logged with your chat and reason.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        item: { type: "string", maxLength: 40, description: "teeth, morning teeth, night teeth, shower, weight, creatine, walk, morning or gym." },
+        to: { type: "string", maxLength: 40, description: "24-hour HH:MM on the gate's local day (hygiene_status shows its zone), 6:30pm, or ISO 8601 with an offset." },
+        reason: { type: "string", description: "Alex's request, in one line; logged." },
+      },
+      required: ["item", "to", "reason"],
       additionalProperties: false,
     },
   },
@@ -371,6 +387,18 @@ export async function callHygieneTool(name: string, args: Record<string, unknown
         if (r.status >= 400 || r.body?.ok === false)
           return done({ text: r.body?.error ?? `failed (${r.status})`, isError: true }, { status: r.status });
         return done({ text: `${r.body?.message ?? "done"} (gate ${r.body?.gate?.state ?? "?"})`, isError: false }, { status: r.status });
+      }
+      case "hygiene_move": {
+        const refused = bubbleRefusal(by, "only Bubble may move a hygiene item");
+        if (refused) return done({ text: refused.error, isError: true });
+        const item = typeof args.item === "string" ? args.item.trim() : "";
+        const to = typeof args.to === "string" ? args.to.trim() : "";
+        if (!item || !to || item.length > 40 || to.length > 40 || !reason) return done({ text: "item, to and a reason are required", isError: true });
+        target = `${item}@${to}`;
+        // The body names only the stamped chat: a `by` in the model's arguments is never read.
+        const r = await fetcher("move", { item, to, reason, by });
+        if (r.status >= 400 || r.body?.ok === false) return done({ text: r.body?.error ?? `failed (${r.status})`, isError: true }, { status: r.status });
+        return done({ text: r.body?.message ?? "moved", isError: false }, { status: r.status });
       }
       default:
         return done({ text: `unknown tool ${name}`, isError: true });
