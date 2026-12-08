@@ -127,6 +127,8 @@ export type RunTestHooks = {
   beforeCommit?: () => void | Promise<void>;
   /** Called right before the commit's write; a throw is the commit failing. */
   commitWrite?: () => void;
+  /** Called right after the state file's rename (a throw there happens after the commit). */
+  afterRename?: () => void;
   /** Called right before the draining-marker write that follows a successful commit. */
   markerWrite?: () => void;
   /** Called at DONE before anything else (a peer process can be killed there, after its rename). */

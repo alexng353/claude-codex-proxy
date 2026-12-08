@@ -17,8 +17,8 @@ import { zonedTime, type GateState } from "../src/hygiene";
 import { setPidWriteFault } from "../src/filelock";
 import { flushWakes, gateRequest, handleHygieneRoute, resetGateCache, setGateDeps } from "../src/hygiene-gate";
 import { acquirePermitLock, PERMIT_MS, permitsPath, readPermits, type Permit } from "../src/hygiene-permits";
-import { monoMs, self, setRunTestHooks } from "../src/hygiene-run";
-import { flushWakes as flushQueue, type Fence } from "../src/hygiene-wake";
+import { monoMs, processStart, self, setRunTestHooks } from "../src/hygiene-run";
+import { flushWakes as flushQueue, holdMessage, type Fence } from "../src/hygiene-wake";
 import type { ResponseInputItem, ResponsesRequest } from "../src/types";
 
 const DAY = "2026-10-08";
@@ -312,4 +312,94 @@ test("O-M1: a failed draining-marker write after the rename keeps DONE: the forw
   expect(store().wakes.some((w) => w.notice)).toBe(true);
   await flushWakes();
   expect(wakesFor(B)).toHaveLength(1);
+});
+
+// ---- M1 round 2 findings, fixed as M2's first commits (Bubble's ruling, T1994) ----
+
+describe("M1 r2 carried into M2", () => {
+  const bedtimeId = (id: string, when: string) => `hygiene-notice-${Date.parse(when)}-${createHash("sha256").update(`bedtime/${id}`).digest("hex").slice(0, 12)}`;
+  const deadFence = (ref: Fence["ref"]): Fence => ({ boot: "00000000-0000-0000-0000-000000000000", pid: 12345, start: "1", run: 1, ref });
+
+  test("B-H1: an owner that commits and dies after settle read the state is left for the next pass, then sent once", async () => {
+    const when = new Date(clock - 60_000).toISOString();
+    const state = disk();
+    state.bedtime = {
+      requests: [
+        { id: "r0", reason: "an older one", at: when, by: "cairn", status: "pending" },
+        { id: "r2", reason: "finishing a call", at: when, by: "cairn", status: "pending" },
+      ],
+    };
+    put(state);
+    // B: a live peer that appended its wake and has not saved its marker yet.
+    const b = Bun.spawn(["sleep", "60"]);
+    const bFence: Fence = { boot: self.boot, pid: b.pid, start: processStart(b.pid)!, run: 1, ref: { kind: "bedtime", id: "r2" } };
+    putStore([], [
+      // An older dead owner's wake, so settle has something to decide and reads the state.
+      { id: bedtimeId("r0", when), thread: BUBBLE, at: when, text: "bedtime r0", fence: deadFence({ kind: "bedtime", id: "r0" }) },
+      { id: bedtimeId("r2", when), thread: BUBBLE, at: when, text: "bedtime r2", fence: bFence },
+    ]);
+    // A: settles, paused under the store lock right after it read the state (no r2 marker in it).
+    const a = peer("settle", { PEER_PAUSE: "read" });
+    await a.ready();
+    // B saves its marker (that save takes no store lock) and dies before its DONE settle.
+    const now = disk();
+    now.bedtime!.requests[1]!.notificationQueuedAt = new Date(clock).toISOString();
+    put(now);
+    b.kill("SIGKILL");
+    await b.exited;
+    a.resume();
+    expect(await a.child.exited).toBe(0);
+    // B's marker is on disk: its wake must survive A's pass, and the next flush sends it once.
+    expect(store().wakes.some((w) => w.text === "bedtime r2")).toBe(true);
+    await flushQueue(statePath(), send, () => clock);
+    await flushQueue(statePath(), send, () => clock);
+    expect(wakes.filter((w) => w.text === "bedtime r2")).toHaveLength(1);
+    expect(wakes.filter((w) => w.text === "bedtime r0")).toHaveLength(0);
+  }, 30_000);
+
+  test("B-H2: a note's cover never swallows a later hold of the same key held at the exact same time", async () => {
+    // "go" is held at T, then A's photo opens the gate and A's note covers that hold.
+    expect((await gateRequest(request(A, user(text("go"))))).action).toBe("respond");
+    const first = store().held[0] as unknown as { key: string; at: string };
+    clock = at("05:40");
+    verdict = { kind: "teeth", confidence: 0.95, reason: "brushing" };
+    expect(JSON.stringify(await gateRequest(request(A, user(text("go")), assistant("locked"), user(photo("teeth-1")))))).toContain("hygiene-gate-note");
+    expect(store().held).toHaveLength(0);
+    // The wall clock repeats T, and a rebuilt history holds "go" again with the same key.
+    holdMessage(statePath(), { thread: A, key: first.key, at: first.at, text: "go again", attachments: 0 });
+    expect(store().held.map((h) => h.text)).toEqual(["go again"]);
+    // A flush keeps it, and the next release wakes A for it.
+    await flushWakes();
+    expect(store().held.map((h) => h.text)).toEqual(["go again"]);
+    clock = at("05:41");
+    verdict = { kind: "none", confidence: 0.9, reason: "no person" };
+    await gateRequest(request(C, user(text("hello from C"))));
+    await flushWakes();
+    expect(wakesFor(A)).toHaveLength(1);
+    expect(wakesFor(A)[0]!.text).toContain("go again");
+  });
+
+  test("B-M1: a throw after the state rename keeps DONE: the forward, its release and the photo notice", async () => {
+    putStore([heldEntry(B, "k3", "held in B")]);
+    openPermit(permit(600, { kind: "lookup", shas: [sha("teeth-1")] }));
+    verdict = { kind: "teeth", confidence: 0.95, reason: "brushing" };
+    let thrown = false;
+    setRunTestHooks({
+      afterRename: () => {
+        if (thrown) return;
+        thrown = true;
+        throw new Error("EIO: injected stat after the rename");
+      },
+    });
+    const decision = await gateRequest(request(A, user(text("here"), photo("teeth-1"))));
+    setRunTestHooks({});
+    expect(thrown).toBe(true);
+    expect(decision.action).toBe("forward");
+    if (decision.action !== "forward") return;
+    expect(decision.gateUnavailable).toBeUndefined();
+    expect(disk().images).toHaveLength(1);
+    expect(store().wakes.some((w) => w.notice)).toBe(true);
+    await flushWakes();
+    expect(wakesFor(B)).toHaveLength(1);
+  });
 });
