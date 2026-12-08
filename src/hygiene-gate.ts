@@ -20,6 +20,7 @@ import { currentRun, inRun, liveRuns, monoMs, newRun, outsideRun, runTestHooks, 
 import {
   acquirePermitLock,
   closePermit,
+  endEpoch,
   ensureMarker,
   grantPermit,
   markerLive,
@@ -505,6 +506,8 @@ export async function permitRequest(body: PermitBody): Promise<PermitAnswer> {
   if (gateDisabled()) return { ok: true, permit: null, withheld: {}, gate: DISABLED_VIEW(now) };
   const path = statePath();
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  // A due gym read starts only after the unlock (r3 Dirac L8): nothing slow runs under the lock.
+  let startRead: { gym: GateState["gym"] } | null = null;
   await acquirePermitLock(path); // Q4
   try {
     const file = readPermits(path);
@@ -525,7 +528,7 @@ export async function permitRequest(body: PermitBody): Promise<PermitAnswer> {
       // Q7: start a due gym read in the background; never await it here.
       const refresh = refreshStatus(state.gym, now);
       if (refresh.kind === "due") {
-        void refreshIfDeciding(gymHost, state.gym, 60_000, 5_000);
+        startRead = { gym: state.gym };
         return refuse("refresh", now + 5_000);
       }
       if (refresh.kind === "running") return refuse("refresh", refresh.until);
@@ -550,6 +553,7 @@ export async function permitRequest(body: PermitBody): Promise<PermitAnswer> {
     return { ok: true, permit: permit.id, withheld, gate };
   } finally {
     releasePermitLock(path);
+    if (startRead) void refreshIfDeciding(gymHost, startRead.gym, 60_000, 5_000);
   }
 }
 
@@ -940,6 +944,7 @@ async function queueEmptied(): Promise<void> {
     await acquirePermitLock(path);
     try {
       if (queued) return;
+      endEpoch(); // this holder's epoch is over; a later one starts its own 600 s cap
       const file = readPermits(path);
       const mono = monoMs();
       let changed = prune(file, mono);
@@ -988,7 +993,16 @@ async function markerBusyAgain(): Promise<void> {
   }
 }
 
-/** This copy failed to take the state lock: register it, once per queue (E5). Never throws. */
+/**
+ * This copy failed to take the state lock: register it, once per queue (E5). Never throws.
+ *
+ * Two limits of the §4.6 proof, stated (r4 Jason L4): the registration lands only once this
+ * copy gets the permit lock, so it can trail the failed `tryLock` by that wait; a holder that
+ * clears its marker in that gap lets one grant through, so the copy's head can meet a second
+ * epoch for about that gap (milliseconds). And the bound holds only while each holder's event
+ * loop beats every 15 s: a longer synchronous stall makes its marker dead (§4.3), which loses
+ * the bound, not safety; saves still wait for every real conflict.
+ */
 async function registerThisCopy(): Promise<void> {
   if (copyRegistered) return;
   const path = statePath();
