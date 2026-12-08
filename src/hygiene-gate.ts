@@ -983,28 +983,32 @@ async function checkImageRecorded(
   sentAt?: number,
   contextual = false,
 ): Promise<ImageOutcome> {
-  // Read before this photo can fill anything. Under a gym lock the photo was likely sent for the
-  // gym; when nothing else is locked (Dec 8 13:42, BYPASS #83), the hygiene verdict on it is not
-  // the answer and is not shown or reported.
   const due = only || bypassActive(state, now) ? [] : outstanding(state, now);
+  // The lock this photo was sent under, read before it can fill anything.
+  const photoLock = due.some((r) => r.kind !== "gym");
   const gymLocked = due.some((r) => r.kind === "gym");
-  const gymOnlyLock = gymLocked && due.every((r) => r.kind === "gym");
+  const gymOnlyLock = gymLocked && !photoLock;
   const kinds = gymOnlyLock ? wantedKinds(state, now) : [];
   // A gym photo also goes through the hygiene check: a shower photo at the gym is still a shower photo.
-  const gym = only ? null : await gymPhoto(state, url, now, gymLocked);
-  // A refusal nobody needs to read: "no hygiene proof visible" on a photo taken at the gym, or,
-  // under a gym-only lock, any classifier refusal (nothing, a kind not due, not clear enough).
-  const quiet = (r: ImageRecord | undefined) =>
-    r?.verdict === "rejected" &&
-    (gym?.atGym
-      ? r.kind === "none"
-      : gymOnlyLock &&
-        (!r.kind || r.kind === "none" || !kinds.includes(r.kind as ProofKind) || !((r.confidence ?? 0) >= MIN_CONFIDENCE)));
+  let gym = only ? null : await gymPhoto(state, url, now, gymLocked);
+  // Refusals nobody needs to read, by that lock. With a photo requirement locked, every refusal
+  // shows: the photo may be for it. Under a gym-only lock, "nothing" and "a kind that isn't due"
+  // are not the answer (Dec 8 13:42, BYPASS #83); "not clear enough" on a due kind still is.
+  // Otherwise, as before, "no hygiene proof visible" on a photo taken at the gym. An outage
+  // replay still tells Bubble: its chat reply is lost, so the notice is all that is heard of it.
+  const quiet = (r: ImageRecord | undefined, notice = false) => {
+    if (r?.verdict !== "rejected" || photoLock) return false;
+    if (gymOnlyLock && !(notice && source.thread.startsWith("outage")))
+      return !r.kind || r.kind === "none" || !kinds.includes(r.kind as ProofKind);
+    return !!gym?.atGym && r.kind === "none";
+  };
   const before = state.images.length;
   const outcome = await whileChecking(statePath(), () => checkImage(state, url, source, now, only, sentAt, contextual));
   // Only a record this call added is news; a retried message returns its first verdict silently.
   const added = state.images.length > before ? state.images.at(-1) : undefined;
-  const event = added && !quiet(added) ? noticeEvent(added, outcome.line, state, only) : null;
+  // A captioned photo the classifier found nothing in was never sent as proof: no gym line either.
+  if (gym && !gym.atGym && contextual && !added && !outcome.record) gym = null;
+  const event = added && !quiet(added, true) ? noticeEvent(added, outcome.line, state, only) : null;
   if (event) pendingNotices.set(state, [...(pendingNotices.get(state) ?? []), event]);
   const result = outcome.record || state.images.length === before ? outcome : { ...outcome, record: state.images.at(-1) };
   if (!gym) return quiet(result.record) && !result.retry ? { ...result, line: null } : result;
@@ -1056,11 +1060,14 @@ async function gymPhoto(
   const notCounted = (why: string) =>
     locked ? { line: `💪 not counted for the gym: ${why}.`, recorded: false, atGym: false, hash: sha256(decoded.bytes), dhash: null } : null;
   const taken = await deps.captureTime(decoded.bytes);
-  const fix = await deps.gpsFix(decoded.bytes);
-  if (taken === null)
+  if (taken === null) {
+    if (!locked) return null;
+    const fix = await deps.gpsFix(decoded.bytes);
     return notCounted(fix ? "this photo has no camera time" : "this photo has no camera time or location (photos sent in a chat lose them)");
+  }
   if (now - taken > EXIF_MAX_AGE_MS) return notCounted(`it was taken ${Math.round((now - taken) / 60_000)} min before sending (limit ${EXIF_MAX_AGE_MS / 60_000})`);
   if (taken - now > EXIF_FUTURE_SLACK_MS) return notCounted("its camera time is in the future");
+  const fix = await deps.gpsFix(decoded.bytes);
   if (!fix) return notCounted("this photo has no location");
   const s = gymSettings(state.gym);
   const distance = distanceM(fix, s.gym);

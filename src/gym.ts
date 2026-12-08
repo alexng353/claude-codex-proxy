@@ -224,6 +224,8 @@ export type PlanResult = {
   sessionId?: string;
   /** Making-up only: the client id of the open Start that holds the lock off. */
   holdStart?: string;
+  /** Making-up only: when that Start stops holding (the lock comes back then, unless made up or past its 24 h). */
+  holdUntil?: number;
 };
 
 export type SessionCheck = { session: GymSession; qualifies: boolean; reason?: string };
@@ -528,34 +530,33 @@ export function evaluateGym(gym: GymState | undefined, now: number): PlanResult[
 
   // Late make-up hold (Dec 8 13:41, q hygiene-gym-photo-judge): a miss that would lock while its
   // make-up is running at the gym waits for that workout instead. Only an Uplifting Start (a
-  // chat photo carries no location) at the gym, at or after the plan opened, with no Finish yet
-  // and inside its maxOpenMin. Once it finishes and syncs, the make-up rule above decides
-  // unchanged; a session that doesn't qualify, or 4 h without a Finish, brings the lock back.
-  // The lock's 24 h (missLocks) still runs from the original failure. Each Start holds one plan,
-  // and never one an in-progress plan already has. A Start after the lock ended can't matter:
-  // only a miss that still locks is held, and a Start is never in the future.
-  const finishedStart = (c: GymCheckin) =>
-    finishedClients.has(c.clientId) || gym.checkins.some((x) => x.kind === "finish" && x.clientId === c.clientId);
+  // chat photo carries no location) at the gym, at or after the plan opened, still open (below).
+  // Once its workout syncs, the make-up rule above decides unchanged; a session that doesn't
+  // qualify, or the hold running out, brings the lock back. The lock's 24 h (missLocks) still
+  // runs from the original failure. Each Start holds one plan, and never one an in-progress plan
+  // already has. Only the newest Start since the plan opened can hold: Uplifting sends no Finish
+  // for a discarded workout, so an older open Start is most likely an abandoned one.
+  const holdEnds = (c: GymCheckin) => {
+    if (finishedClients.has(c.clientId)) return -Infinity;
+    const open = ms(c.at) + s.maxOpenMin * MIN;
+    // Uplifting sends the Finish check-in on its own and the workout later (queued offline):
+    // the hold waits FINISH_SYNC_MS for it, so a qualifying Finish never re-arms the lock.
+    const finish = gym.checkins.find((x) => x.kind === "finish" && x.clientId === c.clientId);
+    return finish ? Math.min(open, ms(finish.at) + FINISH_SYNC_MS) : open;
+  };
+  const starts = gym.checkins.filter((c) => c.kind === "start" && !isPhoto(c) && ms(c.at) <= now).sort((a, b) => ms(b.at) - ms(a.at));
+  const pause = pauseAt(gym, now);
   for (const result of misses) {
-    if (result.status !== "missed" || !missLocks(result, now)) continue;
+    // Only a miss that would lock now (gymOutstanding's rule): a travel-day or paused miss
+    // must not take the Start from one that locks.
+    if (result.status !== "missed" || !missLocksNow(result, now, pause)) continue;
     const opens = ms(result.plan.start) - s.earlyMin * MIN;
-    const hold = gym.checkins
-      .filter(
-        (c) =>
-          c.kind === "start" &&
-          !isPhoto(c) &&
-          atGym(gym, c) &&
-          !heldStarts.has(c.clientId) &&
-          !finishedStart(c) &&
-          ms(c.at) >= opens &&
-          ms(c.at) <= now &&
-          now < ms(c.at) + s.maxOpenMin * MIN,
-      )
-      .sort((a, b) => ms(a.at) - ms(b.at))[0];
-    if (!hold) continue;
-    heldStarts.add(hold.clientId);
+    const newest = starts.find((c) => ms(c.at) >= opens);
+    if (!newest || heldStarts.has(newest.clientId) || !atGym(gym, newest) || !(now < holdEnds(newest))) continue;
+    heldStarts.add(newest.clientId);
     result.status = "making-up";
-    result.holdStart = hold.clientId;
+    result.holdStart = newest.clientId;
+    result.holdUntil = holdEnds(newest);
   }
   return results;
 }
@@ -602,7 +603,14 @@ export const gymSlot = (planId: string) => `gym/${planId}`;
  */
 export function makeUpText(gym: GymState | undefined, plan: GymPlan): string {
   const s = gymSettings(gym);
-  const tagged = (plan.proof ?? s.proof) === "workout-tag" ? `tagged ${s.gym.name}, ` : "";
+  const pattern = plan.tagPattern ?? s.tagPattern;
+  // Name the gym only when its name passes the tag check the plan is judged by (tagMatches).
+  const tagged =
+    (plan.proof ?? s.proof) !== "workout-tag"
+      ? ""
+      : s.gym.name.toLowerCase().includes(pattern.toLowerCase())
+        ? `tagged ${s.gym.name}, `
+        : `with a gym tag containing "${pattern}", `;
   return `finish a workout at the gym in Uplifting (${tagged}at least ${s.minMinutes} min and ${s.minSets} sets; it counts once Uplifting syncs, and a workout started there holds the lock off for up to ${Math.round(s.maxOpenMin / 60)} h)`;
 }
 
@@ -611,6 +619,17 @@ export const FRESH_READ_MS = 10 * MIN;
 /** A miss locks the gate for at most this long after it failed (Alex, 2026-11-02); it stays missed and can still be made up. */
 export const LOCK_MAX_MS = 24 * 60 * MIN;
 export const missLocks = (r: PlanResult, now: number) => now < (r.failedAt ?? r.deadline) + LOCK_MAX_MS;
+/** A Finish check-in holds a late make-up this long for its workout to sync. */
+export const FINISH_SYNC_MS = 30 * MIN;
+
+/**
+ * A miss that locks now, apart from the read's freshness: inside its 24 h, its deadline and
+ * failure not on a travel day, and, during a travel pause, only a plan that had started when
+ * the pause was made (a pause is for travel, not a way out of a plan under way or a live lock).
+ */
+export function missLocksNow(r: PlanResult, now: number, pause: GymPause | undefined): boolean {
+  return missLocks(r, now) && !inTransit(r.deadline) && !inTransit(r.failedAt ?? r.deadline) && (!pause || ms(r.plan.start) <= ms(pause.at));
+}
 
 /**
  * Missed plans not yet made up: these lock the gate, but only on a fresh,
@@ -619,21 +638,9 @@ export const missLocks = (r: PlanResult, now: number) => now < (r.failedAt ?? r.
  */
 export function gymOutstanding(gym: GymState | undefined, now: number, results?: PlanResult[]): GymRequirement[] {
   if (!gym?.syncedAt || gym.syncError || now - ms(gym.syncedAt) > FRESH_READ_MS) return [];
-  // During a travel pause nothing gym-related locks, except a plan that had already started
-  // when the pause was made: a pause is for travel, not a way out of a plan under way or a
-  // live lock.
   const pause = pauseAt(gym, now);
   return (results ?? evaluateGym(gym, now))
-    // A plan whose deadline, or the moment it failed (workout-tag mode waits 4 h more),
-    // fell on a travel day (a zone change) doesn't lock either.
-    .filter(
-      (r) =>
-        r.status === "missed" &&
-        missLocks(r, now) &&
-        !inTransit(r.deadline) &&
-        !inTransit(r.failedAt ?? r.deadline) &&
-        (!pause || ms(r.plan.start) <= ms(pause.at)),
-    )
+    .filter((r) => r.status === "missed" && missLocksNow(r, now, pause))
     .map((r) => ({
       slot: gymSlot(r.plan.id),
       kind: "gym" as const,
@@ -659,7 +666,7 @@ export function gymDueToday(gym: GymState | undefined, now: number, results?: Pl
         r.status === "in-progress"
           ? "gym session in progress (tap Finish in Uplifting)"
           : r.status === "making-up"
-            ? `gym make-up in progress for ${when(r.plan.start)} (tap Finish in Uplifting; it must count, or the lock comes back)`
+            ? `gym make-up in progress for ${when(r.plan.start)} (tap Finish in Uplifting by ${clockLabel(r.holdUntil!)}; it must count, or the lock comes back)`
             : now >= r.deadline
             ? `gym session at ${clockLabel(ms(r.plan.start))} (checking Uplifting)`
             : `gym session at ${clockLabel(ms(r.plan.start))} (tap Start in Uplifting at the gym by ${clockLabel(r.deadline)})`,
