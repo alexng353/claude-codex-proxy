@@ -501,15 +501,17 @@ const DISABLED_VIEW = (now: number): GateView => ({ armed: false, clearUntilMs: 
  * (Q5-Q10) has no `await`, and never waits for the state lock (lock order: state, then permit).
  */
 export async function permitRequest(body: PermitBody): Promise<PermitAnswer> {
-  const now = deps.now();
   // Q2: the kill switch grants and records nothing (§4.8 residual 4).
-  if (gateDisabled()) return { ok: true, permit: null, withheld: {}, gate: DISABLED_VIEW(now) };
+  if (gateDisabled()) return { ok: true, permit: null, withheld: {}, gate: DISABLED_VIEW(deps.now()) };
   const path = statePath();
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   // A due gym read starts only after the unlock (r3 Dirac L8): nothing slow runs under the lock.
   let startRead: { gym: GateState["gym"] } | null = null;
   await acquirePermitLock(path); // Q4
   try {
+    // Every decision is made at the time the lock is held, never before the wait for it (r1
+    // Parfit H2): the grant's window starts now, so the checks must look from now too.
+    const now = deps.now();
     const file = readPermits(path);
     const mono = monoMs();
     const pruned = prune(file, mono);
@@ -575,12 +577,12 @@ export async function permitClose(id: string): Promise<{ ok: boolean }> {
 
 /** `POST /native/v1/admit/probe` (§8.4): Q2, Q4-Q6, `armed` and `nextBoundary`; records nothing. */
 export async function permitProbe(): Promise<{ busy: boolean; gate: GateView }> {
-  const now = deps.now();
-  if (gateDisabled()) return { busy: false, gate: DISABLED_VIEW(now) };
+  if (gateDisabled()) return { busy: false, gate: DISABLED_VIEW(deps.now()) };
   const path = statePath();
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   await acquirePermitLock(path);
   try {
+    const now = deps.now(); // as the permit: the time the lock is held
     const busy = markerLive(readPermits(path).hold);
     return { busy, gate: gateView(readStateUncached(), now) };
   } finally {
@@ -938,13 +940,16 @@ function stopHeartbeat(): void {
 
 /** This process's queue is empty: clear its marker (no other copy is registered before M2). */
 async function queueEmptied(): Promise<void> {
+  // The queue count reached 0: this process's epoch is over, whatever happens below (r1
+  // Boole M1). A marker the cap removed stopped the heartbeat, so the return just below
+  // would otherwise keep the old start, and the next epoch's marker would be born dead.
+  endEpoch();
   if (!markerTimer) return;
   const path = statePath();
   try {
     await acquirePermitLock(path);
     try {
       if (queued) return;
-      endEpoch(); // this holder's epoch is over; a later one starts its own 600 s cap
       const file = readPermits(path);
       const mono = monoMs();
       let changed = prune(file, mono);
