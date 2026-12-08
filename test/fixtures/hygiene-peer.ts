@@ -2,8 +2,9 @@
  * A second proxy copy for the two-process run-core tests (dhg3 M1, round 2). It runs one
  * gate operation against the state in HYGIENE_GATE_STATE with the clock at PEER_CLOCK_MS,
  * and stops at a chosen point:
- * - `settle`: settleFences, paused after its unlocked reads, before the store lock, until
- *   PEER_RESUME exists (PEER_READY is written when it pauses);
+ * - `settle`: settleFences, paused until PEER_RESUME exists (PEER_READY is written when it
+ *   pauses) at PEER_PAUSE: `peek` (default; after its unlocked reads, before the store lock)
+ *   or `read` (under the store lock, after it read the state bytes);
  * - `flush`: the gate's flushWakes (re-queues a bedtime request), then blocks at its run's
  *   DONE after the rename (PEER_READY written), waiting to be SIGKILLed;
  * - `turn`: one Codex turn in PEER_THREAD with text PEER_TEXT, blocked at DONE the same way.
@@ -37,8 +38,9 @@ const blockForever = () => {
 const mode = process.argv[2];
 if (mode === "settle") {
   let paused = false;
-  setSettleTestHook(() => {
-    if (paused) return;
+  const pauseAt = process.env.PEER_PAUSE ?? "peek";
+  setSettleTestHook((at) => {
+    if (paused || at !== pauseAt) return;
     paused = true;
     ready();
     while (!existsSync(env("PEER_RESUME"))) Bun.sleepSync(10);
