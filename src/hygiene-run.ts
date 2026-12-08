@@ -35,6 +35,11 @@ export type RunStore = {
   policies: SavePolicy[];
   effects: RunEffect[];
   renames: number;
+  /**
+   * Set the moment the commit's rename returns: from then on the run's state is on disk, and
+   * a later throw (a stat, a cache update, the permit unlock) cannot make it FAILED (r2 B-M1).
+   */
+  committed: boolean;
   /** Whether this run fenced (or adopted) a wake: only then do DONE and FAILED settle (r1 L5). */
   fenced: boolean;
 };
@@ -47,7 +52,7 @@ export const liveRuns = new Set<number>();
 export const currentRun = (): RunStore | undefined => als.getStore();
 
 export function newRun(): RunStore {
-  const store: RunStore = { run: nextRun++, staged: null, stagedObjects: [], firstPolicy: undefined, policies: [], effects: [], renames: 0, fenced: false };
+  const store: RunStore = { run: nextRun++, staged: null, stagedObjects: [], firstPolicy: undefined, policies: [], effects: [], renames: 0, committed: false, fenced: false };
   liveRuns.add(store.run);
   return store;
 }
