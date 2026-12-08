@@ -125,7 +125,7 @@ export async function refreshIfDeciding(
   const now = host.now();
   if (!gym) return;
   const pending = evaluateGym(gym, now).some(
-    (r) => (r.status === "missed" || r.status === "upcoming" || r.status === "in-progress") && r.deadline <= now,
+    (r) => (r.status === "missed" || r.status === "making-up" || r.status === "upcoming" || r.status === "in-progress") && r.deadline <= now,
   );
   const fresh = gym.syncedAt && now - Date.parse(gym.syncedAt) < maxAgeMs;
   if (!pending || fresh || now - lastAttempt < maxAgeMs / 4) return;

@@ -803,10 +803,10 @@ describe("the gate", () => {
     expect(due.map((r) => r.kind)).toEqual(["gym"]);
     expect(lockedText(due)).toBe(
       "💪 gate armed: gym session planned Thu, Nov 5 18:00 (no Start at the gym by 18:30)\n" +
-        "Finish a workout at the gym in Uplifting (at least 45 min and 6 sets; it counts once Uplifting syncs) to unlock, or reply BYPASS.",
+        "Finish a workout at the gym in Uplifting (at least 45 min and 6 sets; it counts once Uplifting syncs, and a workout started there holds the lock off for up to 4 h) to unlock, or reply BYPASS.",
     );
     expect(lockedText([{ slot: "x", kind: "shower", label: "shower photo" }, ...due]).split("\n")[1]).toBe(
-      "Send a fresh photo and finish a workout at the gym in Uplifting (at least 45 min and 6 sets; it counts once Uplifting syncs) to unlock, or reply BYPASS.",
+      "Send a fresh photo and finish a workout at the gym in Uplifting (at least 45 min and 6 sets; it counts once Uplifting syncs, and a workout started there holds the lock off for up to 4 h) to unlock, or reply BYPASS.",
     );
   });
 });

@@ -2,6 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:tes
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { evaluateGym, gymDueToday, gymOutstanding, type GymState } from "../src/gym";
 import { setGymFetcher } from "../src/gym-sync";
 import { gateRequest, resetGateCache, setGateDeps } from "../src/hygiene-gate";
 import type { ResponseInputItem, ResponsesRequest } from "../src/types";
@@ -111,7 +112,7 @@ const rejectedNotices = async (): Promise<string[]> => {
 };
 
 const GYM_UNLOCK =
-  "Finish a workout at the gym in Uplifting (tagged Gold's Gym West Broadway, at least 45 min and 6 sets; it counts once Uplifting syncs) to unlock, or reply BYPASS maple river otter.";
+  "Finish a workout at the gym in Uplifting (tagged Gold's Gym West Broadway, at least 45 min and 6 sets; it counts once Uplifting syncs, and a workout started there holds the lock off for up to 4 h) to unlock, or reply BYPASS maple river otter.";
 
 describe("a photo under a gym lock (Dec 8 13:42, BYPASS #83)", () => {
   test("T1: the Dec 8 gym selfie under the gym-only lock is judged as gym evidence, not refused as hygiene", async () => {
@@ -167,5 +168,120 @@ describe("a photo under a gym lock (Dec 8 13:42, BYPASS #83)", () => {
     verdicts.push({ kind: "none", confidence: 0.9, reason: "a screenshot" });
     const text = await say(photo("screenshot"));
     expect(text).not.toContain("💪");
+  });
+});
+
+/**
+ * Late make-up hold (part 2, approved by the build lane 13:52 Dec 8): a missed plan whose lock is
+ * live doesn't lock while an Uplifting Start at the gym, at or after the plan opened, has no
+ * Finish and is under 4 h old. Times are UTC; Alex's clock was UTC-7 (plan 09:00 = 16:00Z,
+ * opens 06:00 = 13:00Z, workout-tag miss at 13:30 = 20:30Z, the running Start 12:34 = 19:34Z).
+ */
+describe("late make-up hold", () => {
+  const PLAN = "2026-12-08-1";
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const t = (s: string) => Date.parse(`2026-12-08T${s}Z`);
+  const gymAt = async (now: number, edit: (gym: GymState) => void = () => {}): Promise<GymState> => {
+    const gym = JSON.parse(await readFile(FIXTURE, "utf8")).gym as GymState;
+    gym.syncedAt = gym.readAt = iso(now - 30_000);
+    edit(gym);
+    return gym;
+  };
+  const status = (gym: GymState, now: number, id = PLAN) => evaluateGym(gym, now).find((r) => r.plan.id === id)!.status;
+  const locks = (gym: GymState, now: number, id = PLAN) => gymOutstanding(gym, now).some((r) => r.slot === `gym/${id}`);
+  const running = (gym: GymState) => gym.checkins.find((c) => c.clientId === RUNNING_START)!;
+  const addPlan = (gym: GymState, id: string, start: string) =>
+    gym.plans.push({ ...structuredClone(gym.plans[0]), id, start: `2026-12-08T${start}Z`, log: [{ at: gym.plans[0].createdAt, action: "add", to: `2026-12-08T${start}Z` }] } as never);
+
+  test("P1: Dec 8 13:41, the 12:34 Start at the gym holds off the lock that armed then", async () => {
+    await load(t("20:41:52"));
+    expect(await say(message([{ type: "input_text", text: "hi" }]))).toBe("forwarded");
+    const gym = (await state()).gym as GymState;
+    const now = t("20:41:52");
+    expect(evaluateGym(gym, now).find((r) => r.plan.id === PLAN)).toMatchObject({ status: "making-up", holdStart: RUNNING_START, failedAt: t("20:30:00") });
+    expect(gymOutstanding(gym, now)).toEqual([]);
+    expect(gymDueToday(gym, now).map((r) => r.label)).toEqual(["gym make-up in progress for Tue, Dec 8 09:00 (tap Finish in Uplifting; it must count, or the lock comes back)"]);
+    // A hold spends no BYPASS and refunds none.
+    expect((await state()).bypass.count).toBe(82);
+  });
+
+  test("P2: 4 h without a Finish, the lock comes back", async () => {
+    expect(status(await gymAt(t("23:33:00")), t("23:33:00"))).toBe("making-up");
+    const later = t("23:35:00");
+    const gym = await gymAt(later);
+    expect(status(gym, later)).toBe("missed");
+    expect(locks(gym, later)).toBe(true);
+  });
+
+  test("P3: a Finish that doesn't qualify brings the lock back; one that does makes the plan up", async () => {
+    const session = (end: string, sets: number) => (gym: GymState) => {
+      gym.checkins.push({ ...running(gym), kind: "finish", at: `2026-12-08T${end}Z` });
+      gym.sessions.push({ id: "w-dec8", clientId: RUNNING_START, start: running(gym).at, end: `2026-12-08T${end}Z`, sets, seenAt: `2026-12-08T${end}Z`, gymTag: "Gold’s Gym West Broadway" });
+    };
+    const now = t("20:45:00");
+    // 20 minutes: too short.
+    const short = await gymAt(now, session("19:54:00", 10));
+    expect(status(short, now)).toBe("missed");
+    expect(locks(short, now)).toBe(true);
+    // A Finish check-in whose workout hasn't synced yet doesn't hold either.
+    const finishOnly = await gymAt(now, (gym) => gym.checkins.push({ ...running(gym), kind: "finish", at: "2026-12-08T20:40:00Z" }));
+    expect(status(finishOnly, now)).toBe("missed");
+    // 70 minutes and 16 sets: the existing make-up rule clears it.
+    const real = await gymAt(now, session("20:44:00", 16));
+    expect(evaluateGym(real, now).find((r) => r.plan.id === PLAN)).toMatchObject({ status: "made-up", sessionId: "w-dec8" });
+    expect(locks(real, now)).toBe(false);
+  });
+
+  test("P4: a Start before the plan opened doesn't hold", async () => {
+    // Check-ins mode, so the miss locks at the deadline (16:30Z) and a 4 h Start can still be open.
+    const now = t("16:45:00");
+    const startAt = (at: string) => (gym: GymState) => {
+      gym.plans[0].proof = "checkins";
+      running(gym).at = `2026-12-08T${at}Z`;
+    };
+    const early = await gymAt(now, startAt("12:55:00"));
+    expect(status(early, now)).toBe("missed");
+    expect(locks(early, now)).toBe(true);
+    expect(status(await gymAt(now, startAt("16:35:00")), now)).toBe("making-up");
+  });
+
+  test("P5: a gym photo's check-in doesn't hold", async () => {
+    const now = t("20:41:52");
+    const gym = await gymAt(now, (g) => {
+      running(g).clientId = "photo:0123456789abcdef";
+    });
+    expect(status(gym, now)).toBe("missed");
+    expect(locks(gym, now)).toBe(true);
+  });
+
+  test("P6: one Start holds one plan, and never one an in-progress plan already has", async () => {
+    // Two misses that both lock (10:00 local fails at 14:30 = 21:30Z): the Start holds the newest only.
+    const now = t("21:45:00");
+    const two = await gymAt(now, (gym) => addPlan(gym, "2026-12-08-2", "17:00:00"));
+    expect([status(two, now), status(two, now, "2026-12-08-2")]).toEqual(["missed", "making-up"]);
+    expect(locks(two, now)).toBe(true);
+    // A 12:30 plan the 12:34 Start is keeping (in progress): the 09:00 miss still locks.
+    const at = t("20:41:52");
+    const keeping = await gymAt(at, (gym) => addPlan(gym, "2026-12-08-3", "19:30:00"));
+    expect([status(keeping, at), status(keeping, at, "2026-12-08-3")]).toEqual(["missed", "in-progress"]);
+    expect(locks(keeping, at)).toBe(true);
+  });
+
+  test("P7: a Start away from the gym doesn't hold", async () => {
+    const now = t("20:41:52");
+    const gym = await gymAt(now, (g) => {
+      running(g).distanceM = 2_000;
+    });
+    expect(status(gym, now)).toBe("missed");
+  });
+
+  test("P8: the hold never outlasts the lock's 24 h from the original miss", async () => {
+    // A Start just before the lock ends, read just after it: nothing locks, nothing is held.
+    const now = t("20:30:00") + 24 * 3_600_000 + 60_000;
+    const gym = await gymAt(now, (g) => {
+      running(g).at = iso(now - 30 * 60_000);
+    });
+    expect(status(gym, now)).toBe("missed");
+    expect(locks(gym, now)).toBe(false);
   });
 });
