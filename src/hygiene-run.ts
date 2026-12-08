@@ -35,6 +35,8 @@ export type RunStore = {
   policies: SavePolicy[];
   effects: RunEffect[];
   renames: number;
+  /** Whether this run fenced (or adopted) a wake: only then do DONE and FAILED settle (r1 L5). */
+  fenced: boolean;
 };
 
 const als = new AsyncLocalStorage<RunStore>();
@@ -45,7 +47,7 @@ export const liveRuns = new Set<number>();
 export const currentRun = (): RunStore | undefined => als.getStore();
 
 export function newRun(): RunStore {
-  const store: RunStore = { run: nextRun++, staged: null, stagedObjects: [], firstPolicy: undefined, policies: [], effects: [], renames: 0 };
+  const store: RunStore = { run: nextRun++, staged: null, stagedObjects: [], firstPolicy: undefined, policies: [], effects: [], renames: 0, fenced: false };
   liveRuns.add(store.run);
   return store;
 }

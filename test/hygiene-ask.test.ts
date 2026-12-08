@@ -853,6 +853,8 @@ describe("dhg3 X-7 / T-13: an ASK save that fails at its staged commit", () => {
       expect(disk().asks ?? []).toHaveLength(0);
       const held = JSON.parse(readFileSync(join(process.env.PROXY_STATE_DIR!, "hygiene-held.json"), "utf8"));
       expect(held.wakes.filter((w: any) => w.ask)).toHaveLength(0);
+      // r1 O-M2: the typed ask sender (askJobs, what the executor polls) has nothing to send.
+      expect((await api("jobs?machine=forge")).body.jobs).toHaveLength(0);
     });
 
   test("control: a staged ASK whose commit succeeds gets its answer", async () => {
@@ -861,5 +863,6 @@ describe("dhg3 X-7 / T-13: an ASK save that fails at its staged commit", () => {
     expect(disk().asks).toHaveLength(1);
     const held = JSON.parse(readFileSync(join(process.env.PROXY_STATE_DIR!, "hygiene-held.json"), "utf8"));
     expect(held.wakes.filter((w: any) => w.ask && !w.fence)).toHaveLength(1);
+    expect((await api("jobs?machine=forge")).body.jobs).toHaveLength(1);
   });
 });

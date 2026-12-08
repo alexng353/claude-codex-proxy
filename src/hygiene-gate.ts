@@ -165,11 +165,10 @@ import { parseStart } from "./gym-client";
 import {
   addNotice,
   applyRelease,
-  coveredKeys,
+  coveredKeys, coverKey,
   enqueueWake,
   fencedWakeIds,
   flushWakes as flushWakeQueue,
-  heldKey,
   heldNoteText,
   holdMessage,
   linkAskFallback,
@@ -673,12 +672,17 @@ async function commitStaged(store: RunStore): Promise<void> {
       if (!blocking.length) {
         runTestHooks.commitWrite?.();
         if (writeStateFile(staged)) store.renames++;
-        if (ownMarker(file.hold)) {
-          file.hold!.phase = "draining";
-          file.hold!.heartbeatMono = monoMs();
-          runTestHooks.markerWrite?.();
-          writePermits(path, file);
-        }
+        // The state is on disk: this run is DONE whatever happens to the marker (r1 O-M1). A
+        // marker left "holding" only bounds new permits until its heartbeat or queue clears it.
+        if (ownMarker(file.hold))
+          try {
+            file.hold!.phase = "draining";
+            file.hold!.heartbeatMono = monoMs();
+            runTestHooks.markerWrite?.();
+            writePermits(path, file);
+          } catch (error) {
+            console.error("hygiene-gate: could not mark the hold marker draining after a commit:", (error as Error).message);
+          }
         return;
       }
       // The marker only bounds the wait (no new permit while it lives); safety is the wait itself.
@@ -705,7 +709,8 @@ function contained(what: string, effect: () => void): void {
 function doneRun<T>(store: RunStore, outcome: Outcome<T>): T {
   runTestHooks.beforeDone?.();
   liveRuns.delete(store.run);
-  contained("settling fenced wakes", () => settleFences(statePath()));
+  // Only a run that fenced a wake has one to make sendable now; the next flush settles the rest.
+  if (store.fenced) contained("settling fenced wakes", () => settleFences(statePath()));
   for (const effect of store.effects) contained(`a run's ${effect.kind}`, effect.done);
   if (store.staged) for (const staged of store.stagedObjects) sendNotices(staged as GateState);
   store.staged = null;
@@ -726,7 +731,7 @@ function failRun<T>(store: RunStore, error: unknown, outcome: Outcome<T>): T {
   store.staged = null;
   console.error("hygiene-gate: a held state save failed at its commit:", (error as Error).message);
   contained("restoring the zone history", () => setZoneHistory(readStateUncached().zones));
-  contained("settling fenced wakes", () => settleFences(statePath()));
+  if (store.fenced) contained("settling fenced wakes", () => settleFences(statePath()));
   for (const effect of store.effects) if (effect.failed) contained(`a failed run's ${effect.kind}`, effect.failed);
   const policy = store.firstPolicy;
   if (policy?.kind === "result") return policy.value as T;
@@ -1380,7 +1385,7 @@ setFenceResolver((ref, state: Raw) => {
     case "ask":
       return !!(state.asks as Raw[] | undefined)?.find((a) => a.id === ref.askId)?.deliveries?.some((d: Raw) => d.generation === ref.generation);
   }
-}, () => outsideRun(() => coveredKeys(loadState())));
+});
 
 /**
  * The kill switch pauses the gate's other wakes, never the record of what Cairn's Screen Time
@@ -1974,7 +1979,7 @@ async function decideHumanTurn(
       debtId: `held:${now}`,
       text: heldNoteText(released.note, released.noteDropped),
       // Renamed with the note: these messages are released by it, whatever the store does.
-      covers: released.note.map(heldKey),
+      covers: released.note.map(coverKey),
     });
     dirty = true;
   }

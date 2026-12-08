@@ -46,14 +46,20 @@ export const permitLockPath = (statePath: string) => join(dirname(statePath), "h
 const empty = (): PermitFile => ({ v: 2, permits: [], hold: null, copies: [] });
 
 /**
- * The permit file; empty when absent. An unreadable file reads as one permit that never
- * closes would: it throws, so a save cannot rename past a permit it failed to read.
+ * The permit file; empty when absent. An unparseable file throws, so a save cannot rename
+ * past a permit it failed to read. A file of another version (a later milestone's, left by
+ * a rollback) is logged and read as empty: M1 grants no permits, and treating it as one that
+ * never closes would wedge every save (r1 L3).
  */
 export function readPermits(statePath: string): PermitFile {
   const path = permitsPath(statePath);
   if (!existsSync(path)) return empty();
   const raw = JSON.parse(readFileSync(path, "utf8")) as Partial<PermitFile>;
-  if (!raw || raw.v !== 2) throw new Error(`unreadable permit file ${path}`);
+  if (!raw || typeof raw !== "object") throw new Error(`unreadable permit file ${path}`);
+  if (raw.v !== 2) {
+    console.error(`hygiene-permits: ${path} has version ${String(raw.v)}, not 2; read as no permits`);
+    return empty();
+  }
   return { v: 2, permits: raw.permits ?? [], hold: raw.hold ?? null, copies: raw.copies ?? [] };
 }
 
@@ -93,9 +99,18 @@ export const tryPermitLock = (statePath: string): boolean => {
 };
 export const releasePermitLock = (statePath: string): void => unlock(permitLockPath(statePath));
 
-/** The async callers' acquire: a try, then a 5 ms sleep, until it is ours. */
-export async function acquirePermitLock(statePath: string): Promise<void> {
-  while (!tryPermitLock(statePath)) await Bun.sleep(5);
+/**
+ * The async callers' acquire: a try, then a 5 ms sleep, until it is ours. Throws after
+ * `timeoutMs` (r1 L3): a commit waits under the state lock, so a lock nobody gives back must
+ * end the run (FAILED), not the gate's queue.
+ */
+export const PERMIT_LOCK_TIMEOUT_MS = 60_000;
+export async function acquirePermitLock(statePath: string, timeoutMs = PERMIT_LOCK_TIMEOUT_MS): Promise<void> {
+  const until = Date.now() + timeoutMs;
+  while (!tryPermitLock(statePath)) {
+    if (Date.now() >= until) throw new Error(`permit lock ${permitLockPath(statePath)} busy for ${timeoutMs} ms`);
+    await Bun.sleep(5);
+  }
 }
 
 let markerSeq = 0;

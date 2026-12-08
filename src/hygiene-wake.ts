@@ -17,7 +17,7 @@
  * waiting for the gate's lock, which the check holds.
  */
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { STRIPPED_ENV } from "./claude-env";
@@ -187,7 +187,9 @@ export function queueAskWake(statePath: string, ask: { id: string; generation: n
 /** A fence naming the current run, or undefined outside a run. */
 function runFence(ref: FenceRef): Fence | undefined {
   const run = currentRun();
-  return run ? { ...self, run: run.run, ref } : undefined;
+  if (!run) return undefined;
+  run.fenced = true;
+  return { ...self, run: run.run, ref };
 }
 
 /**
@@ -258,8 +260,14 @@ export type ReleasePlan = {
 };
 
 export const heldKey = (h: { thread: string; key: string }) => `${h.thread}/${h.key}`;
+/**
+ * What a note's `covers` names: one held record, by its key and the time it was held. A
+ * message key repeats once the history that counted earlier copies is gone (compaction,
+ * a rebuilt input), so a key alone would swallow a later hold of the same text (r1 C-H1).
+ */
+export const coverKey = (h: { thread: string; key: string; at: string }) => `${heldKey(h)}@${h.at}`;
 
-/** Every `<thread>/<key>` a held-messages note in `state` covers. */
+/** Every held record (`coverKey`) a held-messages note in `state` covers. */
 export function coveredKeys(state: { notes?: Array<{ covers?: string[] }> } | null | undefined): Set<string> {
   return new Set((state?.notes ?? []).flatMap((n) => (Array.isArray(n.covers) ? n.covers : [])));
 }
@@ -278,7 +286,7 @@ function computeRelease(
   covered: ReadonlySet<string>,
 ): ReleasePlan {
   const plan: ReleasePlan = { result: null, remove: store.held.map(heldKey), noteKeys: [], wakes: [], now };
-  const held = store.held.filter((h) => !covered.has(heldKey(h)));
+  const held = store.held.filter((h) => !covered.has(coverKey(h)));
   const isFresh = (h: HeldMessage) => now - Date.parse(h.at) <= HELD_MAX_AGE_MS;
   const chat = (h: { thread: string; machine?: string }) => `${h.machine ?? ""}/${h.thread}`;
   const dropped = new Map<string, number>();
@@ -397,14 +405,33 @@ export function enqueueWake(statePath: string, wake: Wake, ref?: FenceRef): void
 /** Whether `ref`'s marker is set in `state` (the raw state file); hygiene-gate.ts provides it. */
 type MarkerResolver = (ref: FenceRef, state: Record<string, unknown>) => boolean;
 let markerOnDisk: MarkerResolver | null = null;
-/**
- * The keys committed notes cover, from the gate's cached view (re-read when the file
- * changes). A stale view only drops less, and never decides a fenced wake.
- */
-let committedCovers: () => Set<string> = () => new Set();
-export function setFenceResolver(resolver: MarkerResolver, covers?: () => Set<string>): void {
+export function setFenceResolver(resolver: MarkerResolver): void {
   markerOnDisk = resolver;
-  if (covers) committedCovers = covers;
+}
+
+/**
+ * The records committed notes cover, re-read only when the state file changes (its inode,
+ * mtime or size). Read here, not through the gate's `loadState`, which would reset the
+ * zone history under a run that is waiting (r1 L7). A stale view only drops less; it never
+ * decides a fenced wake.
+ */
+let coversSeen: { path: string; ino: number; mtimeMs: number; size: number; covers: Set<string> } | null = null;
+function committedCovers(statePath: string): Set<string> {
+  const stat = statSync(statePath);
+  if (coversSeen && coversSeen.path === statePath && coversSeen.ino === stat.ino && coversSeen.mtimeMs === stat.mtimeMs && coversSeen.size === stat.size)
+    return coversSeen.covers;
+  const covers = coveredKeys(JSON.parse(readFileSync(statePath, "utf8")));
+  coversSeen = { path: statePath, ino: stat.ino, mtimeMs: stat.mtimeMs, size: stat.size, covers };
+  return covers;
+}
+
+function readStateBytes(statePath: string): Record<string, unknown> | null {
+  try {
+    const raw = JSON.parse(readFileSync(statePath, "utf8"));
+    return raw && typeof raw === "object" ? raw : null;
+  } catch {
+    return null;
+  }
 }
 
 /** A fence whose run is over: another boot, a dead or replaced process, or one of ours that ended. */
@@ -417,10 +444,13 @@ function fenceEnded(fence: Fence): boolean {
 /**
  * Decides every fenced wake whose run has ended, from the markers in the state file: on
  * disk, the wake becomes sendable; absent, it is deleted. Also drops held messages a note on
- * disk covers (C2). Takes only the store's lock and reads the state file with none (a rename
- * replaces it atomically). An unreadable state file changes nothing; a throw leaves the
- * entries fenced for the next flush to retry. Reads the state file uncached only when an
- * ended fenced wake needs deciding, and writes only when something changes.
+ * disk covers (C2). Takes only the store's lock.
+ *
+ * The look before the lock is a hint only. The fenced entries are chosen, and the state file
+ * read, after the lock is taken (r1 O-H1): a marker can be set only after its wake's append,
+ * which needs this lock, so no marker can turn on behind the decision. A peer that adopted
+ * and committed before the lock is seen with its marker on disk. An unreadable state file
+ * decides nothing; a throw leaves the entries fenced for the next flush to retry.
  */
 export function settleFences(statePath: string): void {
   const path = storePath(statePath);
@@ -430,29 +460,23 @@ export function settleFences(statePath: string): void {
   let covered = new Set<string>();
   if (peek.held.length)
     try {
-      covered = committedCovers();
+      covered = committedCovers(statePath);
     } catch {}
-  const decide = peek.wakes.some(ended) ? markerOnDisk : null;
-  if (!decide && !peek.held.some((h) => covered.has(heldKey(h)))) return;
-  let disk: Record<string, unknown> | null = null;
-  if (decide)
-    try {
-      const raw = JSON.parse(readFileSync(statePath, "utf8"));
-      if (raw && typeof raw === "object") disk = raw;
-    } catch {}
-  // An unreadable state file decides no fenced wake this pass.
-  if (disk) for (const key of coveredKeys(disk as { notes?: Array<{ covers?: string[] }> })) covered.add(key);
-  if (!disk && !peek.held.some((h) => covered.has(heldKey(h)))) return;
+  const decide = markerOnDisk;
+  if (!(decide && peek.wakes.some(ended)) && !peek.held.some((h) => covered.has(coverKey(h)))) return;
   settleAfterPeek?.();
   update(path, (store) => {
-    if (decide && disk)
+    const disk = decide && store.wakes.some(ended) ? readStateBytes(statePath) : null;
+    if (decide && disk) {
+      for (const key of coveredKeys(disk as { notes?: Array<{ covers?: string[] }> })) covered.add(key);
       store.wakes = store.wakes.filter((w) => {
         if (!w.fence || !fenceEnded(w.fence)) return true;
-        if (!decide(w.fence.ref, disk!)) return false;
+        if (!decide(w.fence.ref, disk)) return false;
         delete w.fence;
         return true;
       });
-    store.held = store.held.filter((h) => !covered.has(heldKey(h)));
+    }
+    store.held = store.held.filter((h) => !covered.has(coverKey(h)));
   });
 }
 

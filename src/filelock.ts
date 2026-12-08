@@ -89,10 +89,16 @@ export function tryLock(path: string, legacy = true): { held: true } | { held: f
     closeSync(fd); // drops the flock
     return { held: false, owner: named };
   }
-  pidWriteFault?.(path, "truncate");
-  ftruncateSync(fd, 0);
-  pidWriteFault?.(path, "write");
-  writeSync(fd, String(process.pid), 0);
+  try {
+    pidWriteFault?.(path, "truncate");
+    ftruncateSync(fd, 0);
+    pidWriteFault?.(path, "write");
+    writeSync(fd, String(process.pid), 0);
+  } catch (error) {
+    // Not yet in `held`, so no unlock would ever close it: a leaked fd keeps the flock (r1 O-H2).
+    closeSync(fd);
+    throw error;
+  }
   held.set(path, { fd, holds: 1 });
   return { held: true };
 }

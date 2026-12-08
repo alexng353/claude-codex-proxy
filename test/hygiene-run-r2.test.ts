@@ -16,7 +16,7 @@ import { dirname, join } from "node:path";
 import { zonedTime, type GateState } from "../src/hygiene";
 import { setPidWriteFault } from "../src/filelock";
 import { flushWakes, gateRequest, handleHygieneRoute, resetGateCache, setGateDeps } from "../src/hygiene-gate";
-import { PERMIT_MS, permitsPath, type Permit } from "../src/hygiene-permits";
+import { acquirePermitLock, PERMIT_MS, permitsPath, readPermits, type Permit } from "../src/hygiene-permits";
 import { monoMs, self, setRunTestHooks } from "../src/hygiene-run";
 import { flushWakes as flushQueue, type Fence } from "../src/hygiene-wake";
 import type { ResponseInputItem, ResponsesRequest } from "../src/types";
@@ -207,7 +207,7 @@ describe("two proxy copies", () => {
     // B: re-queues the request (adopting the wake), renames the marker, dies before DONE.
     const b = peer("flush");
     await b.ready();
-    expect(disk().bedtime.requests[0].notificationQueuedAt).toBeDefined();
+    expect(disk().bedtime?.requests[0]?.notificationQueuedAt).toBeDefined();
     expect(store().wakes[0].fence.pid).toBe(b.child.pid);
     b.child.kill("SIGKILL");
     await b.child.exited;
@@ -261,6 +261,37 @@ for (const step of ["truncate", "write"] as const)
   }, 10_000);
 
 // ---- O-M1 ----
+
+// ---- r1 L3 (Darwin): the permit lock's other failure modes ----
+
+test("L3: a permit file of another version is read as no permits, and a save completes", async () => {
+  const state = disk();
+  state.debts = [{ id: "a", at: new Date(at("04:00")).toISOString(), skipped: [], items: [], status: "open" }];
+  put(state);
+  writeFileSync(permitsPath(statePath()), JSON.stringify({ v: 3, permits: [{ id: "x" }] }));
+  expect(readPermits(statePath()).permits).toHaveLength(0);
+  const next = await route("debt/a/resolve", { verdict: "justified", reason: "was ill" });
+  expect(next.status).toBe(200);
+  expect(disk().debts.find((d) => d.id === "a")!.status).toBe("justified");
+  writeFileSync(permitsPath(statePath()), "{not json");
+  expect(() => readPermits(statePath())).toThrow();
+  rmSync(permitsPath(statePath()), { force: true });
+});
+
+test("L3: acquiring a permit lock another process holds gives up after its bound", async () => {
+  mkdirSync(stateDir(), { recursive: true });
+  const fd = openSync(permitLock(), constants.O_RDWR | constants.O_CREAT, 0o600);
+  try {
+    expect(libc.symbols.flock(fd, 2 | 4)).toBe(0);
+    const started = Date.now();
+    const error = await acquirePermitLock(statePath(), 100).catch((e: Error) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect(Date.now() - started).toBeLessThan(2_000);
+  } finally {
+    closeSync(fd);
+  }
+  expect(takeable(permitLock())).toBe(true);
+});
 
 test("O-M1: a failed draining-marker write after the rename keeps DONE: the forward, its release and the photo notice", async () => {
   putStore([heldEntry(B, "k3", "held in B")]);
