@@ -443,6 +443,7 @@ export function settleFences(statePath: string): void {
   // An unreadable state file decides no fenced wake this pass.
   if (disk) for (const key of coveredKeys(disk as { notes?: Array<{ covers?: string[] }> })) covered.add(key);
   if (!disk && !peek.held.some((h) => covered.has(heldKey(h)))) return;
+  settleAfterPeek?.();
   update(path, (store) => {
     if (decide && disk)
       store.wakes = store.wakes.filter((w) => {
@@ -458,6 +459,12 @@ export function settleFences(statePath: string): void {
 /** Ids of the wakes still fenced (read without the lock, as the release shortcut does). */
 export function fencedWakeIds(statePath: string): Set<string> {
   return new Set(read(storePath(statePath)).wakes.filter((w) => w.fence).map((w) => w.id));
+}
+
+/** Tests only: runs after settle's unlocked reads, before it takes the store lock (a peer can be paused there). */
+let settleAfterPeek: (() => void) | null = null;
+export function setSettleTestHook(hook: (() => void) | null): void {
+  settleAfterPeek = hook;
 }
 
 // ---- Photo notices (Alex, 2026-11-05: "we really need to automatically have the gate send you that") ----

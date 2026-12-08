@@ -676,6 +676,7 @@ async function commitStaged(store: RunStore): Promise<void> {
         if (ownMarker(file.hold)) {
           file.hold!.phase = "draining";
           file.hold!.heartbeatMono = monoMs();
+          runTestHooks.markerWrite?.();
           writePermits(path, file);
         }
         return;
@@ -702,6 +703,7 @@ function contained(what: string, effect: () => void): void {
 
 /** DONE: the run's state is on disk. Settle its fenced wakes, run its effects, send its notices. */
 function doneRun<T>(store: RunStore, outcome: Outcome<T>): T {
+  runTestHooks.beforeDone?.();
   liveRuns.delete(store.run);
   contained("settling fenced wakes", () => settleFences(statePath()));
   for (const effect of store.effects) contained(`a run's ${effect.kind}`, effect.done);

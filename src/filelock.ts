@@ -17,6 +17,12 @@ const libc = dlopen("libc.so.6", {
 
 /** Locks this process holds: path -> the open file the flock is on, and how many holds. */
 const held = new Map<string, { fd: number; holds: number }>();
+
+/** Tests only: called before each pid bookkeeping write, so a test can make it fail. */
+let pidWriteFault: ((path: string, step: "truncate" | "write") => void) | null = null;
+export function setPidWriteFault(fault: typeof pidWriteFault): void {
+  pidWriteFault = fault;
+}
 // Clear the pid from every held lock on the way out (the kernel drops the flocks).
 process.on("exit", () => {
   for (const { fd } of held.values())
@@ -83,7 +89,9 @@ export function tryLock(path: string, legacy = true): { held: true } | { held: f
     closeSync(fd); // drops the flock
     return { held: false, owner: named };
   }
+  pidWriteFault?.(path, "truncate");
   ftruncateSync(fd, 0);
+  pidWriteFault?.(path, "write");
   writeSync(fd, String(process.pid), 0);
   held.set(path, { fd, holds: 1 });
   return { held: true };

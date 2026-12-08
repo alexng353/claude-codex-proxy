@@ -1,0 +1,60 @@
+/**
+ * A second proxy copy for the two-process run-core tests (dhg3 M1, round 2). It runs one
+ * gate operation against the state in HYGIENE_GATE_STATE with the clock at PEER_CLOCK_MS,
+ * and stops at a chosen point:
+ * - `settle`: settleFences, paused after its unlocked reads, before the store lock, until
+ *   PEER_RESUME exists (PEER_READY is written when it pauses);
+ * - `flush`: the gate's flushWakes (re-queues a bedtime request), then blocks at its run's
+ *   DONE after the rename (PEER_READY written), waiting to be SIGKILLed;
+ * - `turn`: one Codex turn in PEER_THREAD with text PEER_TEXT, blocked at DONE the same way.
+ */
+import { existsSync, writeFileSync } from "node:fs";
+import { flushWakes, gateRequest, setGateDeps, statePath } from "../../src/hygiene-gate";
+import { setRunTestHooks } from "../../src/hygiene-run";
+import { setSettleTestHook, settleFences } from "../../src/hygiene-wake";
+import type { ResponsesRequest } from "../../src/types";
+
+const env = (name: string) => {
+  const value = process.env[name];
+  if (!value) throw new Error(`peer: ${name} is required`);
+  return value;
+};
+const clock = Number(env("PEER_CLOCK_MS"));
+setGateDeps({
+  now: () => clock,
+  wake: async () => "retry",
+  bypassWords: () => "maple river otter",
+  classify: async () => ({ kind: "none", confidence: 0.9, reason: "no person" }) as never,
+  dhash: async () => null,
+  captureTime: async () => null,
+});
+const ready = () => writeFileSync(env("PEER_READY"), String(process.pid));
+const blockForever = () => {
+  ready();
+  for (;;) Bun.sleepSync(1000);
+};
+
+const mode = process.argv[2];
+if (mode === "settle") {
+  let paused = false;
+  setSettleTestHook(() => {
+    if (paused) return;
+    paused = true;
+    ready();
+    while (!existsSync(env("PEER_RESUME"))) Bun.sleepSync(10);
+  });
+  settleFences(statePath());
+} else if (mode === "flush") {
+  setRunTestHooks({ beforeDone: blockForever });
+  await flushWakes();
+} else if (mode === "turn") {
+  setRunTestHooks({ beforeDone: blockForever });
+  const meta = { "x-codex-turn-metadata": JSON.stringify({ request_kind: "turn", thread_source: "user", turn_trigger: "composer" }) };
+  const user = (text: string) => ({ type: "message", role: "user", content: [{ type: "input_text", text }] });
+  await gateRequest({
+    model: "opus",
+    prompt_cache_key: env("PEER_THREAD"),
+    client_metadata: meta,
+    input: [user("<environment_context>\n  <cwd>/tmp</cwd>\n</environment_context>"), user(env("PEER_TEXT"))],
+  } as unknown as ResponsesRequest);
+} else throw new Error(`peer: unknown mode ${mode}`);

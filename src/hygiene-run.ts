@@ -125,6 +125,10 @@ export type RunTestHooks = {
   beforeCommit?: () => void | Promise<void>;
   /** Called right before the commit's write; a throw is the commit failing. */
   commitWrite?: () => void;
+  /** Called right before the draining-marker write that follows a successful commit. */
+  markerWrite?: () => void;
+  /** Called at DONE before anything else (a peer process can be killed there, after its rename). */
+  beforeDone?: () => void;
 };
 export let runTestHooks: RunTestHooks = {};
 export function setRunTestHooks(hooks: RunTestHooks): void {
