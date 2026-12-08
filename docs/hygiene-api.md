@@ -95,7 +95,7 @@ Response (`200`, also when the photo fails):
 - **`travel_day_until`** (since 2026-12-03, only while a travel day covers now) is when the travel day ends (ISO). A travel day follows a zone change of 3 h or more (at most one a week): this morning's photos armed inside it don't lock, but still take their photo. They are listed in `due_today` with `travel day: doesn't lock` in the label.
 - **`open_debts`** lists BYPASS uses (and, since 2026-11-05, moves not kept by midnight, or by 04:00 for last night's overdue photos) that the model has not ruled on yet, or penances that are still unpaid: `{ id, at, skipped[], status: "open" | "penance", penance?: { description, setAt }, source: "bypass" | "move" }`. A penance photo is sent as kind `penance` (oldest first) or in a chat.
 - **DELAY and BYPASS** are typed as chat messages, not sent through this API. Status reports their counters. The one exception is the app shield's emergency button, below.
-- **`moves`** (since 2026-11-05) lists today's MOVE/LATER moves, oldest first: `{ slot, from, to, by, at, deadline? }` (`deadline`, since 2026-11-26, is when an overdue night move must be kept by, 04:00 the morning after; without it, midnight), photo requirements and gym plans (`slot` `gym/<plan id>`; a gym plan's moves by an agent count too). A moved requirement leaves `outstanding` until its new time and shows in `due_today` with `: moved to HH:MM` in its label. Each item moves at most `max_moves_per_day` times a day; count an item's entries here to show how many are left. Moves are made with `POST /move` or typed in a chat.
+- **`moves`** (since 2026-11-05) lists today's MOVE/LATER moves, oldest first: `{ slot, from, to, by, at, deadline? }` (`deadline`, since 2026-11-26, is when an overdue night move must be kept by, 04:00 the morning after; without it, midnight), photo requirements and gym plans (`slot` `gym/<plan id>`; a gym plan's moves by an agent count too). A moved requirement leaves `outstanding` until its new time and shows in `due_today` with `: moved to HH:MM` in its label. Each item moves at most `max_moves_per_day` times a day, whoever moved it; count an item's entries here to show how many are left. Moves are made with `POST /move` (`by` `cairn:<device name>`), typed in a chat (`chat:<thread>`), or by Bubble's `hygiene_move` (`chat:<engine>`, since 2026-12-08; see `POST /move`).
 
 ## POST /bypass
 
@@ -125,6 +125,14 @@ Cairn's Hygiene "Move" button: the chat's `MOVE`/`LATER` reply (README, MOVE / L
 - **A move is a promise.** If the day ends with the moved photo still missing (04:00 for last night's overdue photos, which then leave `outstanding`), and no BYPASS of the moved lock already charged it, the gate charges an open debt (`source: "move"`) on the next status read or gated turn, which the model rules on like a BYPASS.
 - **Response 200:** `{ ok: true, message, moved: [{ slot, from, to, by, at }], plan?: <gym plan>, gate: <same shape as GET /status> }`. `message` is a line to show as it is. `by` is `cairn:<device name>`. A gym move returns `moved: []` and the moved `plan`.
 - **400** `{error}`: bad input, or the move was refused (another day, a time already past, a third move, nothing movable). The error says why; show it as it is. **401/403** for auth, **503** while the gate is disabled.
+
+Agent devices can't call this route. Bubble makes the same move with its `gym` MCP tool `hygiene_move {item, to, reason}` (2026-12-08), through the local route `POST /hygiene/move` `{item, to, reason, by}`. The body is read the same way (`parseMoveBody`) and the move code is the same, so the time rules, limits, errors and move debt are the same. The tool and the route add three rules:
+
+- Only Bubble's engine passes ("Who is Bubble" below). Any other caller gets `403`, or `503` when Today's database can't be read.
+- A reason is required. It is logged to `hygiene-mcp.jsonl` and the journal, not stored on the move.
+- The gate must be clear: nothing locks now. While a photo locks, `409` says that photo is Alex's to move. Under an open BYPASS, `409` says the BYPASS is Alex's. Nothing changes in either case. `503` while the gate is disabled.
+
+The move records `by: "chat:<Bubble's engine>"`, and it uses the same per-item counter as Alex's moves.
 
 ## Phone wake (proxy to Cairn relay)
 
@@ -268,6 +276,8 @@ judgement, never from a keyword Alex types to the gate.
   call's `_meta.threadId` (Codex stamps it), else `<GYM_BY> (unattributed)`. These
   tools reach only `GET /hygiene/status` and `POST /hygiene/skip|unskip`; every call
   is logged to `$PROXY_STATE_DIR/hygiene-mcp.jsonl`.
+  The same server also has Bubble's `hygiene_move {item, to, reason}` (Dec 8; see
+  `POST /move`). It reaches only `POST /hygiene/move`.
 - `/hygiene/status` and `/hygiene/api/v1/status` include `skips`: entries from
   yesterday on with `target`, `day`, `item` (`gym/<id>` for plans), `at`, `by`,
   `reason` and optional `debtId`. Gym plans in `/hygiene/gym` show `skipped`.
@@ -371,7 +381,7 @@ missing stamp. When Today's database can't be read the call is refused and says
 so (`503` at the route). Bubble runs on Forge; on another machine no engine
 resolves to Bubble, so these tools refuse there. This covers the bedtime
 decisions, `screen_time_change_approve|deny`, `screen_time_set`,
-`screen_time_passcode_reset` and `screen_time_pause`.
+`screen_time_passcode_reset`, `screen_time_pause` and `hygiene_move`.
 
 Approval opens 15 minutes from the decision and records an open bypass debt with
 item label `bedtime`, plus the decision's reason and caller. Denial opens nothing.
