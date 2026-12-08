@@ -180,6 +180,15 @@ export async function acquirePermitLock(statePath: string, timeoutMs = PERMIT_LO
 }
 
 let markerSeq = 0;
+/**
+ * When this process's current hold epoch began (r3 Dirac L8). A marker it sets again after the
+ * permit route removed it as dead keeps this start, so the 600 s cap can never reset into a
+ * hold that never ends. Cleared when the process's queue empties (`endEpoch`).
+ */
+let epochSince: number | null = null;
+export const endEpoch = (): void => {
+  epochSince = null;
+};
 
 /**
  * Under the permit lock: make sure a live marker exists, ours unless another process's is
@@ -192,6 +201,6 @@ export function ensureMarker(file: PermitFile, mono = monoMs()): boolean {
     file.hold!.holderIdle = false;
     return true;
   }
-  file.hold = { ...self, id: `${self.pid}-${mono}-${++markerSeq}`, sinceMono: mono, heartbeatMono: mono, phase: "holding", holderIdle: false };
+  file.hold = { ...self, id: `${self.pid}-${mono}-${++markerSeq}`, sinceMono: (epochSince ??= mono), heartbeatMono: mono, phase: "holding", holderIdle: false };
   return true;
 }
