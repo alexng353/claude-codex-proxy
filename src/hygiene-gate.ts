@@ -510,10 +510,12 @@ export async function permitRequest(body: PermitBody): Promise<PermitAnswer> {
   await acquirePermitLock(path); // Q4
   try {
     // Every decision is made at the time the lock is held, never before the wait for it (r1
-    // Parfit H2): the grant's window starts now, so the checks must look from now too.
+    // Parfit H2). The grant's boot-clock origin is sampled first, before the wall time and
+    // before any read (m3 H2): the permit then closes no later than `now + PERMIT_MS`, the
+    // window the checks below prove, however long the reads take; a slow read only shortens it.
+    const mono = monoMs();
     const now = deps.now();
     const file = readPermits(path);
-    const mono = monoMs();
     const pruned = prune(file, mono);
     // Q5: no grant while a save holds back (§4.6 step 1).
     if (markerLive(file.hold, mono)) {
@@ -550,6 +552,11 @@ export async function permitRequest(body: PermitBody): Promise<PermitAnswer> {
       if (record) withheld[sha] = imageMarker(record, state);
     }
     // Q10.
+    // The reads took the whole window: the decision is stale, and a permit would land closed.
+    if (monoMs() - mono >= PERMIT_MS) {
+      if (pruned) writePermits(path, file);
+      return { ok: false, reason: "busy", retryAtMs: deps.now() + 1_000 };
+    }
     const permit = grantPermit(file, { kind: body.kind, ...(body.thread ? { thread: body.thread } : {}), shas: [...body.shas], members: body.members.map((m) => m.evalId) }, mono);
     writePermits(path, file);
     return { ok: true, permit: permit.id, withheld, gate };
@@ -582,9 +589,10 @@ export async function permitProbe(): Promise<{ busy: boolean; gate: GateView }> 
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   await acquirePermitLock(path);
   try {
-    const now = deps.now(); // as the permit: the time the lock is held
     const busy = markerLive(readPermits(path).hold);
-    return { busy, gate: gateView(readStateUncached(), now) };
+    const state = readStateUncached();
+    // Read after the reads (m3 H2): the view is of the state as read, at the latest time.
+    return { busy, gate: gateView(state, deps.now()) };
   } finally {
     releasePermitLock(path);
   }
