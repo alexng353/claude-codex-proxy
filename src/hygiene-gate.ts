@@ -983,17 +983,31 @@ async function checkImageRecorded(
   sentAt?: number,
   contextual = false,
 ): Promise<ImageOutcome> {
+  // Read before this photo can fill anything. Under a gym lock the photo was likely sent for the
+  // gym; when nothing else is locked (Dec 8 13:42, BYPASS #83), the hygiene verdict on it is not
+  // the answer and is not shown or reported.
+  const due = only || bypassActive(state, now) ? [] : outstanding(state, now);
+  const gymLocked = due.some((r) => r.kind === "gym");
+  const gymOnlyLock = gymLocked && due.every((r) => r.kind === "gym");
+  const kinds = gymOnlyLock ? wantedKinds(state, now) : [];
   // A gym photo also goes through the hygiene check: a shower photo at the gym is still a shower photo.
-  const gym = only ? null : await gymPhoto(state, url, now);
+  const gym = only ? null : await gymPhoto(state, url, now, gymLocked);
+  // A refusal nobody needs to read: "no hygiene proof visible" on a photo taken at the gym, or,
+  // under a gym-only lock, any classifier refusal (nothing, a kind not due, not clear enough).
+  const quiet = (r: ImageRecord | undefined) =>
+    r?.verdict === "rejected" &&
+    (gym?.atGym
+      ? r.kind === "none"
+      : gymOnlyLock &&
+        (!r.kind || r.kind === "none" || !kinds.includes(r.kind as ProofKind) || !((r.confidence ?? 0) >= MIN_CONFIDENCE)));
   const before = state.images.length;
   const outcome = await whileChecking(statePath(), () => checkImage(state, url, source, now, only, sentAt, contextual));
   // Only a record this call added is news; a retried message returns its first verdict silently.
   const added = state.images.length > before ? state.images.at(-1) : undefined;
-  // "No hygiene proof visible" on a gym photo is not shown in the chat either.
-  const event = added && !(gym && added.verdict === "rejected" && added.kind === "none") ? noticeEvent(added, outcome.line, state, only) : null;
+  const event = added && !quiet(added) ? noticeEvent(added, outcome.line, state, only) : null;
   if (event) pendingNotices.set(state, [...(pendingNotices.get(state) ?? []), event]);
   const result = outcome.record || state.images.length === before ? outcome : { ...outcome, record: state.images.at(-1) };
-  if (!gym) return result;
+  if (!gym) return quiet(result.record) && !result.retry ? { ...result, line: null } : result;
   let record = result.record;
   // Nothing hygiene-related was due (no record, no line, no retry): keep a gymOnly record as
   // the photo's trace. It never proved hygiene, so it is left out of the copy checks; an exact
@@ -1011,8 +1025,7 @@ async function checkImageRecorded(
     };
     state.images.push(record);
   }
-  // "No hygiene proof visible" is noise when the photo was meant for the gym.
-  const hygieneLine = record?.verdict === "rejected" && record.kind === "none" ? null : result.line;
+  const hygieneLine = quiet(record) && !result.retry ? null : result.line;
   return {
     line: hygieneLine ? `${gym.line}\n${hygieneLine}` : gym.line,
     ...(record ? { record } : {}),
@@ -1027,23 +1040,31 @@ async function checkImageRecorded(
  * location fails). Needs a fresh camera time and GPS inside the gym radius;
  * it is stored as a Start check-in with its dhash, distance only. A replay or
  * a near copy of an earlier gym photo or hygiene proof earns nothing, whatever
- * the hygiene verdict was. Null when the photo isn't a gym photo.
+ * the hygiene verdict was. Null when the photo isn't a gym photo, except under
+ * a gym lock (`locked`): then a photo without the evidence gets a line saying
+ * why it didn't count (`atGym` false), so the hygiene verdict isn't the only answer.
  */
 async function gymPhoto(
   state: GateState,
   url: string,
   now: number,
-): Promise<{ line: string; recorded: boolean; hash: string; dhash: string | null } | null> {
+  locked = false,
+): Promise<{ line: string; recorded: boolean; atGym: boolean; hash: string; dhash: string | null } | null> {
   if (!state.gym || !gymPhotoWanted(state.gym, now)) return null;
   const decoded = decodeDataUrl(url);
   if (!decoded) return null;
+  const notCounted = (why: string) =>
+    locked ? { line: `💪 not counted for the gym: ${why}.`, recorded: false, atGym: false, hash: sha256(decoded.bytes), dhash: null } : null;
   const taken = await deps.captureTime(decoded.bytes);
-  if (taken === null || now - taken > EXIF_MAX_AGE_MS || taken - now > EXIF_FUTURE_SLACK_MS) return null;
   const fix = await deps.gpsFix(decoded.bytes);
-  if (!fix) return null;
+  if (taken === null)
+    return notCounted(fix ? "this photo has no camera time" : "this photo has no camera time or location (photos sent in a chat lose them)");
+  if (now - taken > EXIF_MAX_AGE_MS) return notCounted(`it was taken ${Math.round((now - taken) / 60_000)} min before sending (limit ${EXIF_MAX_AGE_MS / 60_000})`);
+  if (taken - now > EXIF_FUTURE_SLACK_MS) return notCounted("its camera time is in the future");
+  if (!fix) return notCounted("this photo has no location");
   const s = gymSettings(state.gym);
   const distance = distanceM(fix, s.gym);
-  if (!(distance <= s.gym.radiusM)) return null;
+  if (!(distance <= s.gym.radiusM)) return notCounted(`it was taken ${Math.round(distance)} m from ${s.gym.name} (limit ${s.gym.radiusM} m)`);
   const hash = sha256(decoded.bytes);
   const dhash = await deps.dhash(decoded.bytes);
   const near = (a: string, b: string) => hammingDistance(a, b) <= NEAR_DUPLICATE_BITS;
@@ -1068,7 +1089,7 @@ async function gymPhoto(
       : outcome === "replay"
         ? "💪 this gym photo was already counted."
         : "💪 not counted for the gym: it is a copy of an earlier photo.";
-  return { line, recorded: outcome === "recorded", hash, dhash };
+  return { line, recorded: outcome === "recorded", atGym: true, hash, dhash };
 }
 
 /**
