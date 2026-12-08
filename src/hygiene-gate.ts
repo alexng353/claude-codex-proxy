@@ -2694,7 +2694,8 @@ export async function handleHygieneRoute(request: Request, url: URL): Promise<Re
     if (!reason) return Response.json({ error: "a reason is required" }, { status: 400 });
     const parsed = parseMoveBody(body);
     if ("error" in parsed) return Response.json({ error: parsed.error }, { status: 400 });
-    const by = (body.by as string).slice(0, 80);
+    // bubbleRefusal passed, so this is `chat:` and an engine Codex stamps (at most 80 characters).
+    const by = body.by as string;
     const result = await moveRequest(parsed.cmd, by, { onlyWhenClear: true });
     console.error(`hygiene-gate: move ${JSON.stringify(body.item ?? "all").slice(0, 60)} to ${JSON.stringify(body.to).slice(0, 60)} by ${by}: ${result.ok ? "moved" : `refused (${result.error.slice(0, 120)})`}; ${reason.slice(0, 120)}`);
     if (!result.ok) return Response.json({ error: result.error }, { status: result.statusCode ?? 400 });
