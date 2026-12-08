@@ -1378,7 +1378,7 @@ setFenceResolver((ref, state: Raw) => {
     case "ask":
       return !!(state.asks as Raw[] | undefined)?.find((a) => a.id === ref.askId)?.deliveries?.some((d: Raw) => d.generation === ref.generation);
   }
-});
+}, () => outsideRun(() => coveredKeys(loadState())));
 
 /**
  * The kill switch pauses the gate's other wakes, never the record of what Cairn's Screen Time

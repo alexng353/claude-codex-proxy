@@ -839,7 +839,7 @@ describe("dhg3 X-7 / T-13: an ASK save that fails at its staged commit", () => {
     });
   }
   afterEach(() => setRunTestHooks({}));
-  const REFUSAL = { action: "respond", text: "Item ask could not be confirmed. Use ASK STATUS before retrying. Still locked.", restrictedAsk: true };
+  const REFUSAL = { action: "respond" as const, text: "Item ask could not be confirmed. Use ASK STATUS before retrying. Still locked.", restrictedAsk: true };
 
   for (const [route, origin] of [["Codex gateRequest", {}], ["native prepare's gateRequest", { deferOutageDelivery: true }]] as const)
     test(`${route}: the restricted refusal, never the outage forward; no ask wake becomes sendable`, async () => {

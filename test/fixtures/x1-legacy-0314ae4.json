@@ -319,7 +319,7 @@
      "reason": "brushing",
      "confidence": 0.95,
      "slot": "2026-10-08/morning-teeth",
-     "file": {}
+     "file": "/dev/null"
     }
    ],
    "filled": {
@@ -469,7 +469,7 @@
      "reason": "brushing",
      "confidence": 0.95,
      "slot": "2026-10-08/morning-teeth",
-     "file": {}
+     "file": "/dev/null"
     }
    ],
    "filled": {
@@ -924,7 +924,7 @@
      "reason": "brushing",
      "confidence": 0.95,
      "slot": "2026-10-08/morning-teeth",
-     "file": {}
+     "file": "/dev/null"
     }
    ],
    "filled": {
@@ -1080,7 +1080,7 @@
      "reason": "brushing",
      "confidence": 0.95,
      "slot": "2026-10-08/morning-teeth",
-     "file": {}
+     "file": "/dev/null"
     }
    ],
    "filled": {
@@ -1485,7 +1485,7 @@
      "reason": "brushing",
      "confidence": 0.95,
      "slot": "2026-10-08/morning-teeth",
-     "file": {}
+     "file": "/dev/null"
     }
    ],
    "filled": {
@@ -1642,7 +1642,7 @@
      "reason": "brushing",
      "confidence": 0.95,
      "slot": "2026-10-08/morning-teeth",
-     "file": {}
+     "file": "/dev/null"
     }
    ],
    "filled": {
@@ -2045,7 +2045,7 @@
      "reason": "brushing",
      "confidence": 0.95,
      "slot": "2026-10-08/morning-teeth",
-     "file": {}
+     "file": "/dev/null"
     }
    ],
    "filled": {
@@ -2201,7 +2201,7 @@
      "reason": "brushing",
      "confidence": 0.95,
      "slot": "2026-10-08/morning-teeth",
-     "file": {}
+     "file": "/dev/null"
     }
    ],
    "filled": {
@@ -2603,7 +2603,7 @@
      "reason": "brushing",
      "confidence": 0.95,
      "slot": "2026-10-08/morning-teeth",
-     "file": {}
+     "file": "/dev/null"
     }
    ],
    "filled": {
@@ -2753,7 +2753,7 @@
      "reason": "brushing",
      "confidence": 0.95,
      "slot": "2026-10-08/morning-teeth",
-     "file": {}
+     "file": "/dev/null"
     }
    ],
    "filled": {

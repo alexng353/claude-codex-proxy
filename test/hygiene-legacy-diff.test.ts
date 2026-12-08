@@ -154,7 +154,7 @@ test("X-1: decisions, saved state, the held store and the wakes sent match the l
     dhash: async () => null,
     captureTime: async () => null,
     stripGps: async (image) => image,
-    archive: async () => "/dev/null",
+    archive: () => "/dev/null",
   });
   const outputs: Record<string, unknown> = {};
   let n = 0;
