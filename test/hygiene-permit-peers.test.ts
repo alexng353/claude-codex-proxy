@@ -29,6 +29,8 @@ let directory = "";
 let run = 0;
 let clock = at("04:30");
 const saved: Record<string, string | undefined> = {};
+/** Every peer this file started; killed after each test, so a failed row leaves none behind. */
+const children: Array<ReturnType<typeof Bun.spawn>> = [];
 const statePath = () => process.env.HYGIENE_GATE_STATE!;
 const disk = (): GateState & Record<string, any> => JSON.parse(readFileSync(statePath(), "utf8"));
 const permitFile = (): PermitFile => JSON.parse(readFileSync(permitsPath(statePath()), "utf8"));
@@ -54,9 +56,10 @@ function peer(extra: Record<string, string>) {
   const resume = join(dirname(statePath()), `${tag}.resume`);
   const child = Bun.spawn([process.execPath, PEER, "saves"], {
     env: { ...process.env, PEER_CLOCK_MS: String(clock), PEER_READY: ready, PEER_RESUME: resume, ...extra },
-    stdout: "inherit",
-    stderr: "inherit",
+    stdout: "ignore",
+    stderr: "ignore",
   });
+  children.push(child);
   return {
     child,
     paused: (k: number) => until(() => existsSync(`${ready}.${k}`), 10_000, `peer save ${k}`),
@@ -93,7 +96,11 @@ beforeEach(() => {
   writeFileSync(statePath(), JSON.stringify({ version: 1, startsAt: iso(at("05:00")), images: [], filled: {}, bypass: { count: 0, until: null, history: [] }, debts: [], notes: [], extraGatedTriggers: [] }));
   resetGateCache();
 });
-afterEach(() => {
+afterEach(async () => {
+  for (const child of children.splice(0)) {
+    child.kill("SIGKILL");
+    await child.exited;
+  }
   setGateDeps({});
   resetGateCache();
 });
