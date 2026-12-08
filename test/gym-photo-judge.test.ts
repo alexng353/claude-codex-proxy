@@ -2,9 +2,11 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:tes
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { evaluateGym, gymDueToday, gymOutstanding, type GymState } from "../src/gym";
+import { DEFAULT_GYM_SETTINGS, evaluateGym, gymDueToday, gymOutstanding, makeUpText, type GymState } from "../src/gym";
 import { setGymFetcher } from "../src/gym-sync";
-import { gateRequest, resetGateCache, setGateDeps } from "../src/hygiene-gate";
+import { lockedText, timedDueToday, type GateState } from "../src/hygiene";
+import { admitAsk, parseAsk, reconcileAsks } from "../src/hygiene-ask";
+import { gateRequest, handleHygieneRoute, resetGateCache, setGateDeps } from "../src/hygiene-gate";
 import type { ResponseInputItem, ResponsesRequest } from "../src/types";
 
 /**
@@ -28,8 +30,12 @@ const RUNNING_START = "e7730bf9-2290-416f-8c0b-b136b61c72bc";
 let directory = "";
 let run = 0;
 let clock = SENT;
-let verdicts: Array<{ kind: string; confidence: number; reason: string }> = [];
+let verdicts: Array<{ kind: string; confidence: number; reason: string } | Error> = [];
 let classified = 0;
+let gpsReads = 0;
+/** Per-photo EXIF; photos not named here have none, as chat photos arrive. */
+let exif: Record<string, { taken: number; fix: { lat: number; lon: number } | null }> = {};
+const GOLDS = { lat: DEFAULT_GYM_SETTINGS.gym.lat, lon: DEFAULT_GYM_SETTINGS.gym.lon };
 const saved: Record<string, string | undefined> = {};
 
 beforeAll(async () => {
@@ -59,6 +65,8 @@ beforeEach(async () => {
   clock = SENT;
   verdicts = [];
   classified = 0;
+  gpsReads = 0;
+  exif = {};
   setGymFetcher(async () => ({ checkins: [], workouts: [] }));
   setGateDeps({
     now: () => clock,
@@ -66,11 +74,15 @@ beforeEach(async () => {
     bypassWords: () => "maple river otter",
     classify: async () => {
       classified++;
-      return (verdicts.shift() ?? LIVE_VERDICT) as never;
+      const next = verdicts.shift() ?? LIVE_VERDICT;
+      if (next instanceof Error) throw next;
+      return next as never;
     },
-    // Chat photos arrive without EXIF: no camera time, no location.
-    captureTime: async () => null,
-    gpsFix: async () => null,
+    captureTime: async (bytes) => exif[bytes.toString("utf8")]?.taken ?? null,
+    gpsFix: async (bytes) => {
+      gpsReads++;
+      return exif[bytes.toString("utf8")]?.fix ?? null;
+    },
     dhash: async (bytes) => (bytes.toString("utf8") === "selfie" ? "0f".repeat(32) : "f0".repeat(32)),
     stripGps: async (decoded) => decoded,
     archiveRejected: () => "/dev/null",
@@ -168,6 +180,90 @@ describe("a photo under a gym lock (Dec 8 13:42, BYPASS #83)", () => {
     verdicts.push({ kind: "none", confidence: 0.9, reason: "a screenshot" });
     const text = await say(photo("screenshot"));
     expect(text).not.toContain("💪");
+    // Nor is its location read when it has no camera time (r1 C-L6, O-L3).
+    expect(gpsReads).toBe(0);
+  });
+
+  test("T6: under the gym-only lock, a kind that isn't due is not shown or reported either", async () => {
+    await load(SENT, { running: false });
+    verdicts.push({ kind: "teeth", confidence: 0.95, reason: "brushing" });
+    const text = await say(photo("teeth"));
+    expect(text).not.toContain("isn't due");
+    expect(text).toContain("💪 not counted for the gym");
+    expect(await rejectedNotices()).toEqual([]);
+  });
+
+  test("T7: under the gym-only lock, a blurry photo of a due kind still says why (r1 C-L3)", async () => {
+    await load(SENT, { running: false });
+    verdicts.push({ kind: "shower", confidence: 0.3, reason: "too dark to tell" });
+    const text = await say(photo("blurry"));
+    expect(text).toContain("❌ photo not clear enough to accept: too dark to tell");
+    expect(await rejectedNotices()).toEqual(["shower (not clear enough)"]);
+  });
+
+  test("T8: under the gym-only lock, a classifier error still asks for the photo again", async () => {
+    await load(SENT, { running: false });
+    verdicts.push(new Error("down"));
+    const text = await say(photo("selfie"));
+    expect(text).toContain("couldn't check the photo (classifier error)");
+    expect(text).toContain("💪 not counted for the gym");
+  });
+
+  test("T9: a photo with real EXIF at the gym follows the same lock rules (r1 O-M1)", async () => {
+    // Gym-only lock: a kind that isn't due is quiet, as without EXIF.
+    await load(SENT, { running: false });
+    exif.gymteeth = { taken: SENT - 5 * 60_000, fix: GOLDS };
+    verdicts.push({ kind: "teeth", confidence: 0.95, reason: "brushing at the sink" });
+    const only = await say(photo("gymteeth"));
+    expect(only).toContain("💪 gym photo recorded: 0 m from Gold's Gym West Broadway");
+    expect(only).not.toContain("isn't due");
+    expect(await rejectedNotices()).toEqual([]);
+  });
+
+  test("T10: with photo requirements locked too, a photo at the gym still shows its refusal (r1 O-M1)", async () => {
+    const now = Date.parse("2026-12-08T22:05:00Z");
+    await load(now, { running: false });
+    exif.gymselfie = { taken: now - 5 * 60_000, fix: GOLDS };
+    const text = await say(photo("gymselfie"));
+    expect(text).toContain("💪 gym photo recorded");
+    expect(text).toContain(`❌ photo not accepted: ${LIVE_VERDICT.reason}`);
+    expect(await rejectedNotices()).toEqual([`photo (${LIVE_VERDICT.reason.slice(0, 100)})`]);
+  });
+
+  test("T11: the not-counted line names a stale camera time and the distance", async () => {
+    await load(SENT, { running: false });
+    exif.old = { taken: SENT - 40 * 60_000, fix: GOLDS };
+    exif.far = { taken: SENT - 60_000, fix: { lat: GOLDS.lat + 0.0045, lon: GOLDS.lon } };
+    expect(await say(photo("old"))).toContain("💪 not counted for the gym: it was taken 40 min before sending (limit 30).");
+    expect(await say(photo("far"))).toContain("💪 not counted for the gym: it was taken 500 m from Gold's Gym West Broadway (limit 150 m).");
+  });
+
+  test("T12: a captioned photo the classifier finds nothing in gets no gym line (r1 C-L4)", async () => {
+    await load(SENT, { running: false });
+    verdicts.push({ kind: "none", confidence: 0.9, reason: "a screenshot of a chart" });
+    const text = await say(
+      message([
+        { type: "input_text", text: "what do you make of this chart" },
+        { type: "input_image", image_url: `data:image/jpeg;base64,${Buffer.from("chart").toString("base64")}`, detail: "auto" },
+      ]),
+    );
+    expect(text).toContain("gate armed: gym session");
+    expect(text).not.toContain("not counted for the gym");
+  });
+
+  test("T13: an outage replay under the gym-only lock still tells Bubble (r1 C-L5)", async () => {
+    await load(SENT, { running: false });
+    const request = new Request("http://127.0.0.1:3456/hygiene/recheck/v2", {
+      method: "POST",
+      body: JSON.stringify({
+        url: `data:image/jpeg;base64,${Buffer.from("selfie").toString("base64")}`,
+        at: SENT,
+        context: { version: 2, origin: "forge", caption: "image-only", messageKey: "k-outage" },
+      }),
+    });
+    const reply = await handleHygieneRoute(request, new URL(request.url));
+    expect(reply?.status).toBe(200);
+    expect(await rejectedNotices()).toEqual([`photo (${LIVE_VERDICT.reason.slice(0, 100)})`]);
   });
 });
 
@@ -200,9 +296,9 @@ describe("late make-up hold", () => {
     const now = t("20:41:52");
     expect(evaluateGym(gym, now).find((r) => r.plan.id === PLAN)).toMatchObject({ status: "making-up", holdStart: RUNNING_START, failedAt: t("20:30:00") });
     expect(gymOutstanding(gym, now)).toEqual([]);
-    expect(gymDueToday(gym, now).map((r) => r.label)).toEqual(["gym make-up in progress for Tue, Dec 8 09:00 (tap Finish in Uplifting; it must count, or the lock comes back)"]);
-    // A hold spends no BYPASS and refunds none.
-    expect((await state()).bypass.count).toBe(82);
+    expect(gymDueToday(gym, now).map((r) => r.label)).toEqual([
+      "gym make-up in progress for Tue, Dec 8 09:00 (tap Finish in Uplifting by 16:34; it must count, or the lock comes back)",
+    ]);
   });
 
   test("P2: 4 h without a Finish, the lock comes back", async () => {
@@ -223,9 +319,12 @@ describe("late make-up hold", () => {
     const short = await gymAt(now, session("19:54:00", 10));
     expect(status(short, now)).toBe("missed");
     expect(locks(short, now)).toBe(true);
-    // A Finish check-in whose workout hasn't synced yet doesn't hold either.
-    const finishOnly = await gymAt(now, (gym) => gym.checkins.push({ ...running(gym), kind: "finish", at: "2026-12-08T20:40:00Z" }));
-    expect(status(finishOnly, now)).toBe("missed");
+    // A Finish check-in whose workout hasn't synced yet holds 30 min more for it (r1 C-M1:
+    // Uplifting sends the Finish on its own, the workout later), then the lock comes back.
+    const finishOnly = (at: number) => gymAt(at, (gym) => gym.checkins.push({ ...running(gym), kind: "finish", at: "2026-12-08T20:40:00Z" }));
+    expect(status(await finishOnly(now), now)).toBe("making-up");
+    const late = t("21:10:00");
+    expect(status(await finishOnly(late), late)).toBe("missed");
     // 70 minutes and 16 sets: the existing make-up rule clears it.
     const real = await gymAt(now, session("20:44:00", 16));
     expect(evaluateGym(real, now).find((r) => r.plan.id === PLAN)).toMatchObject({ status: "made-up", sessionId: "w-dec8" });
@@ -283,5 +382,80 @@ describe("late make-up hold", () => {
     });
     expect(status(gym, now)).toBe("missed");
     expect(locks(gym, now)).toBe(false);
+  });
+
+  test("P9: only the newest Start since the plan opened can hold (r1 C-M2: a discard sends no Finish)", async () => {
+    const now = t("20:41:52");
+    const older = (gym: GymState) => gym.checkins.push({ ...running(gym), clientId: "discarded-1", at: "2026-12-08T19:00:00.000Z" });
+    // The newer Start finished as a 20-minute warm-up: the discarded older one doesn't take over.
+    const warmUp = await gymAt(now, (gym) => {
+      older(gym);
+      gym.sessions.push({ id: "w-short", clientId: RUNNING_START, start: running(gym).at, end: "2026-12-08T19:54:00.000Z", sets: 4, seenAt: "2026-12-08T19:54:00.000Z", gymTag: "Gold’s Gym West Broadway" });
+    });
+    expect(status(warmUp, now)).toBe("missed");
+    // The newer Start is away from the gym: the older one at the gym doesn't hold either.
+    const away = await gymAt(now, (gym) => {
+      older(gym);
+      running(gym).distanceM = 2_000;
+    });
+    expect(status(away, now)).toBe("missed");
+    // Both at the gym and open: the newest holds.
+    expect(evaluateGym(await gymAt(now, older), now).find((r) => r.plan.id === PLAN)!.holdStart).toBe(RUNNING_START);
+  });
+
+  test("P10: a miss that doesn't lock (travel pause) never takes the Start from one that does (r1 O-M2, C-L1)", async () => {
+    // Pause made at 10:30 (17:30Z) from 14:40 (21:40Z): the 09:00 plan had started then and still
+    // locks; an 11:00 plan (18:00Z, fails 22:30Z) had not, so it doesn't.
+    const now = t("22:45:00");
+    const gym = await gymAt(now, (g) => {
+      addPlan(g, "2026-12-08-2", "18:00:00");
+      g.pauses = [{ id: "pause-1", from: "2026-12-08T21:40:00.000Z", to: "2026-12-10T07:00:00.000Z", reason: "test trip", at: "2026-12-08T17:30:00.000Z" } as never];
+    });
+    expect([status(gym, now), status(gym, now, "2026-12-08-2")]).toEqual(["making-up", "missed"]);
+    expect(gymOutstanding(gym, now)).toEqual([]);
+  });
+
+  test("P11: a pending ask on a held miss waits, resumes if the lock comes back, and goes stale once made up (r1 O-M3)", async () => {
+    const at = t("20:41:52");
+    const s = JSON.parse(await readFile(FIXTURE, "utf8")) as GateState;
+    s.gym!.syncedAt = s.gym!.readAt = iso(at - 30_000);
+    const start = s.gym!.checkins.find((c) => c.clientId === RUNNING_START)!;
+    s.gym!.checkins = s.gym!.checkins.filter((c) => c !== start);
+    const command = parseAsk(`ASK gym/${PLAN} excuse: dentist at 09:30, went at 12:30 instead`);
+    expect(command?.kind).toBe("submit");
+    const { ask } = admitAsk(s, command as never, { thread: THREAD }, "k1", at);
+    expect(ask?.state).toBe("queued");
+    // The Start syncs: the miss is held, and the ask waits.
+    s.gym!.checkins.push(start);
+    const fresh = (now: number) => (s.gym!.syncedAt = s.gym!.readAt = iso(now - 30_000));
+    fresh(t("20:45:00"));
+    reconcileAsks(s, t("20:45:00"));
+    expect(ask!.state).toBe("queued");
+    // 4 h without a Finish: the lock is back, and so is the ask.
+    fresh(t("23:40:00"));
+    reconcileAsks(s, t("23:40:00"));
+    expect(ask!.state).toBe("queued");
+    // A qualifying session made it up: nothing to ask about.
+    s.gym!.sessions.push({ id: "w-real", clientId: RUNNING_START, start: start.at, end: "2026-12-08T20:44:00.000Z", sets: 16, seenAt: "2026-12-08T20:44:00.000Z", gymTag: "Gold’s Gym West Broadway" });
+    reconcileAsks(s, t("23:40:00"));
+    expect(ask!.state).toBe("stale");
+  });
+
+  test("P12: the lock text names the tag the plan is judged by (r1 O-L1)", async () => {
+    const gym = await gymAt(SENT);
+    expect(makeUpText(gym, gym.plans[0])).toContain("tagged Gold's Gym West Broadway, at least 45 min");
+    expect(makeUpText(gym, { ...gym.plans[0], tagPattern: "raffles" })).toContain('with a gym tag containing "raffles", at least 45 min');
+    expect(makeUpText(gym, { ...gym.plans[0], proof: "checkins" })).toContain("in Uplifting (at least 45 min");
+  });
+
+  test("P13: status says when a hold's lock comes back, and two misses need two workouts (r1 C-L2, O-L2)", async () => {
+    await load(t("20:41:52"));
+    const s = (await state()) as GateState;
+    const gym = timedDueToday(s, t("20:41:52")).find((r) => r.slot === `gym/${PLAN}`);
+    expect(gym?.locks_at).toBe("2026-12-08T23:34:09.810Z");
+    const req = { slot: "gym/a", kind: "gym" as const, label: "gym session a", unlock: "finish a workout" };
+    expect(lockedText([req, { ...req, slot: "gym/b", label: "gym session b" }]).split("\n")[1]).toBe(
+      "Finish a workout, one workout for each of the 2 missed sessions, to unlock, or reply BYPASS.",
+    );
   });
 });

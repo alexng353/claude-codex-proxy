@@ -37,7 +37,7 @@ import type { ScreenTimePause } from "./hygiene-pause";
 import type { FixRef, FixStatus } from "./hygiene-fix";
 import { createHash } from "node:crypto";
 import type { BypassPhraseState } from "./bypass-phrase";
-import { evaluateGym, gymDueToday, gymOutstanding, missLocks, skipPlan, unskipPlan, type GymState, type PlanResult } from "./gym";
+import { LOCK_MAX_MS, evaluateGym, gymDueToday, gymOutstanding, missLocks, skipPlan, unskipPlan, type GymState, type PlanResult } from "./gym";
 import type { ResponseContentPart, ResponseInputItem, ResponsesRequest } from "./types";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -947,10 +947,17 @@ function requirementTiming(state: GateState, requirement: Requirement, now: numb
   const name = requirement.slot;
   if (requirement.kind === "gym") {
     const result = gymResults.find(r => `gym/${r.plan.id}` === name);
+    // A late make-up hold ends at holdUntil and the lock comes back then, unless the miss's 24 h ran out first.
+    const relock = result?.status === "making-up" && result.holdUntil! < (result.failedAt ?? result.deadline) + LOCK_MAX_MS ? result.holdUntil! : null;
     return {
       day: result ? localTime(Date.parse(result.plan.start)).day : null,
       moved_to: null,
-      locks_at: result?.status === "upcoming" && result.deadline > now ? new Date(result.deadline).toISOString() : null,
+      locks_at:
+        result?.status === "upcoming" && result.deadline > now
+          ? new Date(result.deadline).toISOString()
+          : relock !== null && relock > now
+            ? new Date(relock).toISOString()
+            : null,
       skip_after: null,
     };
   }
@@ -1912,11 +1919,17 @@ const EMOJI: Record<Requirement["kind"], string> = {
 /** `phrase`: this lock's three BYPASS words; the gate always passes them, and `now` for the LATER hint. */
 export function lockedText(requirements: Requirement[], results: string[] = [], phrase?: string, now?: number): string {
   const photos = requirements.some((r) => r.kind !== "gym");
-  const gym = requirements.find((r) => r.kind === "gym");
+  const gyms = requirements.filter((r) => r.kind === "gym");
+  const gym = gyms[0];
   const hint = laterHint(requirements, now);
   const unlock = [
     ...(photos ? ["send a fresh photo"] : []),
-    ...(gym ? [gym.unlock ?? "finish a workout at the gym in Uplifting (it counts once Uplifting syncs)"] : []),
+    ...(gym
+      ? [
+          (gym.unlock ?? "finish a workout at the gym in Uplifting (it counts once Uplifting syncs)") +
+            (gyms.length > 1 ? `, one workout for each of the ${gyms.length} missed sessions,` : ""),
+        ]
+      : []),
   ].join(" and ");
   return [
     ...results,

@@ -3,6 +3,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isSidePrompt, outstanding, slotLabel, turnMetadata, type GateState } from "./hygiene";
+import { evaluateGym } from "./gym";
 
 import { scrubText } from "./scrub.mjs";
 import type { ResponsesRequest } from "./types";
@@ -148,7 +149,10 @@ export function reconcileAsks(state: GateState, now: number): void {
     // DELAY pauses a still-required photo; MOVE changes its identity permanently.
     // Remove only DELAY for the requiredness check, retaining proof/skip/stop rules.
     const requiredState = state.delay?.until ? { ...state, delay: { ...state.delay, until: null } } : state;
-    if (askEligibility(requiredState, ask.slot, now) || ask.occurrence !== occurrence(state, ask.slot)) {
+    // A gym miss held off by its running make-up is not settled: the ask waits (askJobs sends
+    // nothing meanwhile), resumes if the lock comes back, and goes stale once it is made up.
+    const held = ask.slot.startsWith("gym/") && evaluateGym(state.gym, now).some((r) => `gym/${r.plan.id}` === ask.slot && r.status === "making-up");
+    if ((!held && askEligibility(requiredState, ask.slot, now)) || ask.occurrence !== occurrence(state, ask.slot)) {
       ask.state = "stale"; ask.outcome = "stale"; ask.decidedAt = iso(now); ask.receipt = `Ask ${ask.id} for ${ask.slot} is stale; occurrence changed or no longer eligible.`; continue;
     }
     const delivery = askDelivery(ask);
