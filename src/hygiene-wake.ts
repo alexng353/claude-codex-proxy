@@ -464,9 +464,10 @@ export function settleFences(statePath: string): void {
     } catch {}
   const decide = markerOnDisk;
   if (!(decide && peek.wakes.some(ended)) && !peek.held.some((h) => covered.has(coverKey(h)))) return;
-  settleAfterPeek?.();
+  settleTestHook?.("peek");
   update(path, (store) => {
     const disk = decide && store.wakes.some(ended) ? readStateBytes(statePath) : null;
+    settleTestHook?.("read");
     if (decide && disk) {
       for (const key of coveredKeys(disk as { notes?: Array<{ covers?: string[] }> })) covered.add(key);
       store.wakes = store.wakes.filter((w) => {
@@ -485,10 +486,13 @@ export function fencedWakeIds(statePath: string): Set<string> {
   return new Set(read(storePath(statePath)).wakes.filter((w) => w.fence).map((w) => w.id));
 }
 
-/** Tests only: runs after settle's unlocked reads, before it takes the store lock (a peer can be paused there). */
-let settleAfterPeek: (() => void) | null = null;
-export function setSettleTestHook(hook: (() => void) | null): void {
-  settleAfterPeek = hook;
+/**
+ * Tests only: called at "peek" (after settle's unlocked reads, before the store lock) and at
+ * "read" (under the store lock, right after the state bytes are read). A peer can pause there.
+ */
+let settleTestHook: ((at: "peek" | "read") => void) | null = null;
+export function setSettleTestHook(hook: ((at: "peek" | "read") => void) | null): void {
+  settleTestHook = hook;
 }
 
 // ---- Photo notices (Alex, 2026-11-05: "we really need to automatically have the gate send you that") ----

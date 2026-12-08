@@ -429,6 +429,7 @@ function writeStateFile(state: GateState): boolean {
     const temporary = `${path}.${process.pid}.tmp`;
     writeFileSync(temporary, text, { mode: 0o600 });
     renameSync(temporary, path);
+    runTestHooks.afterRename?.();
     const written = statSync(path);
     lastWritten.set(path, { text, ino: written.ino, mtimeMs: written.mtimeMs, size: written.size });
   }
