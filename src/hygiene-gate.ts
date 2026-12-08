@@ -177,7 +177,7 @@ import { parseStart } from "./gym-client";
 import {
   addNotice,
   applyRelease,
-  coveredKeys, coverKey,
+  coveredKeys, noteCovers,
   enqueueWake,
   fencedWakeIds,
   flushWakes as flushWakeQueue,
@@ -2253,7 +2253,7 @@ async function decideHumanTurn(
       debtId: `held:${now}`,
       text: heldNoteText(released.note, released.noteDropped),
       // Renamed with the note: these messages are released by it, whatever the store does.
-      covers: released.note.map(coverKey),
+      covers: noteCovers(released.note),
     });
     dirty = true;
   }

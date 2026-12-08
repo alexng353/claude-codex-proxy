@@ -224,7 +224,8 @@ describe("two proxy copies", () => {
     putStore([heldEntry(A, "k1", "first held in A"), heldEntry(A, "k2", "second held in A"), heldEntry(B, "k3", "held in B")]);
     const a = peer("turn", { PEER_THREAD: A, PEER_TEXT: "a new message in A" });
     await a.ready();
-    expect(disk().notes.some((n: { covers?: string[] }) => n.covers?.length === 2)).toBe(true);
+    // The note names its two holds (id-less here, so `@at` only) and its version mark.
+    expect(disk().notes.some((n: { covers?: string[] }) => n.covers?.length === 3 && n.covers.includes("#v2"))).toBe(true);
     expect(store().held).toHaveLength(3);
     a.child.kill("SIGKILL");
     await a.child.exited;
