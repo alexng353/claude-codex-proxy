@@ -1,7 +1,7 @@
 /**
  * dhg3 M2: the permit authority (design-r5 §3.2 Q1-Q10, §4.2, §4.3, §4.6).
- * Rows: P-1, P-9, P-10, P-12, P-13, P-15, P-21, P-22, K-6, W2, and the temporary `no_row`
- * rule (lane ruling 12:14 MST Dec 8: every member is `no_row` until M3's journal).
+ * Rows: P-1, P-9, P-10, P-12, P-13, P-15, P-21, P-22, K-6, W2, and the member check (§4.2,
+ * §16): M3's journal replaced M2's temporary rule (every member `no_row`).
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { dlopen, FFIType } from "bun:ffi";
@@ -104,10 +104,39 @@ describe("P-1: what a release permit checks", () => {
     expect(existsSync(permitsPath(statePath())) ? permitFile().permits : []).toHaveLength(0);
   });
 
-  test("temporary rule (until M3's journal): any member is `no_row`, clear or not", async () => {
-    expect(await release({ members: [{ evalId: "t1/d1/1" }] })).toMatchObject({ ok: false, reason: "no_row" });
-    expect(await release({ members: [{ evalId: "t1/d1/1", outageForward: true }] })).toMatchObject({ ok: false, reason: "no_row" });
-    expect(existsSync(permitsPath(statePath())) ? permitFile().permits : []).toHaveLength(0);
+  describe("members (§4.2, §16): each needs a non-void `forward` journal row", () => {
+    const DAY_MS = 86_400_000;
+    const row = (over: Record<string, unknown> = {}) => ({ thread: "t1", dispatch: "d1", generation: 1, machine: "forge", kind: "human", action: "forward", parts: [], firstAt: iso(clock - 60_000), ...over });
+    const withRows = (commands: Record<string, unknown>) => put({ ...baseState(), commands });
+
+    test("a forward row: granted, the member recorded", async () => {
+      withRows({ "t1/d1/1": row() });
+      const answer = await release({ members: [{ evalId: "t1/d1/1" }] });
+      expect(answer.ok).toBe(true);
+      expect(permitFile().permits[0]!.members).toEqual(["t1/d1/1"]);
+    });
+
+    test("no row, a `respond` row, a `void` row, a row past 7 days: `no_row`, nothing recorded", async () => {
+      withRows({
+        "t1/d1/2": row({ action: "respond", answer: "held" }),
+        "t1/d1/3": row({ void: true }),
+        "t1/d1/4": row({ firstAt: iso(clock - 7 * DAY_MS - 1) }),
+      });
+      for (const evalId of ["t1/d1/1", "t1/d1/2", "t1/d1/3", "t1/d1/4"]) expect(await release({ members: [{ evalId }] })).toMatchObject({ ok: false, reason: "no_row" });
+      expect(existsSync(permitsPath(statePath())) ? permitFile().permits : []).toHaveLength(0);
+    });
+
+    test("an `outageForward` member is `no_row` even with a row; one bad member refuses the whole prompt", async () => {
+      withRows({ "t1/d1/1": row(), "t1/d2/1": row({ dispatch: "d2" }) });
+      expect(await release({ members: [{ evalId: "t1/d1/1", outageForward: true }] })).toMatchObject({ ok: false, reason: "no_row" });
+      expect(await release({ members: [{ evalId: "t1/d1/1" }, { evalId: "t1/d9/1" }] })).toMatchObject({ ok: false, reason: "no_row" });
+      expect((await release({ members: [{ evalId: "t1/d1/1" }, { evalId: "t1/d2/1" }] })).ok).toBe(true);
+    });
+
+    test("the member check comes before `armed`: an armed gate with a missing row answers `no_row`", async () => {
+      clock = at("05:30");
+      expect(await release({ members: [{ evalId: "t1/d1/1" }] })).toMatchObject({ ok: false, reason: "no_row" });
+    });
   });
 
   test("a boundary inside G: refused `boundary`, retry 1 s after it; G away: granted", async () => {
