@@ -1,0 +1,116 @@
+/**
+ * Release permits and the hold marker (dhg3 design-r5 §4.3), the part a save needs.
+ *
+ * A permit lets one agy prompt reach agy's input while the gate authority vouched, at
+ * grant time, that it may: G = 20 s from its grant on the boot clock, whether or not it is
+ * ever committed. While one is open, a gate save that would make it wrong waits (staged
+ * by hygiene-gate.ts) until the permits it conflicts with have closed.
+ *
+ * The file and its lock live beside the state file, so both proxy copies of a handoff see
+ * them. Every section under the permit lock is synchronous (no await between lock and
+ * unlock). Lock order: the state lock, then this one.
+ *
+ * M1 ships the reader, the open test and the marker a waiting save sets; the routes that
+ * grant permits come with M2. Until then no permit exists and saves never wait.
+ */
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { tryLock, unlock } from "./filelock";
+import { monoMs, processLive, self, type ProcessId } from "./hygiene-run";
+
+export const PERMIT_MS = 20_000;
+/** A marker with no heartbeat for this long, or older than the cap, is dead (§4.3). */
+export const MARKER_STALE_MS = 15_000;
+export const MARKER_CAP_MS = 600_000;
+
+export type Permit = {
+  id: string;
+  kind: "release" | "lookup";
+  thread?: string;
+  /** Image hashes the prompt carries: a save that withholds one of them conflicts (W3). */
+  shas: string[];
+  members?: string[];
+  boot: string;
+  grantedAtMono: number;
+  grantedAtWall: number;
+  by: ProcessId;
+  closed?: boolean;
+};
+export type HoldMarker = ProcessId & { id: string; sinceMono: number; heartbeatMono: number; phase: "holding" | "draining"; holderIdle: boolean };
+export type PermitCopy = ProcessId & { sinceMono: number; heartbeatMono: number };
+export type PermitFile = { v: 2; permits: Permit[]; hold: HoldMarker | null; copies: PermitCopy[] };
+
+export const permitsPath = (statePath: string) => join(dirname(statePath), "hygiene-permits.json");
+export const permitLockPath = (statePath: string) => join(dirname(statePath), "hygiene-permits.lock");
+
+const empty = (): PermitFile => ({ v: 2, permits: [], hold: null, copies: [] });
+
+/**
+ * The permit file; empty when absent. An unreadable file reads as one permit that never
+ * closes would: it throws, so a save cannot rename past a permit it failed to read.
+ */
+export function readPermits(statePath: string): PermitFile {
+  const path = permitsPath(statePath);
+  if (!existsSync(path)) return empty();
+  const raw = JSON.parse(readFileSync(path, "utf8")) as Partial<PermitFile>;
+  if (!raw || raw.v !== 2) throw new Error(`unreadable permit file ${path}`);
+  return { v: 2, permits: raw.permits ?? [], hold: raw.hold ?? null, copies: raw.copies ?? [] };
+}
+
+export function writePermits(statePath: string, file: PermitFile): void {
+  const path = permitsPath(statePath);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const temporary = `${path}.${process.pid}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify(file)}\n`, { mode: 0o600 });
+  renameSync(temporary, path);
+}
+
+/**
+ * Milliseconds `permit` stays open from `mono` on this boot; 0 when closed. A permit from
+ * an earlier boot was granted at least the current uptime ago, so it is open only while the
+ * uptime is under G (E4).
+ */
+export function remainingMs(permit: Permit, mono = monoMs()): number {
+  if (permit.closed) return 0;
+  if (permit.boot !== self.boot) return Math.max(0, PERMIT_MS - mono);
+  return Math.max(0, permit.grantedAtMono + PERMIT_MS - mono);
+}
+
+export const openPermits = (file: PermitFile, mono = monoMs()) => file.permits.filter((p) => remainingMs(p, mono) > 0);
+
+export function markerLive(marker: HoldMarker | null, mono = monoMs()): marker is HoldMarker {
+  if (!marker || !processLive(marker)) return false;
+  return mono - marker.heartbeatMono < MARKER_STALE_MS && mono - marker.sinceMono < MARKER_CAP_MS;
+}
+
+export const ownMarker = (marker: HoldMarker | null) =>
+  !!marker && marker.boot === self.boot && marker.pid === self.pid && marker.start === self.start;
+
+/** One non-blocking try (the synchronous save path never spins). */
+export const tryPermitLock = (statePath: string): boolean => {
+  mkdirSync(dirname(statePath), { recursive: true, mode: 0o700 });
+  return tryLock(permitLockPath(statePath), false).held;
+};
+export const releasePermitLock = (statePath: string): void => unlock(permitLockPath(statePath));
+
+/** The async callers' acquire: a try, then a 5 ms sleep, until it is ours. */
+export async function acquirePermitLock(statePath: string): Promise<void> {
+  while (!tryPermitLock(statePath)) await Bun.sleep(5);
+}
+
+let markerSeq = 0;
+
+/**
+ * Under the permit lock: make sure a live marker exists, ours unless another process's is
+ * live, and refresh ours. Returns whether the file changed.
+ */
+export function ensureMarker(file: PermitFile, mono = monoMs()): boolean {
+  if (markerLive(file.hold, mono) && !ownMarker(file.hold)) return false;
+  if (ownMarker(file.hold) && markerLive(file.hold, mono)) {
+    file.hold!.heartbeatMono = mono;
+    file.hold!.holderIdle = false;
+    return true;
+  }
+  file.hold = { ...self, id: `${self.pid}-${mono}-${++markerSeq}`, sinceMono: mono, heartbeatMono: mono, phase: "holding", holderIdle: false };
+  return true;
+}

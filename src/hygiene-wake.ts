@@ -23,6 +23,7 @@ import { dirname, join } from "node:path";
 import { STRIPPED_ENV } from "./claude-env";
 import { processAlive, withLock } from "./filelock";
 import { clockLabel, localTime, NOTE_TAG } from "./hygiene";
+import { currentRun, liveRuns, processLive, self, type ProcessId } from "./hygiene-run";
 import { scrubText } from "./scrub.mjs";
 
 /** Codex thread ids are UUIDs; anything else is not a chat Today can wake. */
@@ -82,7 +83,22 @@ export type Wake = {
    */
   notice?: Notice;
   ask?: { askId: string; generation: number };
+  /**
+   * Set while the run that queued this wake has not put its paired marker on disk (dhg3
+   * C1): nothing sends a fenced wake. `settleFences` decides it from the state file once its
+   * run has ended: marker on disk, the fence goes; marker absent, the wake goes, and the
+   * unset marker queues the same id again whenever the state on disk still needs it.
+   */
+  fence?: Fence;
 };
+
+/** The state-file marker a fenced wake pairs with (design-r5 §4.4.1). */
+export type FenceRef =
+  | { kind: "bedtime"; id: string }
+  | { kind: "lock"; id: string }
+  | { kind: "fault"; item: string; debtId: string; at: string; marker: "notificationQueuedAt" | "receiptNoticeQueuedAt" }
+  | { kind: "ask"; askId: string; generation: number };
+export type Fence = ProcessId & { run: number; ref: FenceRef };
 
 export type NoticeEvent = { kind: "credited" | "rejected"; text: string };
 /**
@@ -162,8 +178,27 @@ export function linkAskFallback(statePath: string, thread: string, key: string, 
 export function queueAskWake(statePath: string, ask: { id: string; generation: number; deliveries: Array<{ id: string; generation: number; at: string }> }, owner: string): void {
   update(storePath(statePath), store => {
     const delivery = ask.deliveries.find(d => d.generation === ask.generation)!;
-    if (!store.wakes.some(w => w.id === delivery.id)) store.wakes.push({ id: delivery.id, thread: owner, at: delivery.at, ask: { askId: ask.id, generation: ask.generation } });
+    const fence = runFence({ kind: "ask", askId: ask.id, generation: ask.generation });
+    if (!adopt(store, delivery.id, fence))
+      store.wakes.push({ id: delivery.id, thread: owner, at: delivery.at, ask: { askId: ask.id, generation: ask.generation }, ...(fence ? { fence } : {}) });
   }, true);
+}
+
+/** A fence naming the current run, or undefined outside a run. */
+function runFence(ref: FenceRef): Fence | undefined {
+  const run = currentRun();
+  return run ? { ...self, run: run.run, ref } : undefined;
+}
+
+/**
+ * True when `id` is already queued. A fenced entry of the same id is adopted by the
+ * current run (same ref): its marker is set again by this run, which settles it (C1).
+ */
+function adopt(store: Store, id: string, fence: Fence | undefined): boolean {
+  const present = store.wakes.find((w) => w.id === id);
+  if (!present) return false;
+  if (present.fence && fence) present.fence = { ...fence, ref: present.fence.ref };
+  return true;
 }
 
 const stamp = (at: string) => {
@@ -210,9 +245,117 @@ export function heldNoteText(messages: HeldMessage[], dropped = 0): string {
 }
 
 /**
- * The gate is open: take every held message out of the store. Those from
- * `current` (the chat whose turn is being let through now) come back for a
- * note; every other chat gets a wake. Returns null when nothing was held.
+ * What a release does to the held store (dhg3 E1, C2). `remove` names every held entry it
+ * takes out (`<thread>/<key>`): the noted, the woken, the aged-out and the covered ones.
+ * `noteKeys` are the current chat's, which reach the model only through its note.
+ */
+export type ReleasePlan = {
+  result: { note: HeldMessage[]; noteDropped: number; woke: number } | null;
+  remove: string[];
+  noteKeys: string[];
+  wakes: Wake[];
+  now: number;
+};
+
+export const heldKey = (h: { thread: string; key: string }) => `${h.thread}/${h.key}`;
+
+/** Every `<thread>/<key>` a held-messages note in `state` covers. */
+export function coveredKeys(state: { notes?: Array<{ covers?: string[] }> } | null | undefined): Set<string> {
+  return new Set((state?.notes ?? []).flatMap((n) => (Array.isArray(n.covers) ? n.covers : [])));
+}
+
+/**
+ * The release as `releaseHeld` has always computed it, over `held` as it is now. Those from
+ * `current` (the chat whose turn is being let through now) come back for a note; every other
+ * chat gets a wake. A covered entry (a committed note already listed it) is only removed.
+ */
+function computeRelease(
+  store: Store,
+  now: number,
+  reason: string,
+  current: string | undefined,
+  replacements: ReadonlyMap<string, string>,
+  covered: ReadonlySet<string>,
+): ReleasePlan {
+  const plan: ReleasePlan = { result: null, remove: store.held.map(heldKey), noteKeys: [], wakes: [], now };
+  const held = store.held.filter((h) => !covered.has(heldKey(h)));
+  const isFresh = (h: HeldMessage) => now - Date.parse(h.at) <= HELD_MAX_AGE_MS;
+  const chat = (h: { thread: string; machine?: string }) => `${h.machine ?? ""}/${h.thread}`;
+  const dropped = new Map<string, number>();
+  for (const h of held.filter((h) => !isFresh(h))) dropped.set(chat(h), (dropped.get(chat(h)) ?? 0) + 1);
+  const fresh = held.filter(isFresh).map(h => replacements.has(heldKey(h)) ? { ...h, text: replacements.get(heldKey(h))! } : h);
+  // A chat whose held messages all aged out gets no wake; say so in the log.
+  for (const [key, count] of dropped)
+    if (!fresh.some((h) => chat(h) === key))
+      console.error(`hygiene-gate: dropped ${count} held message${count === 1 ? "" : "s"} older than 24 h for chat ${key.slice(0, key.indexOf("/") + 9)}; nothing fresh to wake it for`);
+  if (!fresh.length) return plan;
+  const byChat = new Map<string, HeldMessage[]>();
+  for (const h of fresh) byChat.set(chat(h), [...(byChat.get(chat(h)) ?? []), h]);
+  // Thread ids are UUIDs, so the current turn's thread names one chat on whichever machine.
+  const note: HeldMessage[] = [];
+  let noteDropped = 0;
+  if (current)
+    for (const [key, messages] of byChat)
+      if (messages[0].thread === current) {
+        note.push(...messages);
+        noteDropped += dropped.get(key) ?? 0;
+        byChat.delete(key);
+      }
+  for (const [key, messages] of byChat) {
+    const { thread, machine } = messages[0];
+    const id = `hygiene-unlock-${now}-${createHash("sha256").update(key).digest("hex").slice(0, 12)}`;
+    if (store.wakes.some((w) => w.id === id)) continue;
+    plan.wakes.push({
+      id,
+      thread,
+      ...(machine ? { machine } : {}),
+      at: new Date(now).toISOString(),
+      text: wakeText(messages, now, reason, dropped.get(key) ?? 0),
+    });
+  }
+  plan.noteKeys = note.map(heldKey);
+  plan.result = { note, noteDropped, woke: byChat.size };
+  return plan;
+}
+
+function applyToStore(store: Store, plan: Pick<ReleasePlan, "remove" | "wakes" | "now">): void {
+  const remove = new Set(plan.remove);
+  // Only what the plan saw: a message held after the plan stays for its own release.
+  store.held = store.held.filter((h) => !remove.has(heldKey(h)));
+  store.wakes = store.wakes.filter((w) => !(w.sentAt || w.failedAt) || plan.now - Date.parse(w.at) <= RECEIPT_KEEP_MS);
+  for (const wake of plan.wakes) if (!store.wakes.some((w) => w.id === wake.id)) store.wakes.push(wake);
+}
+
+/**
+ * Plans a release without writing (dhg3 E1): the run applies it once its state is on disk.
+ * Reads the store without its lock, as the shortcut below always has. Null when nothing is held.
+ */
+export function planRelease(
+  statePath: string,
+  now: number,
+  reason: string,
+  current?: string,
+  replacements: ReadonlyMap<string, string> = new Map(),
+  covered: ReadonlySet<string> = new Set(),
+): ReleasePlan | null {
+  const store = read(storePath(statePath));
+  if (!store.held.length) return null;
+  return computeRelease(store, now, reason, current, replacements, covered);
+}
+
+/**
+ * Applies a plan: removes exactly the planned entries still present and queues the planned
+ * wakes. Throws when the store can't be written (its lock busy past 2 s, ENOSPC, EIO); the
+ * holds then stay, and the next release plans them (or settle drops the covered ones).
+ */
+export function applyRelease(statePath: string, plan: Pick<ReleasePlan, "remove" | "wakes" | "now">): void {
+  update(storePath(statePath), (store) => applyToStore(store, plan));
+}
+
+/**
+ * The gate is open: take every held message out of the store, in one locked step. Those
+ * from `current` come back for a note; every other chat gets a wake. Returns null when
+ * nothing was held. (Outside a run; a run plans and applies, above.)
  */
 export function releaseHeld(
   statePath: string,
@@ -226,43 +369,9 @@ export function releaseHeld(
   if (!read(path).held.length) return null;
   try {
     return update(path, (store) => {
-      const isFresh = (h: HeldMessage) => now - Date.parse(h.at) <= HELD_MAX_AGE_MS;
-      const chat = (h: { thread: string; machine?: string }) => `${h.machine ?? ""}/${h.thread}`;
-      const dropped = new Map<string, number>();
-      for (const h of store.held.filter((h) => !isFresh(h))) dropped.set(chat(h), (dropped.get(chat(h)) ?? 0) + 1);
-      const fresh = store.held.filter(isFresh).map(h => replacements.has(`${h.thread}/${h.key}`) ? { ...h, text: replacements.get(`${h.thread}/${h.key}`)! } : h);
-      store.held = [];
-      store.wakes = store.wakes.filter((w) => !(w.sentAt || w.failedAt) || now - Date.parse(w.at) <= RECEIPT_KEEP_MS);
-      // A chat whose held messages all aged out gets no wake; say so in the log.
-      for (const [key, count] of dropped)
-        if (!fresh.some((h) => chat(h) === key))
-          console.error(`hygiene-gate: dropped ${count} held message${count === 1 ? "" : "s"} older than 24 h for chat ${key.slice(0, key.indexOf("/") + 9)}; nothing fresh to wake it for`);
-      if (!fresh.length) return null;
-      const byChat = new Map<string, HeldMessage[]>();
-      for (const h of fresh) byChat.set(chat(h), [...(byChat.get(chat(h)) ?? []), h]);
-      // Thread ids are UUIDs, so the current turn's thread names one chat on whichever machine.
-      const note: HeldMessage[] = [];
-      let noteDropped = 0;
-      if (current)
-        for (const [key, messages] of byChat)
-          if (messages[0].thread === current) {
-            note.push(...messages);
-            noteDropped += dropped.get(key) ?? 0;
-            byChat.delete(key);
-          }
-      for (const [key, messages] of byChat) {
-        const { thread, machine } = messages[0];
-        const id = `hygiene-unlock-${now}-${createHash("sha256").update(key).digest("hex").slice(0, 12)}`;
-        if (store.wakes.some((w) => w.id === id)) continue;
-        store.wakes.push({
-          id,
-          thread,
-          ...(machine ? { machine } : {}),
-          at: new Date(now).toISOString(),
-          text: wakeText(messages, now, reason, dropped.get(key) ?? 0),
-        });
-      }
-      return { note, noteDropped, woke: byChat.size };
+      const plan = computeRelease(store, now, reason, current, replacements, new Set());
+      applyToStore(store, plan);
+      return plan.result;
     });
   } catch (error) {
     console.error("hygiene-gate: could not release held messages:", (error as Error).message);
@@ -270,13 +379,74 @@ export function releaseHeld(
   }
 }
 
-/** Queue a gate-owner notice with the same retry and deduplication contract as unlock wakes. */
-export function enqueueWake(statePath: string, wake: Wake): void {
+/**
+ * Queue a gate-owner notice with the same retry and deduplication contract as unlock wakes.
+ * Inside a run it is fenced until `ref`, its marker, is on disk (dhg3 C1).
+ */
+export function enqueueWake(statePath: string, wake: Wake, ref?: FenceRef): void {
   if (!THREAD_ID.test(wake.thread) || !WAKE_ID.test(wake.id) || !wake.text)
     throw new Error("invalid gate-owner wake");
   update(storePath(statePath), store => {
-    if (!store.wakes.some(w => w.id === wake.id)) store.wakes.push(wake);
+    const fence = ref ? runFence(ref) : undefined;
+    if (!adopt(store, wake.id, fence)) store.wakes.push(fence ? { ...wake, fence } : wake);
   });
+}
+
+// ---- Fenced wakes: settled from the state file (dhg3 C1) ----
+
+/** Whether `ref`'s marker is set in `state` (the raw state file); hygiene-gate.ts provides it. */
+type MarkerResolver = (ref: FenceRef, state: Record<string, unknown>) => boolean;
+let markerOnDisk: MarkerResolver | null = null;
+export function setFenceResolver(resolver: MarkerResolver): void {
+  markerOnDisk = resolver;
+}
+
+/** A fence whose run is over: another boot, a dead or replaced process, or one of ours that ended. */
+function fenceEnded(fence: Fence): boolean {
+  if (fence.boot !== self.boot) return true;
+  if (fence.pid === self.pid && fence.start === self.start) return !liveRuns.has(fence.run);
+  return !processLive(fence);
+}
+
+/**
+ * Decides every fenced wake whose run has ended, from the markers in the state file: on
+ * disk, the wake becomes sendable; absent, it is deleted. Also drops held messages a note on
+ * disk covers (C2). Takes only the store's lock and reads the state file with none (a rename
+ * replaces it atomically). An unreadable state file changes nothing; a throw leaves the
+ * entries fenced for the next flush to retry. Writes only when something changes.
+ */
+export function settleFences(statePath: string): void {
+  const path = storePath(statePath);
+  if (!existsSync(path)) return;
+  const peek = read(path);
+  const ended = (w: Wake) => !!w.fence && fenceEnded(w.fence);
+  if (!peek.held.length && !peek.wakes.some(ended)) return;
+  let disk: Record<string, unknown>;
+  try {
+    disk = JSON.parse(readFileSync(statePath, "utf8"));
+    if (!disk || typeof disk !== "object") return;
+  } catch {
+    return;
+  }
+  const covered = coveredKeys(disk as { notes?: Array<{ covers?: string[] }> });
+  const decide = markerOnDisk;
+  const pending = (store: Store) => (!!decide && store.wakes.some(ended)) || store.held.some((h) => covered.has(heldKey(h)));
+  if (!pending(peek)) return;
+  update(path, (store) => {
+    if (decide)
+      store.wakes = store.wakes.filter((w) => {
+        if (!w.fence || !fenceEnded(w.fence)) return true;
+        if (!decide(w.fence.ref, disk)) return false;
+        delete w.fence;
+        return true;
+      });
+    store.held = store.held.filter((h) => !covered.has(heldKey(h)));
+  });
+}
+
+/** Ids of the wakes still fenced (read without the lock, as the release shortcut does). */
+export function fencedWakeIds(statePath: string): Set<string> {
+  return new Set(read(storePath(statePath)).wakes.filter((w) => w.fence).map((w) => w.id));
 }
 
 // ---- Photo notices (Alex, 2026-11-05: "we really need to automatically have the gate send you that") ----
@@ -344,7 +514,12 @@ export function flushWakes(statePath: string, send: WakeSender, now: () => numbe
 
 async function flushOnce(statePath: string, send: WakeSender, now: number, only?: (w: Wake) => boolean): Promise<void> {
   const path = storePath(statePath);
-  const isDue = (w: Wake) => !w.sentAt && !w.failedAt && (!!w.text || !!w.notice) && (w.nextAttemptAt ?? 0) <= now && (only?.(w) ?? true);
+  try {
+    settleFences(statePath);
+  } catch (error) {
+    console.error("hygiene-gate: could not settle fenced wakes; retrying on the next flush:", (error as Error).message);
+  }
+  const isDue = (w: Wake) => !w.sentAt && !w.failedAt && !w.fence && (!!w.text || !!w.notice) && (w.nextAttemptAt ?? 0) <= now && (only?.(w) ?? true);
   const due = read(path).wakes.filter(isDue).map((w) => w.id);
   for (const id of due) {
     // Read again just before sending: an earlier send may have taken seconds.

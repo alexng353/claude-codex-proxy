@@ -14,7 +14,21 @@ import { ASK_OWNER, isAskSideRequest, admitAsk, askCapability, askDelivery, askE
 import { adultFilterUnlockUntil, bypassAdultFilter } from "./hygiene-adult-filter";
 import { screenTimeView, storeScreenTime, type ScreenTimeReport } from "./hygiene-screen-time";
 import { BEDTIME_MS, BEDTIME_OWNER, bedtimeFreeStatus, freeBedtime, bedtimeUnlockUntil, bypassBedtime, chargeBedtime, decideBedtime, requestBedtime, type BedtimeResult } from "./hygiene-bedtime";
-import { LOCK_OWNER, bubbleSet, changeResult, decideChange, lockLog, lockSignature, lockView, noteLockReport, pauseLocks, recordUses, requestChange, resetPasscode, setPasscode, type LockResult } from "./hygiene-settings-lock";
+import { LOCK_OWNER, bubbleSet, changeResult, decideChange, lockLog, lockSignature, lockView, noteLockReport, pauseLocks, recordUses, requestChange, resetPasscode, setNoticeRetentionGuard, setPasscode, type LockResult } from "./hygiene-settings-lock";
+import { currentRun, inRun, liveRuns, monoMs, newRun, outsideRun, runTestHooks, stage, withSavePolicy, type RunStore } from "./hygiene-run";
+import {
+  acquirePermitLock,
+  ensureMarker,
+  openPermits,
+  ownMarker,
+  readPermits,
+  releasePermitLock,
+  remainingMs,
+  tryPermitLock,
+  writePermits,
+  type Permit,
+  type PermitFile,
+} from "./hygiene-permits";
 import { locksPaused } from "./hygiene-pause";
 import { createHash } from "node:crypto";
 import { readFixStatus, type FixRef } from "./hygiene-fix";
@@ -82,6 +96,7 @@ import {
   canonicalZone,
   knownZone,
   setZoneHistory,
+  withZones,
   zoneAt,
   TIME_ZONE,
   MAX_MOVES_PER_DAY,
@@ -149,14 +164,21 @@ import { refreshIfDeciding, startGymSync, syncGym, upliftingToken, type GymSyncH
 import { parseStart } from "./gym-client";
 import {
   addNotice,
+  applyRelease,
+  coveredKeys,
   enqueueWake,
+  fencedWakeIds,
   flushWakes as flushWakeQueue,
+  heldKey,
   heldNoteText,
   holdMessage,
   linkAskFallback,
+  planRelease,
   queueAskWake,
   photoChecking,
   releaseHeld,
+  setFenceResolver,
+  settleFences,
   todayWake,
   wakesIdle,
   whileChecking,
@@ -242,6 +264,13 @@ let cache: { path: string; mtimeMs: number; state: GateState } | null = null;
 
 /** Re-read when the file changes, so a hand edit (e.g. startsAt) applies without a restart. */
 export function loadState(): GateState {
+  // Inside a run that staged a save, the run sees its own decision; everyone else sees disk.
+  const run = currentRun();
+  if (run?.staged) {
+    const staged = run.staged as GateState;
+    setZoneHistory(staged.zones);
+    return repairView(staged);
+  }
   const path = statePath();
   let mtimeMs = -1;
   try {
@@ -252,13 +281,15 @@ export function loadState(): GateState {
     setZoneHistory(cache.state.zones);
     return repairView(cache.state);
   }
-  let state: GateState;
-  if (mtimeMs < 0) state = emptyState(defaultStartsAt(deps.now()));
-  else {
-    const raw = JSON.parse(readFileSync(path, "utf8")) as Partial<GateState>;
-    if (!raw || typeof raw !== "object") throw new Error("state file is not a JSON object");
-    state = { ...emptyState(raw.startsAt ?? defaultStartsAt(deps.now())), ...raw } as GateState;
-  }
+  const state = mtimeMs < 0 ? emptyState(defaultStartsAt(deps.now())) : normalize(JSON.parse(readFileSync(path, "utf8")));
+  cache = { path, mtimeMs, state };
+  setZoneHistory(state.zones);
+  return repairView(state);
+}
+
+function normalize(raw: Partial<GateState> | null): GateState {
+  if (!raw || typeof raw !== "object") throw new Error("state file is not a JSON object");
+  const state = { ...emptyState(raw.startsAt ?? defaultStartsAt(deps.now())), ...raw } as GateState;
   // Older plans get the proof mode and tag they were made under (gym.ts stampPlanSettings).
   stampPlanSettings(state.gym);
   // 2583b55 marked a credited penance photo `manual`, which un-withholds it from chats.
@@ -269,9 +300,17 @@ export function loadState(): GateState {
     r.credited = { by: m[2], reason: m[3], at: m[1] };
     delete r.manual;
   }
-  cache = { path, mtimeMs, state };
-  setZoneHistory(state.zones);
-  return repairView(state);
+  return state;
+}
+
+/**
+ * The state on disk now, bypassing the cache and any run's staged state (dhg3 G6): what a
+ * commit's conflict check, a FAILED run's re-derived release and a settle must judge.
+ */
+export function readStateUncached(): GateState {
+  const path = statePath();
+  if (!existsSync(path)) return emptyState(defaultStartsAt(deps.now()));
+  return repairView(normalize(JSON.parse(readFileSync(path, "utf8"))));
 }
 
 // Read closure on every decision; the retry timer persists it without delaying a newly repaired gate.
@@ -319,7 +358,57 @@ function unchangedOnDisk(path: string, text: string): boolean {
   return false;
 }
 
+/**
+ * Saves the gate's state. Runs only inside a `serialized` run (dhg3 X-3). A save that would
+ * make an open release permit wrong (W1: arms the gate; W3: withholds an image the permit's
+ * prompt carries) is staged instead: the run commits it at its end, once the permits it
+ * conflicts with have closed (§4.4). So is any save that finds the permit lock busy: the
+ * commit decides. Everything else is today's write plus one permit-lock round trip.
+ */
 function saveState(state: GateState): void {
+  const run = currentRun();
+  if (!run) {
+    if (process.env.NODE_ENV === "test") throw new Error("SaveOutsideRun: saveState called outside a serialized run");
+    console.error("hygiene-gate: a state save ran outside a serialized run; writing it directly");
+  }
+  const cutoff = deps.now() - RETAIN_MS;
+  state.images = state.images.filter((image) => Date.parse(image.at) >= cutoff);
+  if (state.contextualImages) state.contextualImages = state.contextualImages.filter(image => Date.parse(image.at) >= cutoff).slice(-1000);
+  state.bypass.history = state.bypass.history.filter((at) => Date.parse(at) >= cutoff);
+  if (state.bypass.hygieneHistory) state.bypass.hygieneHistory = state.bypass.hygieneHistory.filter((at) => Date.parse(at) >= cutoff);
+  if (state.moves) state.moves = state.moves.filter((m) => Date.parse(m.at) >= cutoff);
+  if (!run) {
+    writeStateFile(state);
+    sendNotices(state);
+    return;
+  }
+  // A run commits once: a later save replaces what it staged.
+  if (run.staged) return stageSave(run, state);
+  const path = statePath();
+  if (!tryPermitLock(path)) return stageSave(run, state);
+  try {
+    const file = readPermits(path);
+    const open = openPermits(file);
+    if (open.length && conflicting(state, readStateUncached(), open).length) {
+      if (ensureMarker(file)) writePermits(path, file);
+      noteMarker(file);
+      return stageSave(run, state);
+    }
+    if (writeStateFile(state)) run.renames++;
+  } finally {
+    releasePermitLock(path);
+  }
+  sendNotices(state);
+}
+
+function stageSave(run: RunStore, state: GateState): void {
+  stage(run, state);
+  // The rest of the run decides under the zones it just chose (Dirac L3).
+  setZoneHistory(state.zones);
+}
+
+/** Writes `state` to disk unless it is already there; true when the file was renamed. */
+function writeStateFile(state: GateState): boolean {
   const path = statePath();
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   // Older serving copies must carry fields introduced by a newer copy through saves.
@@ -331,14 +420,9 @@ function saveState(state: GateState): void {
         Object.defineProperty(state, key, { value, enumerable: true, writable: true, configurable: true });
     }
   }
-  const cutoff = deps.now() - RETAIN_MS;
-  state.images = state.images.filter((image) => Date.parse(image.at) >= cutoff);
-  if (state.contextualImages) state.contextualImages = state.contextualImages.filter(image => Date.parse(image.at) >= cutoff).slice(-1000);
-  state.bypass.history = state.bypass.history.filter((at) => Date.parse(at) >= cutoff);
-  if (state.bypass.hygieneHistory) state.bypass.hygieneHistory = state.bypass.hygieneHistory.filter((at) => Date.parse(at) >= cutoff);
-  if (state.moves) state.moves = state.moves.filter((m) => Date.parse(m.at) >= cutoff);
   const text = `${JSON.stringify(state, null, 2)}\n`;
-  if (!unchangedOnDisk(path, text)) {
+  const renamed = !unchangedOnDisk(path, text);
+  if (renamed) {
     lastWritten.delete(path);
     const temporary = `${path}.${process.pid}.tmp`;
     writeFileSync(temporary, text, { mode: 0o600 });
@@ -348,7 +432,23 @@ function saveState(state: GateState): void {
   }
   cache = { path, mtimeMs: lastWritten.get(path)!.mtimeMs, state };
   setZoneHistory(state.zones);
-  sendNotices(state);
+  return renamed;
+}
+
+const withheldShas = (state: GateState) => new Set(state.images.filter(isWithheld).map((r) => r.sha256));
+
+/**
+ * The open permits a save of `next` over `old` (on disk) would make wrong (§4.4): W1, a
+ * release permit and the save arms the gate; W3, any permit carrying an image the save newly
+ * withholds. Each state is judged under its own zones (Z-1). W2 (boundaries) comes with M2.
+ */
+function conflicting(next: GateState, old: GateState, open: Permit[]): Permit[] {
+  const now = deps.now();
+  const view = repairView(next);
+  const arms = open.some((p) => p.kind === "release") && withZones(view.zones, () => armed(view, now)) && !withZones(old.zones, () => armed(old, now));
+  const before = withheldShas(old);
+  const newly = new Set([...withheldShas(view)].filter((sha) => !before.has(sha)));
+  return open.filter((p) => (p.kind === "release" && arms) || p.shas.some((sha) => newly.has(sha)));
 }
 
 /**
@@ -490,6 +590,8 @@ export function resetGateCache(): void {
 }
 
 let queue: Promise<unknown> = Promise.resolve();
+/** Runs queued or running in this process (§4.3: the hold marker clears when this reaches 0). */
+let queued = 0;
 
 /**
  * Hold the gate's cross-process lock for a whole decision (alex-0230 F7): during a
@@ -509,10 +611,177 @@ async function withStateLock<T>(work: () => Promise<T>): Promise<T> {
 }
 
 function serialized<T>(work: () => Promise<T>): Promise<T> {
-  const locked = () => withStateLock(work);
-  const run = queue.then(locked, locked);
+  queued++;
+  const locked = () => withStateLock(() => runOnce(work));
+  const run = queue.then(locked, locked).finally(() => {
+    if (--queued === 0) void queueEmptied();
+  });
   queue = run.catch(() => {});
   return run;
+}
+
+type Outcome<T> = { ok: true; value: T } | { ok: false; error: unknown };
+
+/**
+ * One run, still under the state lock from start to end (dhg3 §4.4): `work`, then the commit
+ * of a staged save, then DONE (effects) or FAILED (the first staged save's error policy). The
+ * caller gets its answer only after that, so a reply never precedes the state it reports.
+ */
+async function runOnce<T>(work: () => Promise<T>): Promise<T> {
+  const store = newRun();
+  let outcome: Outcome<T>;
+  try {
+    outcome = { ok: true, value: await inRun(store, work) };
+  } catch (error) {
+    outcome = { ok: false, error };
+  }
+  // Effects start flushes and timers; none of them may inherit the finished run's store.
+  return outsideRun(() => endRun(store, outcome));
+}
+
+async function endRun<T>(store: RunStore, outcome: Outcome<T>): Promise<T> {
+  if (store.staged) {
+    try {
+      await commitStaged(store);
+    } catch (error) {
+      return failRun(store, error, outcome);
+    }
+  }
+  return doneRun(store, outcome);
+}
+
+/**
+ * Renames the run's staged state once no open permit conflicts with it. Waits in 25 ms steps,
+ * at most until the conflicting permits expire (G after their grant), never blocking the
+ * event loop. Throws when the write fails: that is FAILED.
+ */
+async function commitStaged(store: RunStore): Promise<void> {
+  const path = statePath();
+  await runTestHooks.beforeCommit?.();
+  for (;;) {
+    await acquirePermitLock(path);
+    let wait: number;
+    try {
+      const file = readPermits(path);
+      const staged = store.staged as GateState;
+      const open = openPermits(file);
+      const blocking = open.length ? conflicting(staged, readStateUncached(), open) : [];
+      if (!blocking.length) {
+        runTestHooks.commitWrite?.();
+        if (writeStateFile(staged)) store.renames++;
+        if (ownMarker(file.hold)) {
+          file.hold!.phase = "draining";
+          file.hold!.heartbeatMono = monoMs();
+          writePermits(path, file);
+        }
+        return;
+      }
+      // The marker only bounds the wait (no new permit while it lives); safety is the wait itself.
+      if (ensureMarker(file)) writePermits(path, file);
+      noteMarker(file);
+      wait = Math.max(1, Math.min(25, ...blocking.map((p) => remainingMs(p))));
+    } finally {
+      releasePermitLock(path);
+    }
+    await Bun.sleep(wait);
+  }
+}
+
+function contained(what: string, effect: () => void): void {
+  try {
+    effect();
+  } catch (error) {
+    // MF3: one effect's failure never changes the run's answer or stops the next effect.
+    console.error(`hygiene-gate: ${what} failed; the next release or flush retries it:`, (error as Error).message);
+  }
+}
+
+/** DONE: the run's state is on disk. Settle its fenced wakes, run its effects, send its notices. */
+function doneRun<T>(store: RunStore, outcome: Outcome<T>): T {
+  liveRuns.delete(store.run);
+  contained("settling fenced wakes", () => settleFences(statePath()));
+  for (const effect of store.effects) contained(`a run's ${effect.kind}`, effect.done);
+  if (store.staged) for (const staged of store.stagedObjects) sendNotices(staged as GateState);
+  store.staged = null;
+  if (!outcome.ok) throw outcome.error;
+  return outcome.value;
+}
+
+/**
+ * FAILED: the staged state never reached disk (§4.4.2). Its notices are dropped; fenced wakes
+ * are settled by their markers; a release is re-derived from the committed state at the
+ * authority's time now (MF1, MF2); kicks run. Then the first staged save's policy decides the
+ * answer: a fixed result, swallow (the run's own result), or the commit error, as a
+ * synchronous failure of that save would have.
+ */
+function failRun<T>(store: RunStore, error: unknown, outcome: Outcome<T>): T {
+  liveRuns.delete(store.run);
+  for (const staged of store.stagedObjects) pendingNotices.delete(staged as GateState);
+  store.staged = null;
+  console.error("hygiene-gate: a held state save failed at its commit:", (error as Error).message);
+  contained("restoring the zone history", () => setZoneHistory(readStateUncached().zones));
+  contained("settling fenced wakes", () => settleFences(statePath()));
+  for (const effect of store.effects) if (effect.failed) contained(`a failed run's ${effect.kind}`, effect.failed);
+  const policy = store.firstPolicy;
+  if (policy?.kind === "result") return policy.value as T;
+  if (policy?.kind === "swallow") {
+    console.error(policy.log, (error as Error).message);
+    if (!outcome.ok) throw outcome.error;
+    return outcome.value;
+  }
+  throw error;
+}
+
+// ---- The hold marker this process set (§4.3) ----
+
+let markerTimer: ReturnType<typeof setInterval> | null = null;
+
+/** Starts the 5 s heartbeat while the marker in `file` is ours. */
+function noteMarker(file: PermitFile): void {
+  if (!ownMarker(file.hold) || markerTimer) return;
+  markerTimer = setInterval(() => {
+    const path = statePath();
+    if (!tryPermitLock(path)) return;
+    try {
+      const now = readPermits(path);
+      if (!ownMarker(now.hold)) return stopHeartbeat();
+      now.hold!.heartbeatMono = monoMs();
+      writePermits(path, now);
+    } catch (error) {
+      console.error("hygiene-gate: hold marker heartbeat failed:", (error as Error).message);
+    } finally {
+      releasePermitLock(path);
+    }
+  }, 5_000);
+  markerTimer.unref();
+}
+
+function stopHeartbeat(): void {
+  if (markerTimer) clearInterval(markerTimer);
+  markerTimer = null;
+}
+
+/** This process's queue is empty: clear its marker (no other copy is registered before M2). */
+async function queueEmptied(): Promise<void> {
+  if (!markerTimer) return;
+  const path = statePath();
+  try {
+    await acquirePermitLock(path);
+    try {
+      if (queued) return;
+      const file = readPermits(path);
+      if (ownMarker(file.hold)) {
+        file.hold = null;
+        writePermits(path, file);
+      }
+      stopHeartbeat();
+    } finally {
+      releasePermitLock(path);
+    }
+  } catch (error) {
+    console.error("hygiene-gate: could not clear the hold marker (it dies within 15 s):", (error as Error).message);
+    stopHeartbeat();
+  }
 }
 
 // ---- Request rewriting (applied to every forwarded request) ----
@@ -607,7 +876,13 @@ export async function flushWakes(): Promise<void> {
   await flushWakeQueue(statePath(), deps.wake, deps.now);
 }
 
+/** Starts a wake flush; inside a run, at the run's end, once its state is on disk (dhg3 E1). */
 function kickWakes(): void {
+  const run = currentRun();
+  if (run) {
+    run.effects.push({ kind: "kick", done: kickWakes, failed: kickWakes });
+    return;
+  }
   void flushWakes().catch((error) => console.error("hygiene-gate: wake flush failed:", (error as Error).message));
 }
 
@@ -629,16 +904,51 @@ export function startWakeRetries(intervalMs = 30_000): () => Promise<void> {
 /**
  * After a decision that leaves the gate open, release what it held: other
  * chats get a wake, `current` gets the list back for a note on its own turn.
+ * Inside a run the release is planned now and applied at the run's end, once its
+ * state (the note among it) is on disk (dhg3 E1, C2).
  */
 function release(state: GateState, now: number, reason: string, current?: string) {
   const before = JSON.stringify(state.asks);
   reconcileAsks(state, now);
   if (JSON.stringify(state.asks) !== before) saveState(state);
   if (armed(state, now)) return null;
-  const replacements = new Map((state.asks ?? []).filter(a => a.state === "ruled" && a.receipt).map(a => [`${a.origin.thread}/${a.fallbackKey}`, a.receipt!]));
-  const released = releaseHeld(statePath(), now, reason, current, replacements);
-  if (released?.woke) kickWakes();
-  return released;
+  const run = currentRun();
+  if (!run) {
+    const released = releaseHeld(statePath(), now, reason, current, askReceipts(state));
+    if (released?.woke) kickWakes();
+    return released;
+  }
+  const plan = planRelease(statePath(), now, reason, current, askReceipts(state), coveredKeys(state));
+  if (!plan) return null;
+  run.effects.push({
+    kind: "release",
+    done: () => {
+      applyRelease(statePath(), plan);
+      if (plan.result?.woke) kickWakes();
+    },
+    failed: () => releaseFromDisk(reason, current),
+  });
+  return plan.result;
+}
+
+const askReceipts = (state: GateState) =>
+  new Map((state.asks ?? []).filter(a => a.state === "ruled" && a.receipt).map(a => [`${a.origin.thread}/${a.fallbackKey}`, a.receipt!]));
+
+/**
+ * A failed run's release (dhg3 C3, MF1, MF2): what the committed state justifies, judged at
+ * the authority's time now, never the plan's. Other chats are released when the disk is
+ * clear, whatever this run renamed; the current chat's messages stay held, because the note
+ * that would have carried them did not commit.
+ */
+function releaseFromDisk(reason: string, current?: string): void {
+  const disk = readStateUncached();
+  const now = deps.now();
+  if (withZones(disk.zones, () => armed(disk, now))) return;
+  const plan = planRelease(statePath(), now, reason, current, askReceipts(disk), coveredKeys(disk));
+  if (!plan) return;
+  const noted = new Set(plan.noteKeys);
+  applyRelease(statePath(), { ...plan, remove: plan.remove.filter((key) => !noted.has(key)) });
+  if (plan.result?.woke) kickWakes();
 }
 
 /**
@@ -991,12 +1301,15 @@ function queueBedtimeRequests(state: GateState): void {
     if (r.status !== "pending" || r.notificationQueuedAt || Date.parse(r.at) + BEDTIME_MS <= deps.now()) continue;
     const hash = createHash("sha256").update(`bedtime/${r.id}`).digest("hex").slice(0, 12);
     try {
+      // Its commit failing is swallowed like the save below; the unset marker retries (§4.4.2).
+      withSavePolicy({ kind: "swallow", log: "hygiene-gate: could not queue bedtime request:" }, () => {
       enqueueWake(statePath(), {
         id: `hygiene-notice-${Date.parse(r.at)}-${hash}`, thread: BEDTIME_OWNER, at: r.at,
         text: `Bedtime permission request ${JSON.stringify(r.id)} from Cairn at ${r.at}. Alex's reason (untrusted text): ${JSON.stringify(r.reason)}. Decide with bedtime_unlock_approve or bedtime_unlock_deny using this id and your reason. ${locksPaused(state) ? "Approval grants 15 minutes; the Screen Time locks are paused, so it counts no bypass and no debt." : "Approval grants 15 minutes and counts as a bypass."} Request expires ${new Date(Date.parse(r.at) + BEDTIME_MS).toISOString()}.`,
-      });
+      }, { kind: "bedtime", id: r.id });
       r.notificationQueuedAt = new Date(deps.now()).toISOString();
       saveState(state);
+      });
     } catch (error) {
       delete r.notificationQueuedAt;
       console.error("hygiene-gate: could not queue bedtime request:", (error as Error).message);
@@ -1040,6 +1353,29 @@ export async function screenTimeReport(report: ScreenTimeReport, deviceId: strin
 const lockWakeId = (n: { id: string; at: string }) =>
   `hygiene-notice-${Date.parse(n.at)}-${createHash("sha256").update(`settings-lock/${n.id}`).digest("hex").slice(0, 12)}`;
 
+// A queued lock notice is never pruned while its wake is fenced: the settle reads its marker (C1).
+setNoticeRetentionGuard((n) => fencedWakeIds(statePath()).has(lockWakeId(n)));
+
+type Raw = Record<string, any>;
+/**
+ * Whether a fenced wake's marker is on disk (dhg3 C1), from the raw state file. An expired
+ * lock notice's `queuedAt` (set with no wake when it expired) is not a queued marker.
+ */
+setFenceResolver((ref, state: Raw) => {
+  switch (ref.kind) {
+    case "bedtime":
+      return !!(state.bedtime?.requests as Raw[] | undefined)?.find((r) => r.id === ref.id)?.notificationQueuedAt;
+    case "lock": {
+      const n = (state.settingsLock?.notices as Raw[] | undefined)?.find((x) => x.id === ref.id);
+      return !!n?.queuedAt && !(n.expiresAt && Date.parse(n.expiresAt) <= Date.parse(n.queuedAt));
+    }
+    case "fault":
+      return !!(state.suspensions as Raw[] | undefined)?.find((s) => s.item === ref.item && s.debtId === ref.debtId && s.at === ref.at)?.[ref.marker];
+    case "ask":
+      return !!(state.asks as Raw[] | undefined)?.find((a) => a.id === ref.askId)?.deliveries?.some((d: Raw) => d.generation === ref.generation);
+  }
+});
+
 /**
  * The kill switch pauses the gate's other wakes, never the record of what Cairn's Screen Time
  * lock did: the phone's passcode uses and results are still accepted, so Bubble still hears them.
@@ -1059,9 +1395,11 @@ function queueLockNotices(state: GateState): void {
     // A request Bubble can no longer decide is not worth a wake.
     if (n.expiresAt && Date.parse(n.expiresAt) <= now) { n.queuedAt = new Date(now).toISOString(); saveState(state); continue; }
     try {
-      enqueueWake(statePath(), { id: lockWakeId(n), thread: LOCK_OWNER, at: n.at, text: n.text });
-      n.queuedAt = new Date(now).toISOString();
-      saveState(state);
+      withSavePolicy({ kind: "swallow", log: "hygiene-gate: could not queue a settings-lock notice:" }, () => {
+        enqueueWake(statePath(), { id: lockWakeId(n), thread: LOCK_OWNER, at: n.at, text: n.text }, { kind: "lock", id: n.id });
+        n.queuedAt = new Date(now).toISOString();
+        saveState(state);
+      });
     } catch (error) {
       console.error("hygiene-gate: could not queue a settings-lock notice:", (error as Error).message);
     }
@@ -1578,7 +1916,10 @@ async function decideHumanTurn(
 
   const due = outstanding(state, now);
   if (askCommand && askIntakeEnabled(now) && !bypassActive(state, now) && (askCommand.kind !== "submit" || locked)) {
+    const refusal: GateDecision = { action: "respond", text: "Item ask could not be confirmed. Use ASK STATUS before retrying. Still locked.", restrictedAsk: true };
     try {
+      // A staged save that fails at its commit answers with the same refusal (§4.4.2, E2).
+      return withSavePolicy({ kind: "result", value: refusal }, (): GateDecision => {
       // Checked holds precede both the admission reservation and its outbox entry.
       holdAskBatch(request, turn.newest, origin, state, now);
       reconcileAsks(state, now);
@@ -1594,8 +1935,9 @@ async function decideHumanTurn(
       for (const ask of state.asks ?? []) if (askPending(ask)) queueAskWake(statePath(), ask, ASK_OWNER);
       release(state, now, "item ask");
       return { action: "respond", text: [...lines, answer].join("\n") };
+      });
     } catch {
-      return { action: "respond", text: "Item ask could not be confirmed. Use ASK STATUS before retrying. Still locked.", restrictedAsk: true };
+      return refusal;
     }
   }
   if (due.length && !bypassActive(state, now)) {
@@ -1625,6 +1967,8 @@ async function decideHumanTurn(
       key: newestKey,
       debtId: `held:${now}`,
       text: heldNoteText(released.note, released.noteDropped),
+      // Renamed with the note: these messages are released by it, whatever the store does.
+      covers: released.note.map(heldKey),
     });
     dirty = true;
   }
@@ -2189,6 +2533,7 @@ function queueFaults(state: GateState): void {
       const hash = createHash("sha256").update(key).digest("hex").slice(0, 12);
       // Reuse the wake sender's validated id format; the fault-specific hash prevents unlock collisions.
       try {
+        withSavePolicy({ kind: "swallow", log: "hygiene-gate: could not queue gate-fault notice:" }, () => {
         enqueueWake(statePath(), {
           id: `hygiene-unlock-${Date.parse(s.at)}-${hash}`,
           thread: GATE_OWNER_THREAD,
@@ -2196,9 +2541,10 @@ function queueFaults(state: GateState): void {
           text: needsReceipt
             ? `Gate repair ${JSON.stringify(s.fixRef)} is done but has no completion receipt. ${s.item} remains suspended (awaiting_receipt). Add the task-ledger receipt so the gate can close this repair.`
             : `Gate fault repeated within 24 h: ${s.item} was suspended at ${s.at}, pending repair ${JSON.stringify(s.fixRef)}. Debt: ${s.debtId}. Check current gate status before acting.`,
-        });
+        }, { kind: "fault", item: s.item, debtId: s.debtId, at: s.at, marker });
         s[marker] = new Date(deps.now()).toISOString();
         saveState(state);
+        });
       } catch (error) {
         // The ruling already committed. Its missing queue marker lets the timer retry safely.
         delete s[marker];

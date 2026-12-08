@@ -184,7 +184,12 @@ export type Debt = {
   }>;
 };
 
-export type HiddenNote = { thread: string; key: string; debtId: string; text: string };
+/**
+ * `covers` (dhg3 C2): on a held-messages note, the `<thread>/<key>` of every held message
+ * the note lists. It is renamed with the note, so the note and "these are released" reach
+ * disk together; a covered message is never noted or woken again.
+ */
+export type HiddenNote = { thread: string; key: string; debtId: string; text: string; covers?: string[] };
 
 export type GateState = {
   asks?: ItemAsk[];
@@ -374,6 +379,21 @@ export function setZoneHistory(zones: ZoneChange[] | undefined): void {
       granted = entry.from;
     }
     previous = entry;
+  }
+}
+
+/**
+ * Runs `fn` with `zones` as the zone history, then puts the previous history back. A
+ * decision about another state than the cached one (the staged state, the disk under a
+ * commit) must be evaluated under that state's own zones (dhg3 Z-1).
+ */
+export function withZones<T>(zones: ZoneChange[] | undefined, fn: () => T): T {
+  const saved = { zoneHistory, transitWindows };
+  setZoneHistory(zones);
+  try {
+    return fn();
+  } finally {
+    ({ zoneHistory, transitWindows } = saved);
   }
 }
 

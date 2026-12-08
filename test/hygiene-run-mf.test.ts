@@ -136,8 +136,9 @@ async function failingCommit(beforeCommit?: () => void) {
 
 for (const [route, origin] of [["Codex gateRequest", {}], ["native prepare's gateRequest", { deferOutageDelivery: true }]] as const) {
   test(`MF3 (${route}): a release that throws at DONE keeps the forward and its held note, never the outage forward`, async () => {
-    // The held store's lock is busy past withLock's 2 s: applyRelease throws at DONE.
-    const peer = await holdFromPeer(`${heldPath()}.lock`, 2600);
+    // The held store's lock is busy past withLock's 2 s twice over: DONE's settle and then
+    // applyRelease both throw (and are contained).
+    const peer = await holdFromPeer(`${heldPath()}.lock`, 4500);
     const decision = await gateRequest(turnInA(), origin);
     expect(decision.action).toBe("forward");
     if (decision.action !== "forward") return;
@@ -152,7 +153,7 @@ for (const [route, origin] of [["Codex gateRequest", {}], ["native prepare's gat
     await flushWakes();
     expect(heldKeys()).toEqual(["B/k3"]);
     expect(wakesFor(A)).toHaveLength(0);
-  });
+  }, 15_000);
 }
 
 test("MF2: a failed commit with no earlier rename still releases other chats from the committed state, never the current chat's", async () => {

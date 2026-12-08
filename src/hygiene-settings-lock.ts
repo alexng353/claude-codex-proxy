@@ -142,11 +142,20 @@ function effective(r: LockRequest, now: number): LockStatus | "expired" {
   return r.status;
 }
 
+/** True for a notice that must outlive the 30-day and 200-notice limits (its wake is fenced). */
+let retained: (notice: { id: string; at: string }) => boolean = () => false;
+export function setNoticeRetentionGuard(guard: (notice: { id: string; at: string }) => boolean): void {
+  retained = guard;
+}
+
 function notify(state: GateState, id: string, now: number, text: string, expiresAt?: string): void {
   const s = lockState(state);
-  const kept = (s.notices ?? []).filter(n => !n.queuedAt || Date.parse(n.at) > now - 30 * 86_400_000);
+  // A queued notice whose wake is still fenced keeps the marker the settle reads (dhg3 C1).
+  const kept = (s.notices ?? []).filter(n => !n.queuedAt || Date.parse(n.at) > now - 30 * 86_400_000 || retained(n));
   kept.push({ id, at: isoAt(now), text, ...(expiresAt ? { expiresAt } : {}) });
-  s.notices = kept.slice(-MAX_NOTICES);
+  // Over the cap, the oldest go first, except the guarded ones.
+  let excess = kept.length - MAX_NOTICES;
+  s.notices = excess > 0 ? kept.filter(n => excess <= 0 || retained(n) || excess-- <= 0) : kept;
 }
 
 /** An approval for a field makes any older one for it moot, so the phone never applies both. */
