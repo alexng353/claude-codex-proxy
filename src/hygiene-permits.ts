@@ -110,9 +110,16 @@ export function prune(file: PermitFile, mono = monoMs()): boolean {
   if (hold && !markerLive(hold, mono)) {
     console.error(`hygiene-permits: removed a dead hold marker (pid ${(hold as HoldMarker).pid}, boot ${(hold as HoldMarker).boot.slice(0, 8)})`);
     file.hold = null;
+  } else if (hold?.holderIdle && !file.copies.some((c) => !sameProcess(c, hold))) {
+    // An idle holder keeps its marker only for registered copies (E5); the last one died
+    // without unregistering, so nobody is left to clear it (r1 Parfit M1, Boole L1).
+    console.error(`hygiene-permits: cleared an idle hold marker (pid ${hold.pid}): no live copy is registered`);
+    file.hold = null;
   }
   return JSON.stringify(file) !== before;
 }
+
+const sameProcess = (a: ProcessId, b: ProcessId) => a.boot === b.boot && a.pid === b.pid && a.start === b.start;
 
 /** Records a granted permit (§4.2 Q10). */
 export function grantPermit(file: PermitFile, permit: Omit<Permit, "id" | "boot" | "grantedAtMono" | "grantedAtWall" | "by">, mono = monoMs()): Permit {
