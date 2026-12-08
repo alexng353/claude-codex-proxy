@@ -1920,15 +1920,14 @@ const EMOJI: Record<Requirement["kind"], string> = {
 export function lockedText(requirements: Requirement[], results: string[] = [], phrase?: string, now?: number): string {
   const photos = requirements.some((r) => r.kind !== "gym");
   const gyms = requirements.filter((r) => r.kind === "gym");
-  const gym = gyms[0];
+  // One text when the misses are cleared the same way; each distinct one when they differ (a
+  // plan keeps the proof mode and tag it was made under).
+  const gymUnlocks = [...new Set(gyms.map((r) => r.unlock ?? "finish a workout at the gym in Uplifting (it counts once Uplifting syncs)"))];
   const hint = laterHint(requirements, now);
   const unlock = [
     ...(photos ? ["send a fresh photo"] : []),
-    ...(gym
-      ? [
-          (gym.unlock ?? "finish a workout at the gym in Uplifting (it counts once Uplifting syncs)") +
-            (gyms.length > 1 ? `, one workout for each of the ${gyms.length} missed sessions,` : ""),
-        ]
+    ...(gyms.length
+      ? [gymUnlocks.join(" or ") + (gyms.length > 1 ? `, one workout for each of the ${gyms.length} missed sessions,` : "")]
       : []),
   ].join(" and ");
   return [

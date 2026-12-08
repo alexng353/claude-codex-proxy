@@ -990,28 +990,26 @@ async function checkImageRecorded(
   const gymOnlyLock = gymLocked && !photoLock;
   const kinds = gymOnlyLock ? wantedKinds(state, now) : [];
   // A gym photo also goes through the hygiene check: a shower photo at the gym is still a shower photo.
-  let gym = only ? null : await gymPhoto(state, url, now, gymLocked);
+  const gym = only ? null : await gymPhoto(state, url, now, gymLocked);
   // Refusals nobody needs to read, by that lock. With a photo requirement locked, every refusal
   // shows: the photo may be for it. Under a gym-only lock, "nothing" and "a kind that isn't due"
   // are not the answer (Dec 8 13:42, BYPASS #83); "not clear enough" on a due kind still is.
-  // Otherwise, as before, "no hygiene proof visible" on a photo taken at the gym. An outage
-  // replay still tells Bubble: its chat reply is lost, so the notice is all that is heard of it.
-  const quiet = (r: ImageRecord | undefined, notice = false) => {
+  // Otherwise, as before, "no hygiene proof visible" on a photo taken at the gym.
+  const quiet = (r: ImageRecord | undefined) => {
     if (r?.verdict !== "rejected" || photoLock) return false;
-    if (gymOnlyLock && !(notice && source.thread.startsWith("outage")))
-      return !r.kind || r.kind === "none" || !kinds.includes(r.kind as ProofKind);
+    if (gymOnlyLock) return !r.kind || r.kind === "none" || !kinds.includes(r.kind as ProofKind);
     return !!gym?.atGym && r.kind === "none";
   };
   const before = state.images.length;
   const outcome = await whileChecking(statePath(), () => checkImage(state, url, source, now, only, sentAt, contextual));
   // Only a record this call added is news; a retried message returns its first verdict silently.
   const added = state.images.length > before ? state.images.at(-1) : undefined;
-  // A captioned photo the classifier found nothing in was never sent as proof: no gym line either.
-  if (gym && !gym.atGym && contextual && !added && !outcome.record) gym = null;
-  const event = added && !quiet(added, true) ? noticeEvent(added, outcome.line, state, only) : null;
+  const event = added && !quiet(added) ? noticeEvent(added, outcome.line, state, only) : null;
   if (event) pendingNotices.set(state, [...(pendingNotices.get(state) ?? []), event]);
   const result = outcome.record || state.images.length === before ? outcome : { ...outcome, record: state.images.at(-1) };
   if (!gym) return quiet(result.record) && !result.retry ? { ...result, line: null } : result;
+  // A hygiene photo that counted was not meant for the gym: no "not counted for the gym" line.
+  if (!gym.atGym && result.record?.verdict === "accepted") return result;
   let record = result.record;
   // Nothing hygiene-related was due (no record, no line, no retry): keep a gymOnly record as
   // the photo's trace. It never proved hygiene, so it is left out of the copy checks; an exact

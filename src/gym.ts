@@ -226,6 +226,8 @@ export type PlanResult = {
   holdStart?: string;
   /** Making-up only: when that Start stops holding (the lock comes back then, unless made up or past its 24 h). */
   holdUntil?: number;
+  /** Making-up only: its Finish has arrived and the workout is waiting to sync. */
+  holdSyncing?: boolean;
 };
 
 export type SessionCheck = { session: GymSession; qualifies: boolean; reason?: string };
@@ -461,7 +463,8 @@ export function evaluateGym(gym: GymState | undefined, now: number): PlanResult[
     const unfinished = started.filter((c) => !sessionFor(c));
     const open = unfinished.find((c) => now < ms(c.at) + s.maxOpenMin * MIN);
     if (open) {
-      heldStarts.add(open.clientId);
+      // Every open Start in the window is this plan's, so none of them can also hold a miss off.
+      for (const c of unfinished) if (now < ms(c.at) + s.maxOpenMin * MIN) heldStarts.add(c.clientId);
       results.push({ plan, status: "in-progress", deadline });
       continue;
     }
@@ -497,15 +500,18 @@ export function evaluateGym(gym: GymState | undefined, now: number): PlanResult[
   }
 
   // Make-ups go first to misses that still lock (newest first), then to lapsed ones (oldest first),
-  // so a session always clears a live lock when one exists.
+  // so a session always clears a live lock when one exists. "Still locks" is gymOutstanding's
+  // rule, so a travel-day or paused miss never takes the session from one that locks.
+  const pause = pauseAt(gym, now);
+  const locking = (r: PlanResult) => missLocksNow(r, now, pause);
   const misses = results
     .filter((r) => r.status === "missed")
     .sort((a, b) =>
-      missLocks(a, now) !== missLocks(b, now)
-        ? missLocks(a, now)
+      locking(a) !== locking(b)
+        ? locking(a)
           ? -1
           : 1
-        : missLocks(a, now)
+        : locking(a)
           ? ms(b.plan.start) - ms(a.plan.start)
           : ms(a.plan.start) - ms(b.plan.start),
     );
@@ -536,20 +542,22 @@ export function evaluateGym(gym: GymState | undefined, now: number): PlanResult[
   // runs from the original failure. Each Start holds one plan, and never one an in-progress plan
   // already has. Only the newest Start since the plan opened can hold: Uplifting sends no Finish
   // for a discarded workout, so an older open Start is most likely an abandoned one.
+  const finishOf = (c: GymCheckin) => gym.checkins.find((x) => x.kind === "finish" && x.clientId === c.clientId);
   const holdEnds = (c: GymCheckin) => {
     if (finishedClients.has(c.clientId)) return -Infinity;
     const open = ms(c.at) + s.maxOpenMin * MIN;
     // Uplifting sends the Finish check-in on its own and the workout later (queued offline):
     // the hold waits FINISH_SYNC_MS for it, so a qualifying Finish never re-arms the lock.
-    const finish = gym.checkins.find((x) => x.kind === "finish" && x.clientId === c.clientId);
+    // A Finish away from the gym already disqualifies the workout (baseCheck): no wait.
+    const finish = finishOf(c);
+    if (finish && readFix(gym, finish) === "away") return -Infinity;
     return finish ? Math.min(open, ms(finish.at) + FINISH_SYNC_MS) : open;
   };
   const starts = gym.checkins.filter((c) => c.kind === "start" && !isPhoto(c) && ms(c.at) <= now).sort((a, b) => ms(b.at) - ms(a.at));
-  const pause = pauseAt(gym, now);
   for (const result of misses) {
     // Only a miss that would lock now (gymOutstanding's rule): a travel-day or paused miss
     // must not take the Start from one that locks.
-    if (result.status !== "missed" || !missLocksNow(result, now, pause)) continue;
+    if (result.status !== "missed" || !locking(result)) continue;
     const opens = ms(result.plan.start) - s.earlyMin * MIN;
     const newest = starts.find((c) => ms(c.at) >= opens);
     if (!newest || heldStarts.has(newest.clientId) || !atGym(gym, newest) || !(now < holdEnds(newest))) continue;
@@ -557,6 +565,7 @@ export function evaluateGym(gym: GymState | undefined, now: number): PlanResult[
     result.status = "making-up";
     result.holdStart = newest.clientId;
     result.holdUntil = holdEnds(newest);
+    if (finishOf(newest)) result.holdSyncing = true;
   }
   return results;
 }
@@ -666,7 +675,9 @@ export function gymDueToday(gym: GymState | undefined, now: number, results?: Pl
         r.status === "in-progress"
           ? "gym session in progress (tap Finish in Uplifting)"
           : r.status === "making-up"
-            ? `gym make-up in progress for ${when(r.plan.start)} (tap Finish in Uplifting by ${clockLabel(r.holdUntil!)}; it must count, or the lock comes back)`
+            ? r.holdSyncing
+              ? `gym make-up for ${when(r.plan.start)}: Finish seen, waiting for Uplifting to sync the workout (until ${clockLabel(r.holdUntil!)}); it must count, or the lock comes back`
+              : `gym make-up in progress for ${when(r.plan.start)} (tap Finish in Uplifting by ${clockLabel(r.holdUntil!)}; it must count, or the lock comes back)`
             : now >= r.deadline
             ? `gym session at ${clockLabel(ms(r.plan.start))} (checking Uplifting)`
             : `gym session at ${clockLabel(ms(r.plan.start))} (tap Start in Uplifting at the gym by ${clockLabel(r.deadline)})`,
