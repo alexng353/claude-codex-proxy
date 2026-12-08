@@ -35,7 +35,7 @@ let clock = at(5, 30);
 let verdict = { kind: "none", confidence: 0.9, reason: "no person" };
 let sent: Array<{ id: string; thread: string; machine?: string; text: string }> = [];
 const saved: Record<string, string | undefined> = {};
-const ENV = ["HYGIENE_GATE_STATE", "HYGIENE_GATE_DISABLED_FILE", "PROXY_STATE_DIR", "PROXY_API_KEY", "PROXY_NATIVE_ENGINE", "HYGIENE_GATE_REMOTE", "HYGIENE_GATE_MACHINES", "PLATE_ACTIVITY_CONFIG"];
+const ENV = ["HYGIENE_GATE_STATE", "HYGIENE_GATE_DISABLED_FILE", "PROXY_STATE_DIR", "PROXY_API_KEY", "PROXY_NATIVE_ENGINE", "HYGIENE_GATE_REMOTE", "HYGIENE_GATE_MACHINES", "HYGIENE_GATE_MACHINE", "PLATE_ACTIVITY_CONFIG"];
 
 beforeAll(() => {
   root = mkdtempSync(join(tmpdir(), "hygiene-x1-"));
@@ -43,6 +43,9 @@ beforeAll(() => {
   process.env.PROXY_API_KEY = KEY;
   process.env.PROXY_NATIVE_ENGINE = "1";
   process.env.HYGIENE_GATE_MACHINES = "arch";
+  // The fixture was recorded on forge. Unpinned, localMachine() is hostname(): on arch the
+  // follower-hop row's origin "arch" is local and its held entry has no `machine`.
+  process.env.HYGIENE_GATE_MACHINE = "forge";
   process.env.PLATE_ACTIVITY_CONFIG = join(root, "no-plate.json");
   delete process.env.HYGIENE_GATE_REMOTE;
 });
