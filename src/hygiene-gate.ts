@@ -382,6 +382,7 @@ function saveState(state: GateState): void {
     sendNotices(state);
     return;
   }
+  runTestHooks.beforeSave?.();
   // A run commits once: a later save replaces what it staged.
   if (run.staged) return stageSave(run, state);
   const path = statePath();
@@ -450,6 +451,9 @@ function conflicting(next: GateState, old: GateState, open: Permit[]): Permit[] 
   const newly = new Set([...withheldShas(view)].filter((sha) => !before.has(sha)));
   return open.filter((p) => (p.kind === "release" && arms) || p.shas.some((sha) => newly.has(sha)));
 }
+
+/** Tests only (X-3, Z-1): the save path and the conflict check, which nothing else may call. */
+export const testOnlyRunInternals = { saveState: (state: GateState) => saveState(state), conflicting };
 
 /**
  * Photo verdicts waiting for their state to be saved. Keyed by the state

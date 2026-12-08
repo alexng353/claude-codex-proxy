@@ -12,6 +12,9 @@ import { callHygieneTool, setHygieneFetcher } from "../src/hygiene-mcp";
 import { deliverForOutage } from "../src/hygiene-remote";
 import { DEFAULT_GYM_SETTINGS } from "../src/gym";
 import { zonedTime } from "../src/hygiene";
+import { setRunTestHooks } from "../src/hygiene-run";
+import { dlopen, FFIType } from "bun:ffi";
+import { closeSync, constants, openSync } from "node:fs";
 import type { ResponsesRequest, ResponseInputItem } from "../src/types";
 
 const THREAD = "01111111-1111-4111-8111-111111111111";
@@ -818,4 +821,45 @@ test("intake off keeps the base quick reply for ASK-shaped text during a photo c
     expect(disk().asks).toBeUndefined();
     await flushWakes();
   } finally { rmSync(marker, { force: true }); }
+});
+
+describe("dhg3 X-7 / T-13: an ASK save that fails at its staged commit", () => {
+  // The permit lock taken from another open file, as a peer proxy copy holds it: the ASK save stages.
+  const libc = dlopen("libc.so.6", { flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 } });
+  function stageFirstSave(failCommit: boolean) {
+    let fd = -1;
+    setRunTestHooks({
+      beforeSave: () => {
+        if (fd >= 0) return;
+        fd = openSync(join(process.env.PROXY_STATE_DIR!, "hygiene-permits.lock"), constants.O_RDWR | constants.O_CREAT, 0o600);
+        expect(libc.symbols.flock(fd, 2 | 4)).toBe(0);
+        setTimeout(() => closeSync(fd), 50);
+      },
+      ...(failCommit ? { commitWrite: () => { throw new Error("EIO: injected commit failure"); } } : {}),
+    });
+  }
+  afterEach(() => setRunTestHooks({}));
+  const REFUSAL = { action: "respond", text: "Item ask could not be confirmed. Use ASK STATUS before retrying. Still locked.", restrictedAsk: true };
+
+  for (const [route, origin] of [["Codex gateRequest", {}], ["native prepare's gateRequest", { deferOutageDelivery: true }]] as const)
+    test(`${route}: the restricted refusal, never the outage forward; no ask wake becomes sendable`, async () => {
+      stageFirstSave(true);
+      const started = Date.now();
+      const decision = await gateRequest(req(`ASK ${SLOT} excuse: I am ill`), origin);
+      setRunTestHooks({});
+      expect(decision).toEqual(REFUSAL);
+      // T-13: the same latency class as today's synchronous failure (one short lock wait).
+      expect(Date.now() - started).toBeLessThan(1_000);
+      expect(disk().asks ?? []).toHaveLength(0);
+      const held = JSON.parse(readFileSync(join(process.env.PROXY_STATE_DIR!, "hygiene-held.json"), "utf8"));
+      expect(held.wakes.filter((w: any) => w.ask)).toHaveLength(0);
+    });
+
+  test("control: a staged ASK whose commit succeeds gets its answer", async () => {
+    stageFirstSave(false);
+    expect(reply(await gateRequest(req(`ASK ${SLOT} excuse: I am ill`)))).toContain("Ask queued for Bubble");
+    expect(disk().asks).toHaveLength(1);
+    const held = JSON.parse(readFileSync(join(process.env.PROXY_STATE_DIR!, "hygiene-held.json"), "utf8"));
+    expect(held.wakes.filter((w: any) => w.ask && !w.fence)).toHaveLength(1);
+  });
 });

@@ -119,6 +119,8 @@ export function processLive(id: ProcessId): boolean {
 // ---- Test seams ----
 
 export type RunTestHooks = {
+  /** Called at the start of every save inside a run (a test can take the permit lock there). */
+  beforeSave?: () => void;
   /** Awaited once at the start of a staged run's commit step. */
   beforeCommit?: () => void | Promise<void>;
   /** Called right before the commit's write; a throw is the commit failing. */
