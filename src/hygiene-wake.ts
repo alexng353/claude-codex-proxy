@@ -16,7 +16,7 @@
  * that arrives while a photo is being checked must be recorded without
  * waiting for the gate's lock, which the check holds.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
@@ -58,6 +58,11 @@ export type HeldMessage = {
   /** Message key (messageKeys), so a retried request is held once. */
   key: string;
   at: string;
+  /**
+   * This hold's own id, given once when the store first records it (dhg3 M1 r2 B-H2): a key
+   * and a wall time can both repeat, an id never does. Absent on holds an older copy made.
+   */
+  id?: string;
   text: string;
   askId?: string;
   /** Images or files that were not proof photos. */
@@ -156,7 +161,7 @@ export function holdMessage(statePath: string, message: HeldMessage, checked = f
       if (store.held.some((h) => h.thread === message.thread && h.key === message.key)) return;
       // The router path reaches the gate unscrubbed; the wake must not carry a secret back out.
       const { machine: _, ...rest } = message;
-      store.held.push({ ...rest, ...(machine ? { machine } : {}), text: scrubText(message.text).slice(0, MAX_TEXT) });
+      store.held.push({ ...rest, id: rest.id ?? randomUUID(), ...(machine ? { machine } : {}), text: scrubText(message.text).slice(0, MAX_TEXT) });
     }, checked);
   } catch (error) {
     if (checked) throw error;
@@ -261,11 +266,13 @@ export type ReleasePlan = {
 
 export const heldKey = (h: { thread: string; key: string }) => `${h.thread}/${h.key}`;
 /**
- * What a note's `covers` names: one held record, by its key and the time it was held. A
- * message key repeats once the history that counted earlier copies is gone (compaction,
- * a rebuilt input), so a key alone would swallow a later hold of the same text (r1 C-H1).
+ * What a note's `covers` names: one held record. A message key repeats once the history
+ * that counted earlier copies is gone (compaction, a rebuilt input), so a key alone would
+ * swallow a later hold of the same text (r1 C-H1); a wall time can repeat too (a clock
+ * stepped back), so a hold with an id is named by it (r2 B-H2). A hold an older copy made
+ * has no id and keeps its `@at` name, which covers already on disk use.
  */
-export const coverKey = (h: { thread: string; key: string; at: string }) => `${heldKey(h)}@${h.at}`;
+export const coverKey = (h: { thread: string; key: string; at: string; id?: string }) => (h.id ? `${heldKey(h)}#${h.id}` : `${heldKey(h)}@${h.at}`);
 
 /** Every held record (`coverKey`) a held-messages note in `state` covers. */
 export function coveredKeys(state: { notes?: Array<{ covers?: string[] }> } | null | undefined): Set<string> {
@@ -449,8 +456,12 @@ function fenceEnded(fence: Fence): boolean {
  * The look before the lock is a hint only. The fenced entries are chosen, and the state file
  * read, after the lock is taken (r1 O-H1): a marker can be set only after its wake's append,
  * which needs this lock, so no marker can turn on behind the decision. A peer that adopted
- * and committed before the lock is seen with its marker on disk. An unreadable state file
- * decides nothing; a throw leaves the entries fenced for the next flush to retry.
+ * and committed before the lock is seen with its marker on disk.
+ *
+ * Only the entries whose run had ended before the read are decided (r2 B-H1). An owner that
+ * appended earlier can still save its marker, and die, after the read; it is left fenced for
+ * the next pass, which reads the state again. An unreadable state file decides nothing; a
+ * throw leaves the entries fenced for the next flush to retry.
  */
 export function settleFences(statePath: string): void {
   const path = storePath(statePath);
@@ -466,12 +477,13 @@ export function settleFences(statePath: string): void {
   if (!(decide && peek.wakes.some(ended)) && !peek.held.some((h) => covered.has(coverKey(h)))) return;
   settleTestHook?.("peek");
   update(path, (store) => {
-    const disk = decide && store.wakes.some(ended) ? readStateBytes(statePath) : null;
+    const ripe = new Set(decide ? store.wakes.filter(ended) : []);
+    const disk = ripe.size ? readStateBytes(statePath) : null;
     settleTestHook?.("read");
     if (decide && disk) {
       for (const key of coveredKeys(disk as { notes?: Array<{ covers?: string[] }> })) covered.add(key);
       store.wakes = store.wakes.filter((w) => {
-        if (!w.fence || !fenceEnded(w.fence)) return true;
+        if (!ripe.has(w) || !w.fence) return true;
         if (!decide(w.fence.ref, disk)) return false;
         delete w.fence;
         return true;

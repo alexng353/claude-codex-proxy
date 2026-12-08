@@ -152,11 +152,12 @@ async function play(route: string, steps: Step[], dir: string) {
   return { answers, state, held: existsSync(heldPath) ? readFileSync(heldPath, "utf8") : null, sent: [...sent] };
 }
 
-/** The held store with its wakes in id order (see the header). */
+/** The held store with its wakes in id order (see the header), less each hold's new random `id` (M2, r2 B-H2). */
 const heldView = (raw: string | null) => {
   if (raw === null) return null;
   const store = JSON.parse(raw);
   store.wakes.sort((a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id));
+  for (const held of store.held ?? []) delete held.id;
   return store;
 };
 
