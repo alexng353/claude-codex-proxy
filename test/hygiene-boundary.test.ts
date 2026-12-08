@@ -149,8 +149,14 @@ const SITES: Record<string, BoundaryKind | "none"> = {
   "evaluateGym: ms(c.session.start) >= opens &&": "none",
   "evaluateGym: ms(c.session.end) >= madeAt &&": "none",
   "evaluateGym: ms(c.session.start) <= now,": "gym",
+  // Late make-up hold (main 979ef31): a Start's open hours, its `at`, and the hold's end.
+  "evaluateGym: for (const c of unfinished) if (now < ms(c.at) + s.maxOpenMin * MIN) heldStarts.add(c.clientId);": "gym",
+  'evaluateGym: const starts = gym.checkins.filter((c) => c.kind === "start" && !isPhoto(c) && ms(c.at) <= now).sort((a, b) => ms(b.at) - ms(a.at));': "gym",
+  "evaluateGym: const newest = starts.find((c) => ms(c.at) >= opens);": "none",
+  "evaluateGym: if (!newest || heldStarts.has(newest.clientId) || !atGym(gym, newest) || !(now < holdEnds(newest))) continue;": "gym",
   "gymOutstanding: if (!gym?.syncedAt || gym.syncError || now - ms(gym.syncedAt) > FRESH_READ_MS) return [];": "gym-fresh",
-  "gymOutstanding: (!pause || ms(r.plan.start) <= ms(pause.at)),": "none",
+  // gymOutstanding's filter moved into missLocksNow (979ef31); its 24 h is missLocks's.
+  "missLocksNow: return missLocks(r, now) && !inTransit(r.deadline) && !inTransit(r.failedAt ?? r.deadline) && (!pause || ms(r.plan.start) <= ms(pause.at));": "none",
   "inTransit: return transitWindows.some(([from, to]) => from < ms && ms < to);": "zone",
   "itemStopped: return (!!cancelled && Date.parse(cancelled.at) <= now) ||": "stop",
   "itemStopped: !!state.suspensions?.some(s => s.item === item && !s.resolvedAt && Date.parse(s.at) <= now);": "stop",

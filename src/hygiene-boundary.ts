@@ -13,7 +13,7 @@
  * Any value that does not parse makes the result unbounded (`null`): no permit, no fail-open.
  * Call it under the state's own zones (`withZones`).
  */
-import { DEFAULT_GYM_SETTINGS, evaluateGym, FRESH_READ_MS, LOCK_MAX_MS } from "./gym";
+import { DEFAULT_GYM_SETTINGS, evaluateGym, FINISH_SYNC_MS, FRESH_READ_MS, LOCK_MAX_MS } from "./gym";
 import { addDays, localTime, MORNING_MINUTE, moveDeadline, zonedTime, type GateState } from "./hygiene";
 
 export type BoundaryKind =
@@ -69,6 +69,8 @@ export function boundaryValues(state: GateState, now: number): Array<{ kind: Bou
       add("gym", r.deadline);
       if (r.failedAt !== undefined) add("gym", r.failedAt);
       add("gym", (r.failedAt ?? r.deadline) + LOCK_MAX_MS);
+      // A late make-up hold (979ef31): the lock comes back when it ends.
+      if (r.holdUntil !== undefined) add("gym", r.holdUntil);
     }
     for (const p of gym.pauses ?? []) {
       iso("gym", p.from);
@@ -81,6 +83,8 @@ export function boundaryValues(state: GateState, now: number): Array<{ kind: Bou
     for (const c of gym.checkins ?? []) {
       iso("gym", c.at);
       add("gym", Date.parse(c.at) + maxOpenMin * 60_000);
+      // A Finish holds a late make-up FINISH_SYNC_MS for its workout to sync.
+      if (c.kind === "finish") add("gym", Date.parse(c.at) + FINISH_SYNC_MS);
     }
     for (const s of gym.sessions ?? []) iso("gym", s.start);
     // B-gym-fresh: a read goes stale (only ever an unlock; kept to stay conservative).
