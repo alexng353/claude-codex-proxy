@@ -8,7 +8,9 @@
  * - B-unbounded: an unparsable value makes the boundary unbounded.
  */
 import { describe, expect, test } from "bun:test";
-import { FRESH_READ_MS } from "../src/gym";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { evaluateGym, FRESH_READ_MS, gymOutstanding, type GymState } from "../src/gym";
 import { addDays, emptyState, withZones, zonedTime, type GateState } from "../src/hygiene";
 import { boundaryValues, nextBoundary, type BoundaryKind } from "../src/hygiene-boundary";
 import { testOnlyRunInternals } from "../src/hygiene-gate";
@@ -175,6 +177,37 @@ test("B-source: every time comparison reachable from armed has a kind, and the m
   const kinds = new Set(Object.values(SITES).filter((k) => k !== "none"));
   for (const row of ROWS) kinds.delete(row.kind);
   expect([...kinds]).toEqual([]);
+});
+
+// ---- B-9b: the late make-up hold (main 979ef31, hygiene-gym-photo-judge) ----
+
+describe("B-9b: a late make-up hold's end is a gym boundary", () => {
+  // Dec 8 (upstream's fixture): plan 09:00 local missed at 20:30Z; the 19:34Z Start at the gym
+  // holds the lock off. A Finish check-in at 20:40Z with no workout synced holds 30 min more
+  // (FINISH_SYNC_MS), so the lock comes back at 21:10Z: armed can change there.
+  const fixture = (now: number): GateState => {
+    const gym = JSON.parse(readFileSync(join(import.meta.dir, "fixtures", "gym-photo-dec8-1342.json"), "utf8")).gym as GymState;
+    gym.syncedAt = gym.readAt = iso(now - 30_000);
+    const start = gym.checkins.find((c) => c.kind === "start" && c.at.startsWith("2026-12-08"))!;
+    gym.checkins.push({ ...start, kind: "finish", at: "2026-12-08T20:40:00.000Z" });
+    return { ...emptyState("2026-12-08T08:00:00.000Z"), gym } as GateState;
+  };
+  const b = Date.parse("2026-12-08T21:10:00.000Z");
+  const status = (s: GateState, now: number) => evaluateGym(s.gym, now).find((r) => r.plan.id === "2026-12-08-1")!.status;
+
+  test("the hold ends at Finish + 30 min: making-up before, a lock at it", () => {
+    expect(status(fixture(b - 1), b - 1)).toBe("making-up");
+    expect(gymOutstanding(fixture(b - 1).gym, b - 1)).toEqual([]);
+    expect(status(fixture(b), b)).toBe("missed");
+    expect(gymOutstanding(fixture(b).gym, b).length).toBe(1);
+  });
+
+  test("5 s before it: the boundary is the hold's end, so a permit is refused", () => {
+    const s = fixture(b - 5_000);
+    expect(boundaryValues(s, b - 5_000).some((v) => v.kind === "gym" && v.at === b)).toBe(true);
+    expect(boundary(s, b - 5_000)).toBe(b);
+    expect(permitted(s, b - 5_000)).toBe(false);
+  });
 });
 
 // ---- B-oracle ----
