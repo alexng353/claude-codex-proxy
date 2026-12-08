@@ -2153,16 +2153,49 @@ function checkingReply(
 const BATCHED_NOTE =
   "(not from Alex) An agent or script report arrived in the same message as Alex's gate command; the gate already answered that command. The full report is in this chat just above: read it and handle it.";
 
+/** L7 (design-r5 §3.2): the legacy decision, unchanged; only its request reads are passed in. */
 async function decideHumanTurn(
   request: ResponsesRequest,
   turn: Extract<ReturnType<typeof classifyTurn>, { type: "human" }>,
   origin: GateOrigin,
 ): Promise<GateDecision> {
+  const keys = messageKeys(request.input as ResponseInputItem[]);
+  const thread = request.prompt_cache_key ?? "";
+  const outcome = await decideHuman(turn, {
+    thread,
+    keyFor: (item) => keys.get(item),
+    askTextFor: (item) => newestAskText(request, item),
+    holdAskBatch: (state, now) => holdAskBatch(request, turn.newest, origin, state, now),
+    hold: (held) => holdMessage(statePath(), { thread, machine: origin.machine, ...held }),
+  }, origin);
+  return "through" in outcome ? forward(reapply(request, outcome.through)) : outcome;
+}
+
+/** What `decideHuman` reads of the turn's request, and where it holds a message. */
+export type HumanIO = {
+  thread: string;
+  /** The message key of the input item at an index (`messageKeys`). */
+  keyFor: (item: number) => string | undefined;
+  /** An ASK command's text at an input index (`newestAskText`; "" when none). */
+  askTextFor: (item: number) => string;
+  /** Checked holds for an ASK batched with other messages (`holdAskBatch`). */
+  holdAskBatch: (state: GateState, now: number) => void;
+  /** Holds a message for the release: the held store (legacy) or a daemon hold (admit, §9.1). */
+  hold: (held: { key: string; at: string; text: string; attachments: number }) => void;
+};
+
+/**
+ * The gate's decision on a human turn (L7). A respond answers here; a turn let through comes
+ * back as `{through: state}`, the state it was decided on, for the caller to apply.
+ */
+async function decideHuman(
+  turn: Extract<ReturnType<typeof classifyTurn>, { type: "human" }>,
+  io: HumanIO,
+  origin: GateOrigin,
+): Promise<GateDecision | { through: GateState }> {
   const state = structuredClone(loadState());
   const now = deps.now();
-  const input = request.input as ResponseInputItem[];
-  const thread = request.prompt_cache_key ?? "";
-  const keys = messageKeys(input);
+  const thread = io.thread;
   let dirty = false;
   let gymOpened = false;
   // A move whose day ended unkept is charged first, so this turn carries its note.
@@ -2176,8 +2209,8 @@ async function decideHumanTurn(
   // after the reply wakes the chat for the report instead of dropping it.
   const holdBatched = () => {
     if (turn.own === turn.text) return;
-    const key = keys.get(turn.newest) ?? "";
-    holdMessage(statePath(), { thread, machine: origin.machine, key, at: new Date(now).toISOString(), text: BATCHED_NOTE, attachments: 0 });
+    const key = io.keyFor(turn.newest) ?? "";
+    io.hold({ key, at: new Date(now).toISOString(), text: BATCHED_NOTE, attachments: 0 });
   };
   if (!turn.images.length && (isBareBypass(turn.own) || (locked && isBypassAttempt(turn.own)))) {
     const text = bypassReply(state, now, turn.own);
@@ -2204,14 +2237,14 @@ async function decideHumanTurn(
     return { action: "respond", text };
   }
 
-  const askCommand = parseAsk(newestAskText(request, turn.newest));
+  const askCommand = parseAsk(io.askTextFor(turn.newest));
   const lines: string[] = [];
   let attachments = 0;
   for (const image of turn.images) {
     const before = state.images.length;
     const attachmentsBefore = state.contextualImages?.length ?? 0;
-    const captioned = !!newestAskText(request, image.item);
-    const outcome = await checkImageRecorded(state, image.url, { thread, key: keys.get(image.item) ?? "" }, now, undefined, undefined, captioned);
+    const captioned = !!io.askTextFor(image.item);
+    const outcome = await checkImageRecorded(state, image.url, { thread, key: io.keyFor(image.item) ?? "" }, now, undefined, undefined, captioned);
     if ((state.contextualImages?.length ?? 0) !== attachmentsBefore) dirty = true;
     if (outcome.line) lines.push(outcome.line);
     if (!outcome.record || !isWithheld(outcome.record)) attachments++;
@@ -2226,15 +2259,15 @@ async function decideHumanTurn(
       // A staged save that fails at its commit answers with the same refusal (§4.4.2, E2).
       return withSavePolicy({ kind: "result", value: refusal }, (): GateDecision => {
       // Checked holds precede both the admission reservation and its outbox entry.
-      holdAskBatch(request, turn.newest, origin, state, now);
+      io.holdAskBatch(state, now);
       reconcileAsks(state, now);
       let answer: string;
       if (askCommand.kind === "status") answer = askStatusText(state);
       else if (askCommand.kind === "retry") answer = retryAsk(state, askCommand.id, now);
       else {
-        const result = admitAsk(state, askCommand, { thread, ...(origin.machine ? { machine: origin.machine } : {}) }, keys.get(turn.newest) ?? "", now);
+        const result = admitAsk(state, askCommand, { thread, ...(origin.machine ? { machine: origin.machine } : {}) }, io.keyFor(turn.newest) ?? "", now);
         answer = result.text;
-        if (result.ask) linkAskFallback(statePath(), thread, keys.get(turn.newest) ?? "", result.ask.id);
+        if (result.ask) linkAskFallback(statePath(), thread, io.keyFor(turn.newest) ?? "", result.ask.id);
       }
       saveState(state);
       for (const ask of state.asks ?? []) if (askPending(ask)) queueAskWake(statePath(), ask, ASK_OWNER);
@@ -2248,10 +2281,8 @@ async function decideHumanTurn(
   if (due.length && !bypassActive(state, now)) {
     const { words, changed } = lockPhrase(state, due, now);
     if (dirty || changed) saveState(state);
-    holdMessage(statePath(), {
-      thread,
-      machine: origin.machine,
-      key: keys.get(turn.newest) ?? "",
+    io.hold({
+      key: io.keyFor(turn.newest) ?? "",
       at: new Date(now).toISOString(),
       text: turn.text,
       attachments,
@@ -2262,7 +2293,7 @@ async function decideHumanTurn(
   if (!due.length && retire(state.bypass)) dirty = true;
 
   // Let the turn through, once per thread telling the model about open debts.
-  const newestKey = keys.get(turn.newest);
+  const newestKey = io.keyFor(turn.newest);
   // The gate can also open without a photo here (an overdue slot ages out).
   const reason = lines.some((line) => line.startsWith("✅")) ? "photo accepted" : gymOpened ? "gym photo" : "gate clear";
   const released = release(state, now, reason, thread || undefined);
@@ -2296,7 +2327,7 @@ async function decideHumanTurn(
     }
   }
   if (dirty) saveState(state);
-  return forward(reapply(request, state));
+  return { through: state };
 }
 
 // ---- Status and ruling ----
