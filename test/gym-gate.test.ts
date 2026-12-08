@@ -438,7 +438,7 @@ describe("gym on the gate", () => {
     // The turn reads Uplifting first: nothing there, so the plan is missed.
     expect(await reply("hi")).toBe(
       "💪 gate armed: gym session planned Thu, Nov 5 18:00 (no Start at the gym by 18:30)\n" +
-        "Log a gym session in Uplifting (Start and Finish at the gym, or send a photo taken at the gym with location on) to unlock, or reply BYPASS maple river otter.",
+        "Finish a workout at the gym in Uplifting (at least 45 min and 6 sets; it counts once Uplifting syncs) to unlock, or reply BYPASS maple river otter.",
     );
     expect(reads).toBeGreaterThan(0);
 

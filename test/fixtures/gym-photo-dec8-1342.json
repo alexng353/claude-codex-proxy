@@ -1,0 +1,147 @@
+{
+  "version": 1,
+  "startsAt": "2026-10-07T12:00:00.000Z",
+  "weighInStartsAt": "2026-10-14T12:00:00.000Z",
+  "creatineStartsAt": "2026-11-03T12:00:00.000Z",
+  "zones": [
+    {
+      "zone": "America/Vancouver",
+      "from": "2026-12-03T03:24:18.508Z",
+      "seenAt": "2026-12-08T20:31:23.674Z"
+    }
+  ],
+  "images": [],
+  "filled": {
+    "2026-12-07/morning-teeth": "2026-12-07T15:10:14.006Z",
+    "2026-12-07/morning-weight": "2026-12-07T15:11:34.987Z",
+    "2026-12-07/morning-creatine": "2026-12-07T15:19:17.681Z",
+    "2026-12-07/shower": "2026-12-07T19:21:21.383Z",
+    "2026-12-07/night-teeth": "2026-12-08T08:01:00.405Z"
+  },
+  "bypass": {
+    "count": 82,
+    "until": null,
+    "history": []
+  },
+  "delay": {
+    "count": 0,
+    "until": null,
+    "day": null,
+    "history": []
+  },
+  "debts": [],
+  "notes": [],
+  "extraGatedTriggers": [],
+  "moves": [
+    {
+      "slot": "2026-12-08/morning-teeth",
+      "from": "2026-12-08T12:00:00.000Z",
+      "to": "2026-12-08T20:00:00.000Z",
+      "by": "chat:fixture",
+      "at": "2026-12-08T16:41:27.383Z"
+    },
+    {
+      "slot": "2026-12-08/morning-weight",
+      "from": "2026-12-08T12:00:00.000Z",
+      "to": "2026-12-08T20:00:00.000Z",
+      "by": "chat:fixture",
+      "at": "2026-12-08T16:41:27.383Z"
+    },
+    {
+      "slot": "2026-12-08/morning-creatine",
+      "from": "2026-12-08T12:00:00.000Z",
+      "to": "2026-12-08T20:00:00.000Z",
+      "by": "chat:fixture",
+      "at": "2026-12-08T16:41:27.383Z"
+    },
+    {
+      "slot": "2026-12-08/morning-weight",
+      "from": "2026-12-08T20:00:00.000Z",
+      "to": "2026-12-08T22:00:00.000Z",
+      "by": "chat:fixture",
+      "at": "2026-12-08T20:03:17.611Z"
+    },
+    {
+      "slot": "2026-12-08/morning-creatine",
+      "from": "2026-12-08T20:00:00.000Z",
+      "to": "2026-12-08T22:00:00.000Z",
+      "by": "chat:fixture",
+      "at": "2026-12-08T20:03:17.611Z"
+    }
+  ],
+  "skips": [
+    {
+      "day": "2026-12-08",
+      "item": "morning-teeth",
+      "at": "2026-12-08T19:45:38.623Z",
+      "by": "fixture",
+      "reason": "fixture"
+    }
+  ],
+  "gym": {
+    "settings": {
+      "proof": "workout-tag"
+    },
+    "plans": [
+      {
+        "id": "2026-12-08-1",
+        "start": "2026-12-08T16:00:00.000Z",
+        "graceMin": 30,
+        "proof": "workout-tag",
+        "tagPattern": "gold",
+        "status": "planned",
+        "createdAt": "2026-12-03T10:30:00.114Z",
+        "note": "lower",
+        "log": [
+          {
+            "at": "2026-12-03T10:30:00.114Z",
+            "action": "add",
+            "to": "2026-12-08T16:00:00.000Z",
+            "by": "gym-schedule (Alex 19:36 Nov 5)",
+            "note": "lower"
+          }
+        ]
+      }
+    ],
+    "sessions": [
+      {
+        "id": "62faa631-baa0-4b0a-832d-5418a41c868d",
+        "clientId": "f77b4c93-1c5f-4aec-b8a5-d908de8abc09",
+        "start": "2026-12-07T17:33:39.445Z",
+        "end": "2026-12-07T18:38:09.407Z",
+        "sets": 16,
+        "seenAt": "2026-12-07T18:38:20.923Z",
+        "gymTag": "Gold’s Gym West Broadway"
+      }
+    ],
+    "checkins": [
+      {
+        "clientId": "f77b4c93-1c5f-4aec-b8a5-d908de8abc09",
+        "kind": "start",
+        "at": "2026-12-07T17:33:39.445Z",
+        "distanceM": 34,
+        "accuracyM": 22,
+        "receivedAt": "2026-12-07T17:33:55.940Z"
+      },
+      {
+        "clientId": "f77b4c93-1c5f-4aec-b8a5-d908de8abc09",
+        "kind": "finish",
+        "at": "2026-12-07T18:38:09.407Z",
+        "distanceM": 3,
+        "accuracyM": 13,
+        "receivedAt": "2026-12-07T18:38:20.923Z"
+      },
+      {
+        "clientId": "e7730bf9-2290-416f-8c0b-b136b61c72bc",
+        "kind": "start",
+        "at": "2026-12-08T19:34:09.810Z",
+        "distanceM": 4,
+        "accuracyM": 26,
+        "receivedAt": "2026-12-08T19:35:52.172Z"
+      }
+    ],
+    "pauses": [],
+    "syncedAt": "2026-12-08T20:41:52.000Z",
+    "readAt": "2026-12-08T20:41:52.000Z"
+  }
+}

@@ -548,9 +548,21 @@ export const when = (iso: string) => {
   return `${date} ${clockLabel(at)}${zone ? ` ${zone}` : ""}`;
 };
 
-export type GymRequirement = { slot: string; kind: "gym"; label: string };
+/** `unlock`: what clears a lock (gymOutstanding), for the lock text. */
+export type GymRequirement = { slot: string; kind: "gym"; label: string; unlock?: string };
 
 export const gymSlot = (planId: string) => `gym/${planId}`;
+
+/**
+ * What clears a missed plan: a make-up session (evaluateGym). A photo alone never does, so the
+ * lock must not promise one (Dec 8 13:42: "send a photo taken at the gym" sent Alex a selfie
+ * the gate could not use).
+ */
+export function makeUpText(gym: GymState | undefined, plan: GymPlan): string {
+  const s = gymSettings(gym);
+  const tagged = (plan.proof ?? s.proof) === "workout-tag" ? `tagged ${s.gym.name}, ` : "";
+  return `finish a workout at the gym in Uplifting (${tagged}at least ${s.minMinutes} min and ${s.minSets} sets; it counts once Uplifting syncs)`;
+}
 
 /** Polls run every 2 minutes; a read older than this can't lock the gate. */
 export const FRESH_READ_MS = 10 * MIN;
@@ -584,6 +596,7 @@ export function gymOutstanding(gym: GymState | undefined, now: number, results?:
       slot: gymSlot(r.plan.id),
       kind: "gym" as const,
       label: `gym session planned ${when(r.plan.start)} (${r.reason})`,
+      unlock: makeUpText(gym, r.plan),
     }));
 }
 

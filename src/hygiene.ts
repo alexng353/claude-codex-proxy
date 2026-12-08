@@ -478,6 +478,8 @@ export type Requirement = {
   label: string;
   /** Penance only: what the photo must show. */
   description?: string;
+  /** Gym only: what clears it (gym.ts makeUpText). */
+  unlock?: string;
 };
 
 const slot = {
@@ -1910,11 +1912,11 @@ const EMOJI: Record<Requirement["kind"], string> = {
 /** `phrase`: this lock's three BYPASS words; the gate always passes them, and `now` for the LATER hint. */
 export function lockedText(requirements: Requirement[], results: string[] = [], phrase?: string, now?: number): string {
   const photos = requirements.some((r) => r.kind !== "gym");
-  const gym = requirements.some((r) => r.kind === "gym");
+  const gym = requirements.find((r) => r.kind === "gym");
   const hint = laterHint(requirements, now);
   const unlock = [
     ...(photos ? ["send a fresh photo"] : []),
-    ...(gym ? ["log a gym session in Uplifting (Start and Finish at the gym, or send a photo taken at the gym with location on)"] : []),
+    ...(gym ? [gym.unlock ?? "finish a workout at the gym in Uplifting (it counts once Uplifting syncs)"] : []),
   ].join(" and ");
   return [
     ...results,
