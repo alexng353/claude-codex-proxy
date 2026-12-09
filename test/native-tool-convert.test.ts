@@ -3,7 +3,8 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resetAccountState } from "../src/accounts";
-import { closeIdleWorkers, runClaude } from "../src/claude";
+import * as claudeModule from "../src/claude";
+import { closeIdleWorkers, runClaude, runIsolatedClaude } from "../src/claude";
 import { serializeItem } from "../src/request";
 import { responseObject } from "../src/responses";
 import type { ResponseInputItem, ResponsesRequest } from "../src/types";
@@ -44,7 +45,8 @@ type InQuery =
   | "refused-other-name" // is_error, a refusal naming another tool
   | "refused-blocks" // is_error, the refusal as a text-block array with no tag around it
   | "refusal-quoted" // is_error, other text that quotes the full refusal
-  | "refusal-quoted-blocks"; // is_error, text blocks: other text, then the full refusal
+  | "refusal-quoted-blocks" // is_error, text blocks: other text, then the full refusal
+  | "refusal-suffixed"; // is_error, the bare refusal with more text after it
 // rawInput: the tool_use input written into the stdout line verbatim, so a number
 // reaches the proxy as the model wrote it (the fake's own JSON would round it first).
 type Native = { name: string; input?: unknown; rawInput?: string; result?: InQuery };
@@ -182,6 +184,7 @@ function resultFor(native, id) {
     case "refused-blocks": return { type: "tool_result", tool_use_id: id, is_error: true, content: [{ type: "text", text: "${NO_SUCH_TOOL}: " + native.name }] };
     case "refusal-quoted": return { type: "tool_result", tool_use_id: id, is_error: true, content: "hook said: " + refusal(native.name) + " (not ours)" };
     case "refusal-quoted-blocks": return { type: "tool_result", tool_use_id: id, is_error: true, content: [{ type: "text", text: "hook said:" }, { type: "text", text: refusal(native.name) }] };
+    case "refusal-suffixed": return { type: "tool_result", tool_use_id: id, is_error: true, content: "${NO_SUCH_TOOL}: " + native.name + " (blocked by hook)" };
     default: return undefined;
   }
 }
@@ -418,7 +421,7 @@ test("only the verbatim name or mcp__server__tool converts; other spellings are 
 test("only an is_error 'No such tool available: <its name>' result on its own id counts as refused", async () => {
   for (const result of [
     "ran", "error", "none", "refused-other-id", "ok-with-refusal-text", "refused-other-name",
-    "refusal-quoted", "refusal-quoted-blocks",
+    "refusal-quoted", "refusal-quoted-blocks", "refusal-suffixed",
   ] as const) {
     const { output, messages } = await play([
       { native: [{ name: "exec_command", input: { cmd: "ls" }, result }], text: "" },
@@ -790,27 +793,30 @@ test("H4: StructuredOutput with tool_calls and text: answer-has-calls wins, noth
   expect(reasons()).toEqual(["exec_command:nudged:answer-has-calls"]);
 });
 
-test("answer-level reasons apply in order: disabled, answer-has-calls, fallback, has-text, other-native, not-one-batch, duplicate", async () => {
+test("answer-level reasons apply in order: disabled, answer-has-calls, fallback, has-text, text-earlier, other-native, not-one-batch, duplicate", async () => {
   const twoMessagesDuplicate: Native[] = [
     { name: "exec_command", input: { cmd: "ls" } },
     { name: "exec_command", input: { cmd: "ls" } },
   ];
   const withUnmatched: Native[] = [...twoMessagesDuplicate, { name: "WebFetch", input: {} }];
   const call = { name: "apply_patch", arguments: PATCH };
+  // An earlier answer in the request with text and no natives (corrected for an unknown tool).
+  const spoke: Step = { text: "Hold on, checking first.", tool_calls: [{ name: "no_such_codex_tool", arguments: "{}" }] };
   // Each row satisfies its own reason and every reason after it, so only the order picks it.
-  const rows: Array<[string, Step, string | undefined]> = [
-    ["disabled", { native: withUnmatched, batch: "two-messages", text: "t", fallback: true, tool_calls: [call] }, "0"],
-    ["answer-has-calls", { native: withUnmatched, batch: "two-messages", text: "t", fallback: true, tool_calls: [call] }, undefined],
-    ["fallback", { native: withUnmatched, batch: "two-messages", text: "t", fallback: true }, undefined],
-    ["has-text", { native: withUnmatched, batch: "two-messages", text: "t" }, undefined],
-    ["other-native", { native: withUnmatched, batch: "two-messages", text: "" }, undefined],
-    ["not-one-batch", { native: twoMessagesDuplicate, batch: "two-messages", text: "" }, undefined],
-    ["duplicate", { native: twoMessagesDuplicate, batch: "one-event", text: "" }, undefined],
+  const rows: Array<[string, Step[], string | undefined]> = [
+    ["disabled", [spoke, { native: withUnmatched, batch: "two-messages", text: "t", fallback: true, tool_calls: [call] }], "0"],
+    ["answer-has-calls", [spoke, { native: withUnmatched, batch: "two-messages", text: "t", fallback: true, tool_calls: [call] }], undefined],
+    ["fallback", [spoke, { native: withUnmatched, batch: "two-messages", text: "t", fallback: true }], undefined],
+    ["has-text", [spoke, { native: withUnmatched, batch: "two-messages", text: "t" }], undefined],
+    ["text-earlier", [spoke, { native: withUnmatched, batch: "two-messages", text: "" }], undefined],
+    ["other-native", [{ native: withUnmatched, batch: "two-messages", text: "" }], undefined],
+    ["not-one-batch", [{ native: twoMessagesDuplicate, batch: "two-messages", text: "" }], undefined],
+    ["duplicate", [{ native: twoMessagesDuplicate, batch: "one-event", text: "" }], undefined],
   ];
-  for (const [reason, step, kill] of rows) {
+  for (const [reason, steps, kill] of rows) {
     if (kill) process.env.PROXY_NATIVE_CONVERT = kill;
     else delete process.env.PROXY_NATIVE_CONVERT;
-    await play([step, fixed(call)]);
+    await play([...steps, fixed(call)]);
     expect([reason, [...new Set(hitLines().map((hit) => hit.reason))]]).toEqual([reason, [reason]]);
   }
 });
@@ -1070,4 +1076,136 @@ test("F4: a model-supplied native field is dropped from the returned call and it
     expect(usages[1]).toEqual(usages[0]);
     expect(usages[2]).toEqual(usages[0]);
   }
+});
+
+// ---- follow-up-2: Banach-pntcf-r2 H1, H2, M1; Bacon-pntcf-r2 L1-L3 ----
+
+const REPEAT = (session: string, name = "exec_command") =>
+  `Claude called Codex tool ${name} as a native tool again after a correction (session ${session}); no tool ran`;
+
+test("H1: after text in this request, a silent re-issue of the same native throws 147d952's repeat error", async () => {
+  closeIdleWorkers();
+  logs = [];
+  const fake = await fakeClaude([
+    { native: [{ name: "exec_command", input: { cmd: "git push" } }], text: "Wait for my confirmation before I push." },
+    { native: [{ name: "exec_command", input: { cmd: "git push" } }], text: "" },
+    { text: "third answer" },
+  ]);
+  const error = await runClaude(request()).then(() => undefined, (cause: Error) => cause);
+  expect(error?.message).toBe(REPEAT(await fake.sessionId()));
+  expect(await fake.messages()).toHaveLength(2);
+  expect(reasons()).toEqual(["exec_command:nudged:has-text", "exec_command:failed:repeat:text-earlier"]);
+});
+
+test("H1: after text in this request, a silent native of another tool is nudged, never converted", async () => {
+  const { output, messages } = await play([
+    { native: [{ name: "exec_command", input: { cmd: "ls" } }], text: "Which directory? I'll wait." },
+    { native: [{ name: "apply_patch", input: { input: PATCH } }], text: "" },
+    fixed(),
+  ]);
+  expect(output.toolCalls).toEqual([]);
+  expect(messages).toHaveLength(3);
+  expect(messages[2]).toBe(nudge("apply_patch"));
+  expect(reasons()).toEqual(["exec_command:nudged:has-text", "apply_patch:nudged:text-earlier"]);
+});
+
+test("H1: text in an answer with no natives (corrected for another reason) or a fallback answer vetoes later conversion", async () => {
+  for (const first of [
+    { text: "Hold on, checking first.", tool_calls: [{ name: "no_such_codex_tool", arguments: "{}" }] },
+    { text: "", fallback: true, tool_calls: [{ name: "no_such_codex_tool", arguments: "{}" }] },
+  ] as Step[]) {
+    const { output, messages } = await play([
+      first,
+      { native: [{ name: "exec_command", input: { cmd: "ls" } }], text: "" },
+      fixed({ name: "exec_command", arguments: '{"cmd":"ls"}' }),
+    ]);
+    expect(calls(output)).toEqual([{ name: "exec_command", arguments: '{"cmd":"ls"}' }]);
+    expect(messages).toHaveLength(3);
+    expect(reasons()).toEqual(["exec_command:nudged:text-earlier"]);
+  }
+});
+
+test("H1 control: whitespace-only text is silent, so a silent well-formed retry still converts", async () => {
+  const { output, messages } = await play([
+    { native: [{ name: "apply_patch", input: {} }], text: " \n\t " },
+    { native: [{ name: "apply_patch", input: { input: PATCH } }], text: "" },
+    { text: "third answer" },
+  ]);
+  expect(calls(output)).toEqual([{ name: "apply_patch", arguments: PATCH }]);
+  expect(messages).toHaveLength(2);
+  expect(reasons()).toEqual(["apply_patch:nudged:invalid-args", "apply_patch:converted:refused-in-query"]);
+});
+
+test("H1: the veto is per request: text in one request does not stop a silent native in the next", async () => {
+  const one = await play([
+    { native: [{ name: "exec_command", input: { cmd: "ls" } }], text: "Which directory? I'll wait." },
+    fixed({ name: "exec_command", arguments: '{"cmd":"ls"}' }),
+  ]);
+  expect(calls(one.output)).toEqual([{ name: "exec_command", arguments: '{"cmd":"ls"}' }]);
+  expect(reasons()).toEqual(["exec_command:nudged:has-text"]);
+  const two = await play([{ native: [{ name: "exec_command", input: { cmd: "ls" } }], text: "" }, { text: "a nudge was sent" }]);
+  expect(calls(two.output)).toEqual([{ name: "exec_command", arguments: '{"cmd":"ls"}' }]);
+  expect(two.messages).toHaveLength(1);
+  expect(reasons()).toEqual(["exec_command:converted:refused-in-query"]);
+});
+
+test("Banach H2 and M1: non-finite numbers and integers past 2^53 are invalid-args, written directly or JSON-encoded", async () => {
+  const bad: Array<[string, Native]> = [
+    ["direct 1e309", { name: "today.wake_on_exit", rawInput: '{"id":"w","target":{"pid":1e309}}' }],
+    ["direct -1e309 in argv", { name: "today.wake_on_exit", rawInput: '{"id":"w","target":{"pid":5},"argv":[-1e309]}' }],
+    ["encoded 1e309", { name: "today.wake_on_exit", input: { id: "w", target: '{"pid":1e309}' } }],
+    ["direct 2^53", { name: "today.wake_on_exit", rawInput: '{"id":"w","target":{"pid":9007199254740992}}' }],
+    ["encoded 2^53 object", { name: "today.wake_on_exit", input: { id: "w", target: '{"pid":9007199254740992}' } }],
+    ["encoded 2^53 array", { name: "today.wake_on_exit", input: { id: "w", target: { pid: 5 }, argv: "[9007199254740992]" } }],
+    ["encoded -2^53 top level", { name: "write_stdin", input: { session_id: "-9007199254740992" } }],
+  ];
+  for (const [label, native] of bad) {
+    const { output, messages } = await play([{ native: [native], text: "" }, fixed()]);
+    expect([label, output.toolCalls]).toEqual([label, []]);
+    expect(messages).toHaveLength(2);
+    expect([label, reasons()]).toEqual([label, [`${native.name}:nudged:invalid-args`]]);
+  }
+  // Positive controls: the largest safe integer converts, written directly or encoded.
+  for (const native of [
+    { name: "today.wake_on_exit", rawInput: '{"id":"w","target":{"pid":9007199254740991}}' },
+    { name: "today.wake_on_exit", input: { id: "w", target: '{"pid":9007199254740991}' } },
+  ]) {
+    const { output } = await play([{ native: [native], text: "" }]);
+    expect(calls(output)).toEqual([
+      { name: "today.wake_on_exit", arguments: '{"id":"w","target":{"pid":9007199254740991}}' },
+    ]);
+  }
+});
+
+test("Bacon L1: only an answer parsed from a StructuredOutput call counts as one; a copy or a plain-text answer is fallback", () => {
+  const parse = (claudeModule as Record<string, unknown>).parseStructuredOutput as ((result: unknown) => object) | undefined;
+  const fallback = (claudeModule as Record<string, unknown>).cameViaFallback as ((answer: object) => boolean) | undefined;
+  expect(typeof parse).toBe("function");
+  expect(typeof fallback).toBe("function");
+  const so = parse!({ type: "result", is_error: false, structured_output: { text: "", tool_calls: [] } });
+  expect(fallback!(so)).toBe(false);
+  expect(fallback!({ ...so })).toBe(true);
+  const plain = parse!({ type: "result", is_error: false, result: JSON.stringify({ text: "", tool_calls: [] }) });
+  expect(fallback!(plain)).toBe(true);
+});
+
+test("Bacon L1: every converting path still converts a silent StructuredOutput answer (first answer and correction round)", async () => {
+  const first = await play([{ native: [{ name: "exec_command", input: { cmd: "ls" } }], text: "" }, { text: "nudged" }]);
+  expect(calls(first.output)).toEqual([{ name: "exec_command", arguments: '{"cmd":"ls"}' }]);
+  expect(first.messages).toHaveLength(1);
+  const corrected = await play([
+    { text: "", tool_calls: [{ name: "no_such_codex_tool", arguments: "{}" }] },
+    { native: [{ name: "exec_command", input: { cmd: "ls" } }], text: "" },
+    { text: "nudged" },
+  ]);
+  expect(calls(corrected.output)).toEqual([{ name: "exec_command", arguments: '{"cmd":"ls"}' }]);
+  expect(corrected.messages).toHaveLength(2);
+});
+
+test("Bacon L3: an isolated run drops a model-supplied native field too", async () => {
+  closeIdleWorkers();
+  await fakeClaude([{ text: "", tool_calls: [{ name: "exec_command", arguments: '{"cmd":"ls"}', native: true }] }]);
+  const output = await runIsolatedClaude(request(), new AbortController().signal);
+  expect(output.toolCalls).toHaveLength(1);
+  expect(Object.keys(output.toolCalls[0]!).sort()).toEqual(["arguments", "callId", "name"]);
 });
