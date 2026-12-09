@@ -108,8 +108,12 @@ const sameMarker = (a: PermitFile["hold"], b: PermitFile["hold"]) => !!a && !!b 
  * `release`. While it is pending the queue is not empty, so the marker must stay and a permit
  * must be refused, whatever the earlier runs did.
  */
-/** A barrier still held when its row fails: released after the row, so the queue never stays blocked. */
-let pendingBarrier: (() => void) | null = null;
+/**
+ * What a row started and must not outlive it (r3): afterEach runs these, newest first, and then
+ * waits for this process's queue to drain, before the next row switches the state dir. A row
+ * that fails before its own stop (an assertion) is covered the same way.
+ */
+const cleanups: Array<() => Promise<void>> = [];
 /** Permit requests the chain pollers made (r3: a row that ends early must leave none running). */
 let pollerRequests = 0;
 /** Lookup permit requests every 100 ms on three threads until `stop`; counts the grants. */
@@ -126,32 +130,31 @@ function startPoller() {
       await Bun.sleep(100);
     }
   })();
-  return {
-    grants: () => grants,
-    stop: async () => {
-      polling = false;
-      await run;
-    },
+  const stop = async () => {
+    polling = false;
+    await run;
   };
+  cleanups.push(stop);
+  return { grants: () => grants, stop };
 }
 async function chainBarrier(chainRuns: number) {
   await until(() => testOnlyRunInternals.queued() >= chainRuns, 10_000, `${chainRuns} queued runs`);
   let release!: () => void;
   let started = false;
   const gate = new Promise<void>((resolve) => (release = resolve));
-  pendingBarrier = release;
   const done = testOnlyRunInternals.serialized(async () => {
     started = true;
     await gate;
   });
+  const stop = async () => {
+    release();
+    await done;
+  };
+  cleanups.push(stop);
   return {
     /** Every earlier run has finished and the barrier is running. */
     reached: () => until(() => started && testOnlyRunInternals.queued() === 1, 15_000, "the barrier run"),
-    release: async () => {
-      release();
-      pendingBarrier = null;
-      await done;
-    },
+    release: stop,
   };
 }
 async function until(what: () => boolean, ms: number, label: string): Promise<void> {
@@ -233,9 +236,9 @@ beforeEach(() => {
   setGateDeps({ now: () => clock, wake: async () => "sent", bypassWords: () => "maple river otter", dhash: async () => null, captureTime: async () => null, classify: async () => ({ kind: "none", confidence: 0.9, reason: "x" }) as never });
   put(baseState());
 });
-afterEach(() => {
-  pendingBarrier?.();
-  pendingBarrier = null;
+afterEach(async () => {
+  while (cleanups.length) await cleanups.pop()!();
+  await until(() => testOnlyRunInternals.queued() === 0, 10_000, "the row's queue to drain");
   setRunTestHooks({});
   setGateDeps({});
   resetGateCache();
@@ -358,8 +361,7 @@ test("T-9: the checking reply during a hold is answered with no added wait (it t
   await h.done;
 });
 
-test("T-11: during a hold the event loop never blocks (every 10 ms tick within 50 ms, through the hold's end)", async () => {
-  const h = await hold(1_500);
+test("T-11: during a hold the event loop never blocks (every 10 ms tick within 50 ms, from before the arming save through the hold's end)", async () => {
   const intervals: Interval[] = [];
   let last = performance.now();
   let lastWait = runQueueMs();
@@ -371,6 +373,9 @@ test("T-11: during a hold the event loop never blocks (every 10 ms tick within 5
     lastWait = wait;
   };
   const timer = setInterval(sample, 10);
+  // Started before the hold (r3, Nietzsche N-M1): the arming save, its marker write and anything
+  // synchronous right after it are inside the measured span.
+  const h = await hold(1_500);
   await h.done;
   // The interval the hold ended in (its final staged commit), which no tick may have closed.
   sample();

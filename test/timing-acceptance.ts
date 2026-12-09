@@ -8,12 +8,29 @@ export type Interval = { raw: number; wait: number | null };
 export const adjusted = (i: Interval) => (i.wait === null ? i.raw : i.raw - i.wait);
 export type Verdict = { ok: boolean; elapsed: "verified" | "unverified"; note: string };
 
-const UNCONTENDED_MS = 5;
+/** A quiet interval: no other task kept this thread off the CPU for more than this. */
+export const QUIET_WAIT_MS = 2;
+const fmt = (i: Interval) => `raw ${i.raw.toFixed(1)} ms, run-queue wait ${i.wait === null ? "unknown" : `${i.wait.toFixed(1)} ms`}`;
 
-/** `meets` applies the row's bound to a list of times (every one, or a percentile). */
+/**
+ * `meets` applies the row's bound to a list of times (every one, or a percentile).
+ * - A **quiet** run: every interval's wait known and under QUIET_WAIT_MS, so the raw set is
+ *   complete. The elapsed deadline is checked on the raw times as measured (verified), and the
+ *   net times too.
+ * - Otherwise the elapsed criterion is **unverified** and said so in `note`; the row is checked
+ *   on the net times only (what the code itself took: any real block, sleep or I/O stays in them).
+ *   With HYGIENE_TIMING_QUIET=1 (a run that was meant to be controlled and quiet) it fails.
+ */
 export function acceptance(intervals: Interval[], meets: (times: number[]) => boolean): Verdict {
-  // 1128891's rule, extracted unchanged: raw for the uncontended intervals (skipped when none), net for all.
-  const clean = intervals.filter((i) => i.wait !== null && i.wait < UNCONTENDED_MS).map((i) => i.raw);
-  const ok = (clean.length ? meets(clean) : true) && meets(intervals.map(adjusted));
-  return { ok, elapsed: "verified", note: "" };
+  const net = meets(intervals.map(adjusted));
+  const loud = intervals.filter((i) => i.wait === null || i.wait >= QUIET_WAIT_MS);
+  if (intervals.length && !loud.length) {
+    const worst = [...intervals].sort((a, b) => b.raw - a.raw)[0]!;
+    return { ok: meets(intervals.map((i) => i.raw)) && net, elapsed: "verified", note: `quiet run, worst interval ${fmt(worst)}` };
+  }
+  const worstNet = [...intervals].sort((a, b) => adjusted(b) - adjusted(a))[0];
+  const note =
+    `elapsed criterion UNVERIFIED: not a quiet run (${loud.length} of ${intervals.length} intervals had run-queue wait >= ${QUIET_WAIT_MS} ms or unknown); ` +
+    `checked net of run-queue wait, worst ${worstNet ? `${adjusted(worstNet).toFixed(1)} ms (${fmt(worstNet)})` : "none"}`;
+  return { ok: net && process.env.HYGIENE_TIMING_QUIET !== "1", elapsed: "unverified", note };
 }
