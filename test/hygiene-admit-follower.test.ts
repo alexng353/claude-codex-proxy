@@ -134,6 +134,17 @@ describe("admit through the follower (§15.2)", () => {
     answer = () => Response.json({ error: "Admission outcome unknown" }, { status: 500 });
     expect((await json("/native/v1/admit", body("d2"))).status).toBe(500);
   });
+  // M3 r2 (Copernicus M3): design A-4 classes by status (401/403/404/405 capability lost, 429 retry).
+  for (const status of [401, 403, 404, 405, 429])
+    test(`an authority ${status} keeps its status and body through the follower`, async () => {
+      answer = () => Response.json({ error: `authority ${status}` }, { status, headers: status === 429 ? { "retry-after": "7" } : {} });
+      const got = await json("/native/v1/admit", body(`s${status}`));
+      expect({ status: got.status, body: await got.json(), retryAfter: got.headers.get("retry-after") }).toEqual({ status, body: { error: `authority ${status}` }, retryAfter: status === 429 ? "7" : null });
+    });
+  test("positive control: an authority 502 is still the follower's 503", async () => {
+    answer = () => new Response("bad gateway", { status: 502 });
+    expect((await json("/native/v1/admit", body("s502"))).status).toBe(503);
+  });
   test("an image hops as bytes; the follower keeps nothing", async () => {
     const bytes = Buffer.from("\xff\xd8\xffphoto", "latin1");
     const sha = createHash("sha256").update(bytes).digest("hex");

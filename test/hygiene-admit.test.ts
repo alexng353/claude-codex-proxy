@@ -3,15 +3,15 @@
  * Rows: A-1, A-3 (proxy), A-6 (proxy), A-9, A-11, K-1 … K-5, I-4, I-5, I-6, and the
  * route's placement before `handleNativeRoute` (§1.1).
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleRequest } from "../src/app";
 import { setGymFetcher } from "../src/gym-sync";
 import { zonedTime } from "../src/hygiene";
-import { admitImage, admitRequest, daemonHeldPath, type AdmitBody } from "../src/hygiene-admit";
+import { admitImage, admitRequest, daemonHeldPath, imageDir, setImageStoreLimitsForTests, type AdmitBody } from "../src/hygiene-admit";
 import { AdmitAmbiguous, CHECKING_TEXT, flushWakes, gateRequest, resetGateCache, setGateDeps } from "../src/hygiene-gate";
 import { setRunTestHooks } from "../src/hygiene-run";
 import { registerAskDenial } from "../src/hygiene-ask-index";
@@ -149,6 +149,22 @@ describe("A-1 typed: daemon text is never classified", () => {
     clock += 60_000;
     await admit(body("d1", "hi", { generation: 1 }));
     expect(JSON.parse(readFileSync(daemonHeldPath(statePath()), "utf8")).held).toEqual([{ thread: T, machine: "forge", key: "cm:d1", since: iso(clock - 60_000) }]);
+  });
+  // M3 r2 (Copernicus M4 / Lorentz M1): a hold ends when its message is admitted, or at 24 h.
+  const heldKeys = () => (existsSync(daemonHeldPath(statePath())) ? JSON.parse(readFileSync(daemonHeldPath(statePath()), "utf8")).held.map((h: { key: string }) => h.key) : []);
+  test("hold, then the message forwards: its daemon hold is gone", async () => {
+    expect(await admit(body("d1", "hi"))).toMatchObject({ held: true });
+    expect(heldKeys()).toEqual(["cm:d1"]);
+    await admit(body("d2", PHRASE));
+    expect(await admit(body("d1", "hi", { generation: 1, previous: evalId("d1") }))).toMatchObject({ action: "forward" });
+    expect(heldKeys()).toEqual([]);
+  });
+  test("a hold 24 h old is aged out at the next write; one just under stays", async () => {
+    const DAY_MS = 24 * 3_600_000;
+    const hold = (key: string, since: number) => ({ thread: T, machine: "forge", key, since: iso(since) });
+    writeFileSync(daemonHeldPath(statePath()), JSON.stringify({ held: [hold("cm:d1", clock - DAY_MS), hold("cm:d2", clock - DAY_MS + 1)] }));
+    expect(await admit(body("d3", "hi"))).toMatchObject({ held: true });
+    expect(heldKeys()).toEqual(["cm:d2", "cm:d3"]);
   });
 });
 
@@ -642,5 +658,52 @@ describe("H-1 the daemon held file (§9.1, F7)", () => {
     await gateRequest(codexTurn(PHRASE));
     await flushWakes();
     expect(hints).toEqual([]);
+  });
+});
+
+// M3 r2 (Copernicus M5): the image store is bounded, refuses before writing, and expires without uploads.
+describe("image store bound and expiry", () => {
+  const upload = (name: string) =>
+    handleRequest(
+      new Request(`http://localhost:3456/native/v1/admit/image/${shaOf(name)}`, { method: "PUT", body: bytesOf(name), headers: { "content-type": "application/octet-stream", authorization: `Bearer ${KEY}` } }),
+      "127.0.0.1",
+    );
+  const stored = (name: string) => existsSync(join(imageDir(), shaOf(name)));
+  const age = (name: string, ms: number) => {
+    const when = new Date(Date.now() - ms);
+    utimesSync(join(imageDir(), shaOf(name)), when, when);
+  };
+  afterEach(() => setImageStoreLimitsForTests(null));
+  test("the bound: a new image past the count or byte total is refused (503) before it is written; a resend still passes", async () => {
+    setImageStoreLimitsForTests({ count: 2, bytes: 1 << 20 });
+    expect((await upload("b1")).status).toBe(200);
+    expect((await upload("b2")).status).toBe(200);
+    const full = await upload("b3");
+    expect({ status: full.status, body: await full.json() }).toEqual({ status: 503, body: { error: "Image store full" } });
+    expect(stored("b3")).toBe(false);
+    expect((await upload("b1")).status).toBe(200);
+    setImageStoreLimitsForTests({ count: 100, bytes: bytesOf("c1").length * 2 });
+    expect((await upload("c1")).status).toBe(503);
+    expect(stored("c1")).toBe(false);
+  });
+  test("abandoned uploads expire at 7 days, and the bound then has room again", async () => {
+    setImageStoreLimitsForTests({ count: 2, bytes: 1 << 20 });
+    await upload("a1");
+    await upload("a2");
+    age("a1", 7 * 86_400_000);
+    expect((await upload("a3")).status).toBe(200);
+    expect([stored("a1"), stored("a2"), stored("a3")]).toEqual([false, true, true]);
+  });
+  test("expiry while idle: an admission with no upload prunes an expired image", async () => {
+    await upload("i1");
+    age("i1", 7 * 86_400_000);
+    await admit(body("d1", "hi"));
+    expect(stored("i1")).toBe(false);
+  });
+  test("positive control: an image under 7 days stays", async () => {
+    await upload("k1");
+    age("k1", 7 * 86_400_000 - 60_000);
+    await admit(body("d1", "hi"));
+    expect(stored("k1")).toBe(true);
   });
 });

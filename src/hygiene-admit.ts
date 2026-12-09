@@ -70,6 +70,9 @@ function mediaType(bytes: Uint8Array): string | null {
   return null;
 }
 
+/** For tests: the store bound (M3 r2 red seam; no bound yet). */
+export function setImageStoreLimitsForTests(_limits: { count: number; bytes: number } | null): void {}
+
 /** Drops stored images past 7 days. Never throws. */
 function pruneImages(now = Date.now()): void {
   try {

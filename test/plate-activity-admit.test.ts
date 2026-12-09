@@ -219,6 +219,21 @@ describe("PL rows: plate on the admit path (§11)", () => {
     await commitAdmitPlate(THREAD, evalId("d1"));
     expect(releaseAdmitPlate(THREAD, evalId("d1"))).toBe("committed");
   });
+  test("M3 r2 (Copernicus M2): a late gen-0 retry between gen 1's reservation and gen 0's release reads its bytes but keeps gen 1 the owner", async () => {
+    const first = await render("d1");
+    await render("d1", 1, evalId("d1"));
+    // The stale render: a cached gen-0 forward is rendered again after gen 1 reserved.
+    expect(await render("d1")).toBe(first);
+    expect(row("d1")).toMatchObject({ status: "reserved", owner: evalId("d1", 1) });
+    expect(releaseAdmitPlate(THREAD, evalId("d1"))).toBe("already");
+    expect(row("d1")).toMatchObject({ status: "reserved" });
+    expect(await commitAdmitPlate(THREAD, evalId("d1", 1))).toBe("committed");
+  });
+  test("M3 r2 positive control: a successor without `previous` (a higher generation) still takes the row", async () => {
+    await render("d1");
+    await render("d1", 2);
+    expect(row("d1")).toMatchObject({ owner: evalId("d1", 2) });
+  });
 
   test("the plate routes check the bearer and the body", async () => {
     expect((await route("/native/v1/admit/plate/commit", { thread: THREAD, evalId: evalId("d1") }, false))!.status).toBe(401);
