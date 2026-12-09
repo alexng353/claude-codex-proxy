@@ -34,3 +34,23 @@ export function acceptance(intervals: Interval[], meets: (times: number[]) => bo
     `checked net of run-queue wait, worst ${worstNet ? `${adjusted(worstNet).toFixed(1)} ms (${fmt(worstNet)})` : "none"}`;
   return { ok: net && process.env.HYGIENE_TIMING_QUIET !== "1", elapsed: "unverified", note };
 }
+
+/**
+ * Splits a span into intervals at each `sample()`: wall time from `clock`, this thread's
+ * run-queue wait from `counter` (cumulative ms; null when unreadable). `span()` is the wall time
+ * from the first read to the latest sample.
+ */
+export function sampler(clock: () => number, counter: () => number | null) {
+  const intervals: Interval[] = [];
+  const first = clock();
+  let last = first;
+  let lastWait = counter();
+  const sample = () => {
+    const now = clock();
+    const wait = counter();
+    intervals.push({ raw: now - last, wait: wait === null || lastWait === null ? null : Math.max(0, wait - lastWait) });
+    last = now;
+    lastWait = wait;
+  };
+  return { intervals, sample, span: () => last - first };
+}

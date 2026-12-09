@@ -20,7 +20,8 @@ import { remoteGateRequest } from "../src/hygiene-remote";
 import { issueTicket } from "../src/native-delivery";
 import { whileChecking } from "../src/hygiene-wake";
 import type { ResponseInputItem, ResponsesRequest } from "../src/types";
-import { acceptance, type Interval } from "./timing-acceptance";
+import { teardown, type Fixture } from "./teardown";
+import { acceptance, sampler, type Interval } from "./timing-acceptance";
 
 const DAY = "2026-10-08";
 const at = (time: string) => {
@@ -113,7 +114,7 @@ const sameMarker = (a: PermitFile["hold"], b: PermitFile["hold"]) => !!a && !!b 
  * waits for this process's queue to drain, before the next row switches the state dir. A row
  * that fails before its own stop (an assertion) is covered the same way.
  */
-const cleanups: Array<() => Promise<void>> = [];
+const fixtures: Fixture[] = [];
 /** Permit requests the chain pollers made (r3: a row that ends early must leave none running). */
 let pollerRequests = 0;
 /** Lookup permit requests every 100 ms on three threads until `stop`; counts the grants. */
@@ -134,7 +135,7 @@ function startPoller() {
     polling = false;
     await run;
   };
-  cleanups.push(stop);
+  fixtures.push({ label: "poller", signal: () => (polling = false), join: run });
   return { grants: () => grants, stop };
 }
 async function chainBarrier(chainRuns: number) {
@@ -150,7 +151,7 @@ async function chainBarrier(chainRuns: number) {
     release();
     await done;
   };
-  cleanups.push(stop);
+  fixtures.push({ label: "barrier", signal: release, join: done });
   return {
     /** Every earlier run has finished and the barrier is running. */
     reached: () => until(() => started && testOnlyRunInternals.queued() === 1, 15_000, "the barrier run"),
@@ -237,11 +238,14 @@ beforeEach(() => {
   put(baseState());
 });
 afterEach(async () => {
-  while (cleanups.length) await cleanups.pop()!();
-  await until(() => testOnlyRunInternals.queued() === 0, 10_000, "the row's queue to drain");
-  setRunTestHooks({});
-  setGateDeps({});
-  resetGateCache();
+  await teardown(fixtures, {
+    drained: () => testOnlyRunInternals.queued() === 0,
+    reset: () => {
+      setRunTestHooks({});
+      setGateDeps({});
+      resetGateCache();
+    },
+  });
 });
 
 test("T-1: no permit: the permit-lock check a save adds is <= 5 ms at p99; a run that does not save never touches the permit file", async () => {
@@ -362,25 +366,16 @@ test("T-9: the checking reply during a hold is answered with no added wait (it t
 });
 
 test("T-11: during a hold the event loop never blocks (every 10 ms tick within 50 ms, from before the arming save through the hold's end)", async () => {
-  const intervals: Interval[] = [];
-  let last = performance.now();
-  let lastWait = runQueueMs();
-  const sample = () => {
-    const now = performance.now();
-    const wait = runQueueMs();
-    intervals.push({ raw: now - last, wait: wait === null || lastWait === null ? null : Math.max(0, wait - lastWait) });
-    last = now;
-    lastWait = wait;
-  };
-  const timer = setInterval(sample, 10);
+  const s = sampler(() => performance.now(), runQueueMs);
+  const timer = setInterval(s.sample, 10);
   // Started before the hold (r3, Nietzsche N-M1): the arming save, its marker write and anything
   // synchronous right after it are inside the measured span.
   const h = await hold(1_500);
   await h.done;
   // The interval the hold ended in (its final staged commit), which no tick may have closed.
-  sample();
+  s.sample();
   clearInterval(timer);
-  expectLatency("T-11", intervals, (times) => times.every((t) => t < 50));
+  expectLatency("T-11", s.intervals, (times) => times.every((t) => t < 50));
 });
 
 test("T-12: a status read during a hold shows the pre-hold state until the rename, then the new one", async () => {
