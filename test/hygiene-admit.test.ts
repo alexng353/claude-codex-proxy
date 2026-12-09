@@ -378,3 +378,135 @@ describe("routes (§1.1, §3.1)", () => {
     expect(await answer.json()).toMatchObject({ outcome: "admission_refused" });
   });
 });
+
+describe("N rows: note owners, release, delivered and the render cap (§10)", () => {
+  const HOUR = 3_600_000;
+  const DEBT = "2026-10-07-1";
+  const call = (path: string, payload: unknown, auth = true) =>
+    handleRequest(
+      new Request(`http://localhost:3456${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...(auth ? { authorization: `Bearer ${KEY}` } : {}) },
+        body: JSON.stringify(payload),
+      }),
+      "127.0.0.1",
+    );
+  const release = (id: string) => call("/native/v1/admit/notes/release", { thread: T, evalId: id });
+  const delivered = (id: string) => call("/native/v1/admit/delivered", { thread: T, evalId: id });
+  type Notes = { action: string; notes: Array<{ debtId: string }> };
+  const notesOf = async (b: AdmitBody) => {
+    const answer = (await admit(b)) as Notes;
+    expect(answer.action).toBe("forward");
+    return answer.notes.map((n) => n.debtId);
+  };
+  const note = () => (disk().notes as Array<Record<string, unknown>>).find((n) => n.debtId === DEBT)!;
+  /** Moves the note's write back in time: its owner never confirmed (Uncertain). */
+  const age = (ms: number) => {
+    const state = disk();
+    for (const n of state.notes) if (n.debtId === DEBT) n.ownedAt = iso(clock - ms);
+    put(state);
+  };
+  beforeEach(() => {
+    clock = at(4, 30);
+    put(baseState({ debts: [{ id: DEBT, at: iso(clock - HOUR), skipped: ["shower"], items: ["shower"], itemsComplete: false, status: "open" }] }));
+  });
+
+  test("N-1: two admissions before either echo → the note once, reserved by the first evalId", async () => {
+    expect(await notesOf(body("d1", "one"))).toEqual([DEBT]);
+    expect(await notesOf(body("d2", "two"))).toEqual([]);
+    expect(note()).toMatchObject({ owner: evalId("d1"), renders: 1, key: "cm:d1" });
+    expect(note().delivered).toBeUndefined();
+  });
+  test("N-1 positive control: a single message gets the note once, and its retry the same note", async () => {
+    expect(await notesOf(body("d1", "one"))).toEqual([DEBT]);
+    expect(await notesOf(body("d1", "one"))).toEqual([DEBT]);
+    expect(disk().notes).toHaveLength(1);
+  });
+  test("N-2: a gen-0 release delayed until gen 1 owns the note → gen 1 keeps it", async () => {
+    expect(await notesOf(body("d1", "one"))).toEqual([DEBT]);
+    expect(await notesOf(body("d1", "one", { generation: 1, previous: evalId("d1") }))).toEqual([DEBT]);
+    // A plain ownership move is not a render.
+    expect(note()).toMatchObject({ owner: evalId("d1", 1), renders: 1 });
+    const late = await release(evalId("d1"));
+    expect(late.status).toBe(200);
+    expect(await late.json()).toEqual({ ok: true, notes: 0 });
+    expect(note()).toMatchObject({ owner: evalId("d1", 1) });
+    // A late delivered for the old generation finds no owner either.
+    expect(await (await delivered(evalId("d1"))).json()).toEqual({ ok: true, notes: 0 });
+    expect(note().delivered).toBeUndefined();
+  });
+  test("N-2 positive control: the current generation's release deletes the note; the next message reserves it anew", async () => {
+    expect(await notesOf(body("d1", "one"))).toEqual([DEBT]);
+    expect(await (await release(evalId("d1"))).json()).toEqual({ ok: true, notes: 1 });
+    expect(disk().notes).toHaveLength(0);
+    expect(await notesOf(body("d2", "two"))).toEqual([DEBT]);
+    expect(note()).toMatchObject({ owner: evalId("d2"), renders: 1 });
+  });
+  test("delivered marks the owner's notes; a later message gets nothing", async () => {
+    expect(await notesOf(body("d1", "one"))).toEqual([DEBT]);
+    expect(await (await delivered(evalId("d1"))).json()).toEqual({ ok: true, notes: 1 });
+    expect(note()).toMatchObject({ delivered: true });
+    // A delivered note is never released.
+    expect(await (await release(evalId("d1"))).json()).toEqual({ ok: true, notes: 0 });
+    age(48 * HOUR);
+    expect(await notesOf(body("d2", "two"))).toEqual([]);
+  });
+  test("N-4: an Uncertain owner over 24 h → released at the next admission, rendered once more", async () => {
+    expect(await notesOf(body("d1", "one"))).toEqual([DEBT]);
+    age(25 * HOUR);
+    expect(await notesOf(body("d2", "two"))).toEqual([DEBT]);
+    expect(note()).toMatchObject({ owner: evalId("d2"), renders: 2, key: "cm:d2" });
+    // The new owner holds it for its own 24 h.
+    expect(await notesOf(body("d3", "three"))).toEqual([]);
+  });
+  test("N-4 positive control: under 24 h the reservation holds", async () => {
+    expect(await notesOf(body("d1", "one"))).toEqual([DEBT]);
+    age(23 * HOUR);
+    expect(await notesOf(body("d2", "two"))).toEqual([]);
+    expect(note()).toMatchObject({ owner: evalId("d1"), renders: 1 });
+  });
+  test("Send again releases the Uncertain owner at once (§10): one more render", async () => {
+    expect(await notesOf(body("d1", "one"))).toEqual([DEBT]);
+    expect(await notesOf(body("d2", "one", { reconcile: [evalId("d1")] }))).toEqual([DEBT]);
+    expect(note()).toMatchObject({ owner: evalId("d2"), renders: 2 });
+  });
+  test("a held (respond) admission takes no note and spends no render", async () => {
+    expect(await notesOf(body("d1", "one"))).toEqual([DEBT]);
+    age(25 * HOUR);
+    clock = at(5, 30);
+    expect(await admit(body("d2", "two"))).toMatchObject({ action: "respond", notes: [] });
+    expect(note()).toMatchObject({ owner: evalId("d1"), renders: 1 });
+  });
+  test("N-5: three successive Uncertain owners → 3 renders, then delivered, no fourth", async () => {
+    expect(await notesOf(body("d1", "one"))).toEqual([DEBT]);
+    age(25 * HOUR);
+    expect(await notesOf(body("d2", "two"))).toEqual([DEBT]);
+    age(25 * HOUR);
+    expect(await notesOf(body("d3", "three"))).toEqual([DEBT]);
+    expect(note()).toMatchObject({ owner: evalId("d3"), renders: 3 });
+    age(25 * HOUR);
+    expect(await notesOf(body("d4", "four"))).toEqual([]);
+    expect(note()).toMatchObject({ owner: evalId("d3"), renders: 3, delivered: true });
+    expect(disk().notes).toHaveLength(1);
+  });
+  test("N-5 positive control: a delivered after the first render ends repeats", async () => {
+    expect(await notesOf(body("d1", "one"))).toEqual([DEBT]);
+    await delivered(evalId("d1"));
+    age(25 * HOUR);
+    expect(await notesOf(body("d2", "two"))).toEqual([]);
+    expect(note()).toMatchObject({ owner: evalId("d1"), renders: 1, delivered: true });
+  });
+  test("legacy notes (no owner) are Codex's: not given to an admission, not released, not capped", async () => {
+    const legacy = { thread: T, key: "abc123:4", debtId: DEBT, text: "legacy" };
+    put({ ...disk(), notes: [legacy] });
+    expect(await notesOf(body("d1", "one"))).toEqual([]);
+    expect(await (await release(evalId("d1"))).json()).toEqual({ ok: true, notes: 0 });
+    expect(await (await delivered(evalId("d1"))).json()).toEqual({ ok: true, notes: 0 });
+    expect(disk().notes).toEqual([legacy]);
+  });
+  test("the notes routes check the bearer and the body", async () => {
+    expect((await call("/native/v1/admit/notes/release", { thread: T, evalId: evalId("d1") }, false)).status).toBe(401);
+    expect((await call("/native/v1/admit/notes/release", { thread: T })).status).toBe(400);
+    expect((await call("/native/v1/admit/delivered", { evalId: evalId("d1") })).status).toBe(400);
+  });
+});
