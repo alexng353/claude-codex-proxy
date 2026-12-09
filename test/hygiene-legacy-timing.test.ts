@@ -15,7 +15,7 @@ import { setGymFetcher } from "../src/gym-sync";
 import { zonedTime, type GateState } from "../src/hygiene";
 import { CHECKING_TEXT, gateRequest, gateStatus, handleHygieneRoute, loadState, permitRequest, resetGateCache, setGateDeps, testOnlyRunInternals } from "../src/hygiene-gate";
 import { PERMIT_MS, permitsPath, readPermits, releasePermitLock, tryPermitLock, openPermits, type Permit, type PermitFile } from "../src/hygiene-permits";
-import { monoMs, self } from "../src/hygiene-run";
+import { monoMs, self, setRunTestHooks } from "../src/hygiene-run";
 import { remoteGateRequest } from "../src/hygiene-remote";
 import { issueTicket } from "../src/native-delivery";
 import { whileChecking } from "../src/hygiene-wake";
@@ -54,6 +54,26 @@ const user = (text: string): ResponseInputItem => ({ type: "message", role: "use
 const env = user("<environment_context>\n  <cwd>/tmp</cwd>\n</environment_context>");
 const say = (thread: string, text: string) => gateRequest({ model: "opus", prompt_cache_key: thread, client_metadata: meta, input: [env, user(text)] } as ResponsesRequest);
 const KEY = "timing-test-key";
+/**
+ * This thread's run-queue wait so far (ms; /proc/thread-self/schedstat, field 2): time it was
+ * ready to run but another task had the CPU. A latency row subtracts it over the same interval,
+ * so the bound is on what the code does (computing or blocking), not on machine load (M4: T-1,
+ * T-11 failed at ~40% CPU pressure with the code idle). 0 where it can't be read.
+ */
+const runQueueMs = (() => {
+  try {
+    readFileSync("/proc/thread-self/schedstat", "utf8");
+  } catch {
+    return () => 0;
+  }
+  return () => Number(readFileSync("/proc/thread-self/schedstat", "utf8").split(" ")[1]) / 1e6;
+})();
+/** Every time the queue-empty step cleared this process's hold marker (Date.now()). */
+function watchMarkerClears(): number[] {
+  const clears: number[] = [];
+  setRunTestHooks({ markerCleared: () => void clears.push(Date.now()) });
+  return clears;
+}
 const AUTHORITY_ENV = ["PROXY_API_KEY", "PROXY_NATIVE_ENGINE", "PORT"];
 /** Serves this process (the authority) on a free port; `close` restores the environment. */
 function authority() {
@@ -127,6 +147,7 @@ beforeEach(() => {
   put(baseState());
 });
 afterEach(() => {
+  setRunTestHooks({});
   setGateDeps({});
   resetGateCache();
 });
@@ -135,11 +156,13 @@ test("T-1: no permit: the permit-lock check a save adds is <= 5 ms at p99; a run
   const path = statePath();
   const times: number[] = [];
   for (let i = 0; i < 200; i++) {
+    const queued = runQueueMs();
     const t = performance.now();
     expect(tryPermitLock(path)).toBe(true);
     openPermits(readPermits(path));
     releasePermitLock(path);
-    times.push(performance.now() - t);
+    const took = performance.now() - t;
+    times.push(took - (runQueueMs() - queued));
   }
   times.sort((x, y) => x - y);
   expect(times[Math.floor(times.length * 0.99)]!).toBeLessThanOrEqual(5);
@@ -199,6 +222,7 @@ test("T-5: a Codex decision and a BYPASS queued behind a hold are each answered 
 
 test("T-6: a chain: permit requests every 100 ms, an arming save, 5 queued decisions, a second arming save: no grant until the marker clears; each op <= ttl + 2 s", async () => {
   const ttl = 1_500;
+  const clears = watchMarkerClears();
   const h = await hold(ttl);
   const markerSeen = Date.now();
   const grants: number[] = [];
@@ -222,7 +246,11 @@ test("T-6: a chain: permit requests every 100 ms, an arming save, 5 queued decis
   await Bun.sleep(300);
   polling = false;
   await poll;
-  expect(grants.filter((t) => t >= markerSeen && t < cleared)).toEqual([]);
+  // One epoch: the marker cleared once, when the queue emptied, and no grant was answered before
+  // that (each grant is stamped after its answer, so a later stamp never hides an earlier grant).
+  expect(clears.length).toBe(1);
+  expect(clears[0]).toBeLessThanOrEqual(cleared);
+  expect(grants.filter((t) => t >= markerSeen && t < clears[0])).toEqual([]);
   expect(grants.length).toBeGreaterThan(0);
   for (const t of times) expect(t).toBeLessThanOrEqual(ttl + 2_000);
   expect(disk().debts.map((d: { id: string }) => d.id)).toEqual(["p", "p2"]);
@@ -247,11 +275,14 @@ test("T-9: the checking reply during a hold is answered with no added wait (it t
 test("T-11: during a hold the event loop never blocks (every 10 ms tick within 50 ms)", async () => {
   const h = await hold(1_500);
   let last = performance.now();
+  let lastQueued = runQueueMs();
   let worst = 0;
   const timer = setInterval(() => {
     const now = performance.now();
-    worst = Math.max(worst, now - last);
+    const queued = runQueueMs();
+    worst = Math.max(worst, now - last - (queued - lastQueued));
     last = now;
+    lastQueued = queued;
   }, 10);
   await h.done;
   clearInterval(timer);
@@ -271,6 +302,7 @@ test("T-7: T-6 with the Codex decisions sent by a follower through /hygiene/nati
   const auth = authority();
   try {
     const ttl = 1_500;
+    const clears = watchMarkerClears();
     const h = await hold(ttl);
     const markerSeen = Date.now();
     const grants: number[] = [];
@@ -302,7 +334,9 @@ test("T-7: T-6 with the Codex decisions sent by a follower through /hygiene/nati
       expect(decision).toMatchObject({ action: "respond" }); // armed by the held save: each is held
       expect((decision as { gateUnavailable?: boolean }).gateUnavailable).toBeUndefined();
     }
-    expect(grants.filter((t) => t >= markerSeen && t < cleared)).toEqual([]);
+    expect(clears.length).toBe(1);
+    expect(clears[0]).toBeLessThanOrEqual(cleared);
+    expect(grants.filter((t) => t >= markerSeen && t < clears[0])).toEqual([]);
     for (const t of times) expect(t).toBeLessThanOrEqual(ttl + 2_000);
     expect(disk().debts.map((d: { id: string }) => d.id)).toEqual(["p", "p2"]);
   } finally {

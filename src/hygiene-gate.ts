@@ -993,6 +993,7 @@ async function queueEmptied(): Promise<void> {
       if (copyRegistered && unregisterCopy(file, mono)) changed = true;
       copyRegistered = false;
       if (changed) writePermits(path, file);
+      if (changed && !file.hold) runTestHooks.markerCleared?.();
       if (!ownMarker(file.hold)) stopHeartbeat();
     } finally {
       releasePermitLock(path);
