@@ -1,26 +1,44 @@
 /**
- * dhg3 X-1 (no-permit rows): the gate's decisions are byte-identical after the run core.
+ * dhg3 X-1 (design-r5 §17.2): the gate's decisions are byte-identical after the run core.
  *
  * The same recorded scenarios run through five routes: Codex `gateRequest`, the router's and
  * a follower's `/hygiene/gate` hop, the follower's `/hygiene/native-gate`, and native
  * prepare's `gateRequest(..., {deferOutageDelivery})`. Each step's answer, the saved state
- * (minus the new `covers` field), the held store and every wake sent, in send order, are
- * compared with the outputs of the code before the run core (0314ae4), recorded in
- * fixtures/x1-legacy-0314ae4.json by running this file there with X1_RECORD=<path>.
+ * (minus the new `covers` field), the held store, every wake sent, in send order, and the
+ * number of Uplifting reads (whether a gym refresh ran) are compared with the outputs of the
+ * code before the run core (0314ae4), recorded in fixtures/x1-legacy-0314ae4.json by running
+ * this file there with X1_RECORD=<path>.
+ *
+ * Every scenario runs twice: once with no permit, and once with an open, non-conflicting
+ * permit (a lookup naming no image) granted before each step. Both must match the same legacy
+ * outputs, and the permit run must never form a hold marker. The G4 rows (kill switch with an
+ * ask denial entry, an unreadable ask index, an ask marker on a follower whose authority is
+ * down; a follower with the authority down; a turn during a photo check) are among them.
+ * In the follower rows only Codex and native prepare act as the follower; the three hop routes
+ * reach a proxy that itself follows, so they answer its loop guard (508, 403), compared too.
+ * Plate rows are not compared here: PLATE_ACTIVITY_CONFIG points at no file, so no route
+ * renders one (plate is covered by hygiene-plate*.test.ts).
  *
  * One known difference: the store's `wakes` array is compared in id order. A release now
  * applies at the run's end, so its unlock wakes are appended after a photo notice the same
  * run queued at its rename; before, they came first. Every entry, and the send order, is
  * unchanged (r4 reader Jason L2).
- * The rows with an open permit come with the full corpus (M3).
+ *
+ * A second, not from dhg3: the gym unlock instruction was reworded by hygiene-gym-photo-judge
+ * (ff40355, hygiene.ts and gym.ts), which landed on main between 0314ae4 and dhg3 M2. No
+ * commit has that wording without the run core, so the clause is masked on both sides
+ * (`gymClause`); the rest of each gym row, and whether a refresh ran, is compared.
  */
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleRequest } from "../src/app";
+import { setGymFetcher } from "../src/gym-sync";
 import { zonedTime } from "../src/hygiene";
+import { registerAskDenial } from "../src/hygiene-ask-index";
 import { flushWakes, gateRequest, resetGateCache, setGateDeps } from "../src/hygiene-gate";
+import { whileChecking } from "../src/hygiene-wake";
 import type { ResponseInputItem, ResponsesRequest } from "../src/types";
 
 const FIXTURE = join(import.meta.dir, "fixtures", "x1-legacy-0314ae4.json");
@@ -29,11 +47,16 @@ const at = (h: number, m: number) => zonedTime(DAY, h * 60 + m);
 const A = "01a10494-b499-7af3-986b-3c30d8c94b91";
 const B = "01a15cc2-0000-7000-8000-000000000001";
 const KEY = "x1-test-key";
+/** Nothing listens here: the follower rows' authority is down (connection refused). */
+const DEAD_AUTHORITY = "http://127.0.0.1:1";
 
 let root = "";
 let clock = at(5, 30);
 let verdict = { kind: "none", confidence: 0.9, reason: "no person" };
 let sent: Array<{ id: string; thread: string; machine?: string; text: string }> = [];
+let gymReads = 0;
+/** The permit file's API; absent at 0314ae4, so it is loaded only when not recording. */
+let permits: typeof import("../src/hygiene-permits") | null = null;
 const saved: Record<string, string | undefined> = {};
 const ENV = ["HYGIENE_GATE_STATE", "HYGIENE_GATE_DISABLED_FILE", "PROXY_STATE_DIR", "PROXY_API_KEY", "PROXY_NATIVE_ENGINE", "HYGIENE_GATE_REMOTE", "HYGIENE_GATE_MACHINES", "HYGIENE_GATE_MACHINE", "PLATE_ACTIVITY_CONFIG"];
 
@@ -51,6 +74,7 @@ beforeAll(() => {
 });
 afterAll(() => {
   setGateDeps({});
+  setGymFetcher();
   resetGateCache();
   for (const key of ENV) {
     if (saved[key] === undefined) delete process.env[key];
@@ -85,8 +109,29 @@ const ROUTES: Record<string, Route> = {
   "native-prepare": (request) => gateRequest(request, { deferOutageDelivery: true }),
 };
 
-type Step = { at: [number, number]; request?: ResponsesRequest; verdict?: typeof verdict; killSwitch?: boolean; flush?: boolean };
+type Step = {
+  at: [number, number];
+  request?: ResponsesRequest;
+  verdict?: typeof verdict;
+  killSwitch?: boolean;
+  flush?: boolean;
+  /** Merged into the state on disk before the request. */
+  patch?: Record<string, unknown>;
+  /** A denial index entry for chat A (an agy ask engine). */
+  askDenial?: boolean;
+  /** The denial index cannot be read. */
+  badIndex?: boolean;
+  /** From here on this proxy follows a gate authority that is down. */
+  follower?: boolean;
+  /** The request is sent while a photo is being checked. */
+  checking?: boolean;
+};
 const teeth = { kind: "teeth", confidence: 0.95, reason: "brushing" };
+const iso = (ms: number) => new Date(ms).toISOString();
+/** A 01:00 session past its deadline at 05:30, with a stale last read (00:30): a decision refreshes first. */
+const gymDeadline = {
+  gym: { plans: [{ id: "g1", start: iso(at(1, 0)), graceMin: 30, status: "planned", createdAt: iso(at(0, 10)), log: [] }], sessions: [], checkins: [], syncedAt: iso(at(0, 30)) },
+};
 const SCENARIOS: Record<string, Step[]> = {
   "ordinary text, clear": [{ at: [4, 30], request: turn(A, [text("hi")]) }],
   "ordinary text, armed (held)": [{ at: [5, 30], request: turn(A, [text("hi")]) }, { at: [5, 31], flush: true }],
@@ -123,33 +168,72 @@ const SCENARIOS: Record<string, Step[]> = {
     { at: [5, 32], flush: true },
   ],
   "ASK STATUS while armed": [{ at: [5, 30], request: turn(A, [text("ASK STATUS")]) }],
+  // §17.2, the rest of the corpus (M3).
+  "a gym deadline passed: the decision refreshes first": [{ at: [5, 30], patch: gymDeadline, request: turn(A, [text("hi")]) }],
+  "checking reply during a slow photo check, refresh skipped": [{ at: [5, 30], patch: gymDeadline, checking: true, request: turn(A, [text("is it done?")]) }],
+  "a non-human turn with a gym deadline: reapply, no refresh": [
+    { at: [5, 30], patch: gymDeadline, request: turn(A, [text("<heartbeat>\n<automation_id>x</automation_id>")], "automation_heartbeat_scheduled") },
+  ],
+  "G4: kill switch + a matched ask denial entry": [{ at: [5, 30], killSwitch: true, askDenial: true, request: turn(A, [text("hi")]) }],
+  "G4: kill switch + an unreadable ask index": [{ at: [5, 30], killSwitch: true, badIndex: true, request: turn(A, [text("hi")]) }],
+  "G4: kill switch + an ask marker, the ask authority unreachable": [
+    { at: [5, 30], killSwitch: true, follower: true, request: turn(A, [text("[hygiene-ask-delivery:dl-9] status")]) },
+  ],
+  "G4: a follower with the authority down (deliverForOutage)": [
+    { at: [5, 30], follower: true, request: turn(A, [text("hi")]) },
+    { at: [5, 31], follower: true, request: turn(B, [photo("teeth-3"), text("and a photo")]) },
+  ],
+  "positive control: disabled, unindexed ordinary input forwards": [{ at: [5, 30], killSwitch: true, request: turn(A, [text("plain words")]) }],
 };
 
-async function play(route: string, steps: Step[], dir: string) {
+async function play(route: string, steps: Step[], dir: string, permitOpen = false) {
   mkdirSync(dir, { recursive: true });
   process.env.PROXY_STATE_DIR = dir;
   process.env.HYGIENE_GATE_STATE = join(dir, "hygiene-gate.json");
   process.env.HYGIENE_GATE_DISABLED_FILE = join(dir, "disabled");
+  delete process.env.HYGIENE_GATE_REMOTE;
   writeFileSync(
     process.env.HYGIENE_GATE_STATE,
     JSON.stringify({ version: 1, startsAt: new Date(at(5, 0)).toISOString(), images: [], filled: {}, bypass: { count: 0, until: null, history: [] }, debts: [], notes: [], extraGatedTriggers: [] }),
   );
   resetGateCache();
   sent = [];
+  gymReads = 0;
+  // Each case starts with no read attempted (the refresh throttle is module state).
+  setGymFetcher(async () => (gymReads++, { checkins: [], workouts: [] }));
   const answers: unknown[] = [];
+  const markers: unknown[] = [];
   for (const step of steps) {
     clock = at(...step.at);
     verdict = step.verdict ?? { kind: "none", confidence: 0.9, reason: "no person" };
     if (step.killSwitch) writeFileSync(process.env.HYGIENE_GATE_DISABLED_FILE, "");
-    if (step.request) answers.push(await ROUTES[route](structuredClone(step.request)));
+    if (step.patch) {
+      const state = JSON.parse(readFileSync(process.env.HYGIENE_GATE_STATE, "utf8"));
+      writeFileSync(process.env.HYGIENE_GATE_STATE, JSON.stringify({ ...state, ...step.patch }));
+      resetGateCache();
+    }
+    if (step.askDenial) registerAskDenial(process.env.HYGIENE_GATE_STATE, { deliveryId: "dl-1", engineId: A, askId: "a1", slot: "teeth", generation: 1 });
+    if (step.badIndex) writeFileSync(join(dir, "hygiene-ask-index.json"), "{bad");
+    if (step.follower) process.env.HYGIENE_GATE_REMOTE = DEAD_AUTHORITY;
+    if (permitOpen) {
+      const file = permits!.readPermits(process.env.HYGIENE_GATE_STATE);
+      permits!.grantPermit(file, { kind: "lookup", shas: [] });
+      permits!.writePermits(process.env.HYGIENE_GATE_STATE, file);
+    }
+    const send = () => ROUTES[route](structuredClone(step.request!));
+    if (step.request) answers.push(step.checking ? await whileChecking(process.env.HYGIENE_GATE_STATE, send) : await send());
     if (step.flush) await flushWakes();
+    if (permitOpen) markers.push(permits!.readPermits(process.env.HYGIENE_GATE_STATE).hold);
   }
   await flushWakes();
+  delete process.env.HYGIENE_GATE_REMOTE;
+  // A non-conflicting permit never holds a save.
+  if (permitOpen) expect({ route, markers }).toEqual({ route, markers: steps.map(() => null) });
   const state = JSON.parse(readFileSync(process.env.HYGIENE_GATE_STATE, "utf8"));
   // The one new field (dhg3 C2); everything else must match.
   for (const note of state.notes ?? []) delete note.covers;
   const heldPath = join(dir, "hygiene-held.json");
-  return { answers, state, held: existsSync(heldPath) ? readFileSync(heldPath, "utf8") : null, sent: [...sent] };
+  return { answers, state, held: existsSync(heldPath) ? readFileSync(heldPath, "utf8") : null, sent: [...sent], gymReads };
 }
 
 /** The held store with its wakes in id order (see the header), less each hold's new random `id` (M2, r2 B-H2). */
@@ -160,6 +244,14 @@ const heldView = (raw: string | null) => {
   for (const held of store.held ?? []) delete held.id;
   return store;
 };
+
+/** The gym unlock clause, old wording or new (see the header). */
+const gymClause = (value: unknown) =>
+  JSON.parse(
+    JSON.stringify(value)
+      .replaceAll("log a gym session in Uplifting (Start and Finish at the gym, or send a photo taken at the gym with location on)", "<gym unlock>")
+      .replace(/finish a workout at the gym in Uplifting \([^)]*\)/g, "<gym unlock>"),
+  );
 
 test("X-1: decisions, saved state, the held store and the wakes sent match the legacy code on all routes", async () => {
   setGateDeps({
@@ -173,19 +265,25 @@ test("X-1: decisions, saved state, the held store and the wakes sent match the l
     stripGps: async (image) => image,
     archive: () => "/dev/null",
   });
+  const record = process.env.X1_RECORD;
+  if (!record) permits = await import("../src/hygiene-permits");
   const outputs: Record<string, unknown> = {};
+  const withPermit: Record<string, unknown> = {};
   let n = 0;
   for (const route of Object.keys(ROUTES))
-    for (const [name, steps] of Object.entries(SCENARIOS)) outputs[`${route} / ${name}`] = await play(route, steps, join(root, `case-${++n}`));
-  const record = process.env.X1_RECORD;
+    for (const [name, steps] of Object.entries(SCENARIOS)) {
+      outputs[`${route} / ${name}`] = await play(route, steps, join(root, `case-${++n}`));
+      if (!record) withPermit[`${route} / ${name}`] = await play(route, steps, join(root, `case-${++n}`), true);
+    }
   if (record) {
     writeFileSync(record, `${JSON.stringify(outputs, null, 1)}\n`);
     return;
   }
   const legacy = JSON.parse(readFileSync(FIXTURE, "utf8"));
   expect(Object.keys(outputs).sort()).toEqual(Object.keys(legacy).sort());
-  for (const key of Object.keys(legacy)) {
-    const now = outputs[key] as { held: string | null };
-    expect({ key, ...now, held: heldView(now.held) }).toEqual({ key, ...legacy[key], held: heldView(legacy[key].held) });
-  }
-}, 60_000);
+  for (const [permit, results] of [["no permit", outputs], ["permit open", withPermit]] as const)
+    for (const key of Object.keys(legacy)) {
+      const now = results[key] as { held: string | null };
+      expect(gymClause({ key, permit, ...now, held: heldView(now.held) })).toEqual(gymClause({ key, permit, ...legacy[key], held: heldView(legacy[key].held) }));
+    }
+}, 120_000);

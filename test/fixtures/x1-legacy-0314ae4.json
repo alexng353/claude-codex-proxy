@@ -49,7 +49,8 @@
    "extraGatedTriggers": []
   },
   "held": null,
-  "sent": []
+  "sent": [],
+  "gymReads": 0
  },
  "codex / ordinary text, armed (held)": {
   "answers": [
@@ -86,7 +87,8 @@
    "extraGatedTriggers": []
   },
   "held": "{\n  \"held\": [\n    {\n      \"thread\": \"01a10494-b499-7af3-986b-3c30d8c94b91\",\n      \"key\": \"3e63c48ab61d287f1f049cdf01bedf82e8431bc2a76570deb08086536bfb23d8:0\",\n      \"at\": \"2026-10-08T12:30:00.000Z\",\n      \"text\": \"hi\",\n      \"attachments\": 0\n    }\n  ],\n  \"wakes\": []\n}\n",
-  "sent": []
+  "sent": [],
+  "gymReads": 0
  },
  "codex / a command (BYPASS) releases two chats": {
   "answers": [
@@ -152,7 +154,8 @@
     "thread": "01a15cc2-0000-7000-8000-000000000001",
     "text": "Hygiene gate unlocked at 05:32 (BYPASS). While it was armed it held these messages from Alex in this chat and answered them only with its lock text, so nobody has acted on them yet:\n- 05:31 Thu, Oct 8: second\nAnswer them now, before anything else."
    }
-  ]
+  ],
+  "gymReads": 0
  },
  "codex / a held message released by a photo in the same chat (note) and another chat (wake)": {
   "answers": [
@@ -362,7 +365,8 @@
     "thread": "0b7c3073-04a4-404f-87d1-50e7f6359ba1",
     "text": "credited: morning teeth 05:41; later: shower photo (before midnight), night teeth photo (17:00 to midnight)"
    }
-  ]
+  ],
+  "gymReads": 0
  },
  "codex / a withheld proof replayed": {
   "answers": [
@@ -497,7 +501,8 @@
     "thread": "0b7c3073-04a4-404f-87d1-50e7f6359ba1",
     "text": "credited: morning teeth 05:40; later: shower photo (before midnight), night teeth photo (17:00 to midnight)"
    }
-  ]
+  ],
+  "gymReads": 0
  },
  "codex / kill switch": {
   "answers": [
@@ -549,7 +554,8 @@
    "extraGatedTriggers": []
   },
   "held": null,
-  "sent": []
+  "sent": [],
+  "gymReads": 0
  },
  "codex / a non-human turn passes (reapply)": {
   "answers": [
@@ -601,7 +607,8 @@
    "extraGatedTriggers": []
   },
   "held": null,
-  "sent": []
+  "sent": [],
+  "gymReads": 0
  },
  "codex / MOVE (LATER 21:00) releases another chat's held message": {
   "answers": [
@@ -685,7 +692,8 @@
     "thread": "01a15cc2-0000-7000-8000-000000000001",
     "text": "Hygiene gate unlocked at 05:31 (MOVE). While it was armed it held these messages from Alex in this chat and answered them only with its lock text, so nobody has acted on them yet:\n- 05:30 Thu, Oct 8: waiting\nAnswer them now, before anything else."
    }
-  ]
+  ],
+  "gymReads": 0
  },
  "codex / DELAY releases another chat's held message": {
   "answers": [
@@ -730,7 +738,8 @@
     "thread": "01a15cc2-0000-7000-8000-000000000001",
     "text": "Hygiene gate unlocked at 05:31 (DELAY). While it was armed it held these messages from Alex in this chat and answered them only with its lock text, so nobody has acted on them yet:\n- 05:30 Thu, Oct 8: waiting\nAnswer them now, before anything else."
    }
-  ]
+  ],
+  "gymReads": 0
  },
  "codex / ASK STATUS while armed": {
   "answers": [
@@ -767,7 +776,400 @@
    "extraGatedTriggers": []
   },
   "held": "{\n  \"held\": [\n    {\n      \"thread\": \"01a10494-b499-7af3-986b-3c30d8c94b91\",\n      \"key\": \"cc30791e27899d14516d5f673101f5b85bd41abf09cfb3428f12e34df471b2e7:0\",\n      \"at\": \"2026-10-08T12:30:00.000Z\",\n      \"text\": \"ASK STATUS\",\n      \"attachments\": 0\n    }\n  ],\n  \"wakes\": []\n}\n",
-  "sent": []
+  "sent": [],
+  "gymReads": 0
+ },
+ "codex / a gym deadline passed: the decision refreshes first": {
+  "answers": [
+   {
+    "action": "respond",
+    "text": "🪥 gate armed: morning teeth photo, gym session planned Thu, Oct 8 01:00 (no Start at the gym by 01:30)\nSend a fresh photo and log a gym session in Uplifting (Start and Finish at the gym, or send a photo taken at the gym with location on) to unlock, or reply BYPASS maple river otter.\nDoing it later today? Reply LATER and a time before midnight, e.g. LATER 21:00 (not a bypass)."
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": [],
+    "phrase": {
+     "words": "maple river otter",
+     "issuedAt": "2026-10-08T12:30:00.000Z",
+     "slots": [
+      "2026-10-08/morning-teeth",
+      "gym/g1"
+     ]
+    }
+   },
+   "delay": {
+    "count": 0,
+    "until": null,
+    "day": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": [],
+   "gym": {
+    "plans": [
+     {
+      "id": "g1",
+      "start": "2026-10-08T08:00:00.000Z",
+      "graceMin": 30,
+      "status": "planned",
+      "createdAt": "2026-10-08T07:10:00.000Z",
+      "log": [],
+      "proof": "checkins",
+      "tagPattern": "gold"
+     }
+    ],
+    "sessions": [],
+    "checkins": [],
+    "syncedAt": "2026-10-08T12:30:00.000Z",
+    "readAt": "2026-10-08T12:30:00.000Z"
+   }
+  },
+  "held": "{\n  \"held\": [\n    {\n      \"thread\": \"01a10494-b499-7af3-986b-3c30d8c94b91\",\n      \"key\": \"3e63c48ab61d287f1f049cdf01bedf82e8431bc2a76570deb08086536bfb23d8:0\",\n      \"at\": \"2026-10-08T12:30:00.000Z\",\n      \"text\": \"hi\",\n      \"attachments\": 0\n    }\n  ],\n  \"wakes\": []\n}\n",
+  "sent": [],
+  "gymReads": 1
+ },
+ "codex / checking reply during a slow photo check, refresh skipped": {
+  "answers": [
+   {
+    "action": "respond",
+    "text": "📸 photo received, checking. This message is held; the chat wakes on its own once the gate unlocks."
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": [],
+   "gym": {
+    "plans": [
+     {
+      "id": "g1",
+      "start": "2026-10-08T08:00:00.000Z",
+      "graceMin": 30,
+      "status": "planned",
+      "createdAt": "2026-10-08T07:10:00.000Z",
+      "log": []
+     }
+    ],
+    "sessions": [],
+    "checkins": [],
+    "syncedAt": "2026-10-08T07:30:00.000Z"
+   }
+  },
+  "held": "{\n  \"held\": [\n    {\n      \"thread\": \"01a10494-b499-7af3-986b-3c30d8c94b91\",\n      \"key\": \"9517f9f8f3998049f4a104b6f3cafac4056f160cbfc8ef81cc87fee0c54c1560:0\",\n      \"at\": \"2026-10-08T12:30:00.000Z\",\n      \"text\": \"is it done?\",\n      \"attachments\": 0\n    }\n  ],\n  \"wakes\": []\n}\n",
+  "sent": [],
+  "gymReads": 0
+ },
+ "codex / a non-human turn with a gym deadline: reapply, no refresh": {
+  "answers": [
+   {
+    "action": "forward",
+    "request": {
+     "model": "opus",
+     "prompt_cache_key": "01a10494-b499-7af3-986b-3c30d8c94b91",
+     "client_metadata": {
+      "x-codex-turn-metadata": "{\"request_kind\":\"turn\",\"thread_source\":\"user\",\"turn_trigger\":\"automation_heartbeat_scheduled\"}"
+     },
+     "input": [
+      {
+       "type": "message",
+       "role": "user",
+       "content": [
+        {
+         "type": "input_text",
+         "text": "<environment_context>\n  <cwd>/tmp</cwd>\n</environment_context>"
+        }
+       ]
+      },
+      {
+       "type": "message",
+       "role": "user",
+       "content": [
+        {
+         "type": "input_text",
+         "text": "<heartbeat>\n<automation_id>x</automation_id>"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": [],
+   "gym": {
+    "plans": [
+     {
+      "id": "g1",
+      "start": "2026-10-08T08:00:00.000Z",
+      "graceMin": 30,
+      "status": "planned",
+      "createdAt": "2026-10-08T07:10:00.000Z",
+      "log": []
+     }
+    ],
+    "sessions": [],
+    "checkins": [],
+    "syncedAt": "2026-10-08T07:30:00.000Z"
+   }
+  },
+  "held": null,
+  "sent": [],
+  "gymReads": 0
+ },
+ "codex / G4: kill switch + a matched ask denial entry": {
+  "answers": [
+   {
+    "action": "respond",
+    "text": "Item ask pending a ruling; authority unavailable. Still locked.",
+    "restrictedAsk": true
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": null,
+  "sent": [],
+  "gymReads": 0
+ },
+ "codex / G4: kill switch + an unreadable ask index": {
+  "answers": [
+   {
+    "action": "respond",
+    "text": "Item ask denial index unavailable; request refused.",
+    "restrictedAsk": true
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": null,
+  "sent": [],
+  "gymReads": 0
+ },
+ "codex / G4: kill switch + an ask marker, the ask authority unreachable": {
+  "answers": [
+   {
+    "action": "respond",
+    "text": "Item ask pending a ruling; authority unavailable. Still locked.",
+    "restrictedAsk": true
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": null,
+  "sent": [],
+  "gymReads": 0
+ },
+ "codex / G4: a follower with the authority down (deliverForOutage)": {
+  "answers": [
+   {
+    "action": "forward",
+    "request": {
+     "model": "opus",
+     "prompt_cache_key": "01a10494-b499-7af3-986b-3c30d8c94b91",
+     "client_metadata": {
+      "x-codex-turn-metadata": "{\"request_kind\":\"turn\",\"thread_source\":\"user\",\"turn_trigger\":\"composer\"}"
+     },
+     "input": [
+      {
+       "type": "message",
+       "role": "user",
+       "content": [
+        {
+         "type": "input_text",
+         "text": "<environment_context>\n  <cwd>/tmp</cwd>\n</environment_context>"
+        }
+       ]
+      },
+      {
+       "type": "message",
+       "role": "user",
+       "content": [
+        {
+         "type": "input_text",
+         "text": "hi"
+        }
+       ]
+      }
+     ]
+    },
+    "gateUnavailable": true
+   },
+   {
+    "action": "forward",
+    "request": {
+     "model": "opus",
+     "prompt_cache_key": "01a15cc2-0000-7000-8000-000000000001",
+     "client_metadata": {
+      "x-codex-turn-metadata": "{\"request_kind\":\"turn\",\"thread_source\":\"user\",\"turn_trigger\":\"composer\"}"
+     },
+     "input": [
+      {
+       "type": "message",
+       "role": "user",
+       "content": [
+        {
+         "type": "input_text",
+         "text": "<environment_context>\n  <cwd>/tmp</cwd>\n</environment_context>"
+        }
+       ]
+      },
+      {
+       "type": "message",
+       "role": "user",
+       "content": [
+        {
+         "type": "input_image",
+         "image_url": "data:image/jpeg;base64,dGVldGgtMw==",
+         "detail": "auto"
+        },
+        {
+         "type": "input_text",
+         "text": "[hygiene-gate: photo not checked yet (gate unreachable)]"
+        },
+        {
+         "type": "input_text",
+         "text": "and a photo"
+        }
+       ]
+      }
+     ]
+    },
+    "gateUnavailable": true
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": null,
+  "sent": [],
+  "gymReads": 0
+ },
+ "codex / positive control: disabled, unindexed ordinary input forwards": {
+  "answers": [
+   {
+    "action": "forward",
+    "request": {
+     "model": "opus",
+     "prompt_cache_key": "01a10494-b499-7af3-986b-3c30d8c94b91",
+     "client_metadata": {
+      "x-codex-turn-metadata": "{\"request_kind\":\"turn\",\"thread_source\":\"user\",\"turn_trigger\":\"composer\"}"
+     },
+     "input": [
+      {
+       "type": "message",
+       "role": "user",
+       "content": [
+        {
+         "type": "input_text",
+         "text": "<environment_context>\n  <cwd>/tmp</cwd>\n</environment_context>"
+        }
+       ]
+      },
+      {
+       "type": "message",
+       "role": "user",
+       "content": [
+        {
+         "type": "input_text",
+         "text": "plain words"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": null,
+  "sent": [],
+  "gymReads": 0
  },
  "router-hop / ordinary text, clear": {
   "answers": [
@@ -793,7 +1195,8 @@
    "extraGatedTriggers": []
   },
   "held": null,
-  "sent": []
+  "sent": [],
+  "gymReads": 0
  },
  "router-hop / ordinary text, armed (held)": {
   "answers": [
@@ -833,7 +1236,8 @@
    "extraGatedTriggers": []
   },
   "held": "{\n  \"held\": [\n    {\n      \"thread\": \"01a10494-b499-7af3-986b-3c30d8c94b91\",\n      \"key\": \"3e63c48ab61d287f1f049cdf01bedf82e8431bc2a76570deb08086536bfb23d8:0\",\n      \"at\": \"2026-10-08T12:30:00.000Z\",\n      \"text\": \"hi\",\n      \"attachments\": 0\n    }\n  ],\n  \"wakes\": []\n}\n",
-  "sent": []
+  "sent": [],
+  "gymReads": 0
  },
  "router-hop / a command (BYPASS) releases two chats": {
   "answers": [
@@ -908,7 +1312,8 @@
     "thread": "01a15cc2-0000-7000-8000-000000000001",
     "text": "Hygiene gate unlocked at 05:32 (BYPASS). While it was armed it held these messages from Alex in this chat and answered them only with its lock text, so nobody has acted on them yet:\n- 05:31 Thu, Oct 8: second\nAnswer them now, before anything else."
    }
-  ]
+  ],
+  "gymReads": 0
  },
  "router-hop / a held message released by a photo in the same chat (note) and another chat (wake)": {
   "answers": [
@@ -1133,7 +1538,8 @@
     "thread": "0b7c3073-04a4-404f-87d1-50e7f6359ba1",
     "text": "credited: morning teeth 05:41; later: shower photo (before midnight), night teeth photo (17:00 to midnight)"
    }
-  ]
+  ],
+  "gymReads": 0
  },
  "router-hop / a withheld proof replayed": {
   "answers": [
@@ -1274,7 +1680,8 @@
     "thread": "0b7c3073-04a4-404f-87d1-50e7f6359ba1",
     "text": "credited: morning teeth 05:40; later: shower photo (before midnight), night teeth photo (17:00 to midnight)"
    }
-  ]
+  ],
+  "gymReads": 0
  },
  "router-hop / kill switch": {
   "answers": [
@@ -1300,7 +1707,8 @@
    "extraGatedTriggers": []
   },
   "held": null,
-  "sent": []
+  "sent": [],
+  "gymReads": 0
  },
  "router-hop / a non-human turn passes (reapply)": {
   "answers": [
@@ -1326,7 +1734,8 @@
    "extraGatedTriggers": []
   },
   "held": null,
-  "sent": []
+  "sent": [],
+  "gymReads": 0
  },
  "router-hop / MOVE (LATER 21:00) releases another chat's held message": {
   "answers": [
@@ -1390,7 +1799,8 @@
     "thread": "01a15cc2-0000-7000-8000-000000000001",
     "text": "Hygiene gate unlocked at 05:31 (MOVE). While it was armed it held these messages from Alex in this chat and answered them only with its lock text, so nobody has acted on them yet:\n- 05:30 Thu, Oct 8: waiting\nAnswer them now, before anything else."
    }
-  ]
+  ],
+  "gymReads": 0
  },
  "router-hop / DELAY releases another chat's held message": {
   "answers": [
@@ -1441,7 +1851,8 @@
     "thread": "01a15cc2-0000-7000-8000-000000000001",
     "text": "Hygiene gate unlocked at 05:31 (DELAY). While it was armed it held these messages from Alex in this chat and answered them only with its lock text, so nobody has acted on them yet:\n- 05:30 Thu, Oct 8: waiting\nAnswer them now, before anything else."
    }
-  ]
+  ],
+  "gymReads": 0
  },
  "router-hop / ASK STATUS while armed": {
   "answers": [
@@ -1481,7 +1892,298 @@
    "extraGatedTriggers": []
   },
   "held": "{\n  \"held\": [\n    {\n      \"thread\": \"01a10494-b499-7af3-986b-3c30d8c94b91\",\n      \"key\": \"cc30791e27899d14516d5f673101f5b85bd41abf09cfb3428f12e34df471b2e7:0\",\n      \"at\": \"2026-10-08T12:30:00.000Z\",\n      \"text\": \"ASK STATUS\",\n      \"attachments\": 0\n    }\n  ],\n  \"wakes\": []\n}\n",
-  "sent": []
+  "sent": [],
+  "gymReads": 0
+ },
+ "router-hop / a gym deadline passed: the decision refreshes first": {
+  "answers": [
+   {
+    "status": 200,
+    "body": {
+     "action": "respond",
+     "text": "🪥 gate armed: morning teeth photo, gym session planned Thu, Oct 8 01:00 (no Start at the gym by 01:30)\nSend a fresh photo and log a gym session in Uplifting (Start and Finish at the gym, or send a photo taken at the gym with location on) to unlock, or reply BYPASS maple river otter.\nDoing it later today? Reply LATER and a time before midnight, e.g. LATER 21:00 (not a bypass)."
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": [],
+    "phrase": {
+     "words": "maple river otter",
+     "issuedAt": "2026-10-08T12:30:00.000Z",
+     "slots": [
+      "2026-10-08/morning-teeth",
+      "gym/g1"
+     ]
+    }
+   },
+   "delay": {
+    "count": 0,
+    "until": null,
+    "day": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": [],
+   "gym": {
+    "plans": [
+     {
+      "id": "g1",
+      "start": "2026-10-08T08:00:00.000Z",
+      "graceMin": 30,
+      "status": "planned",
+      "createdAt": "2026-10-08T07:10:00.000Z",
+      "log": [],
+      "proof": "checkins",
+      "tagPattern": "gold"
+     }
+    ],
+    "sessions": [],
+    "checkins": [],
+    "syncedAt": "2026-10-08T12:30:00.000Z",
+    "readAt": "2026-10-08T12:30:00.000Z"
+   }
+  },
+  "held": "{\n  \"held\": [\n    {\n      \"thread\": \"01a10494-b499-7af3-986b-3c30d8c94b91\",\n      \"key\": \"3e63c48ab61d287f1f049cdf01bedf82e8431bc2a76570deb08086536bfb23d8:0\",\n      \"at\": \"2026-10-08T12:30:00.000Z\",\n      \"text\": \"hi\",\n      \"attachments\": 0\n    }\n  ],\n  \"wakes\": []\n}\n",
+  "sent": [],
+  "gymReads": 1
+ },
+ "router-hop / checking reply during a slow photo check, refresh skipped": {
+  "answers": [
+   {
+    "status": 200,
+    "body": {
+     "action": "respond",
+     "text": "📸 photo received, checking. This message is held; the chat wakes on its own once the gate unlocks."
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": [],
+   "gym": {
+    "plans": [
+     {
+      "id": "g1",
+      "start": "2026-10-08T08:00:00.000Z",
+      "graceMin": 30,
+      "status": "planned",
+      "createdAt": "2026-10-08T07:10:00.000Z",
+      "log": []
+     }
+    ],
+    "sessions": [],
+    "checkins": [],
+    "syncedAt": "2026-10-08T07:30:00.000Z"
+   }
+  },
+  "held": "{\n  \"held\": [\n    {\n      \"thread\": \"01a10494-b499-7af3-986b-3c30d8c94b91\",\n      \"key\": \"9517f9f8f3998049f4a104b6f3cafac4056f160cbfc8ef81cc87fee0c54c1560:0\",\n      \"at\": \"2026-10-08T12:30:00.000Z\",\n      \"text\": \"is it done?\",\n      \"attachments\": 0\n    }\n  ],\n  \"wakes\": []\n}\n",
+  "sent": [],
+  "gymReads": 0
+ },
+ "router-hop / a non-human turn with a gym deadline: reapply, no refresh": {
+  "answers": [
+   {
+    "status": 200,
+    "body": {
+     "action": "forward"
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": [],
+   "gym": {
+    "plans": [
+     {
+      "id": "g1",
+      "start": "2026-10-08T08:00:00.000Z",
+      "graceMin": 30,
+      "status": "planned",
+      "createdAt": "2026-10-08T07:10:00.000Z",
+      "log": []
+     }
+    ],
+    "sessions": [],
+    "checkins": [],
+    "syncedAt": "2026-10-08T07:30:00.000Z"
+   }
+  },
+  "held": null,
+  "sent": [],
+  "gymReads": 0
+ },
+ "router-hop / G4: kill switch + a matched ask denial entry": {
+  "answers": [
+   {
+    "status": 200,
+    "body": {
+     "action": "respond",
+     "text": "Item ask pending a ruling; authority unavailable. Still locked.",
+     "restrictedAsk": true
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": null,
+  "sent": [],
+  "gymReads": 0
+ },
+ "router-hop / G4: kill switch + an unreadable ask index": {
+  "answers": [
+   {
+    "status": 200,
+    "body": {
+     "action": "respond",
+     "text": "Item ask denial index unavailable; request refused.",
+     "restrictedAsk": true
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": null,
+  "sent": [],
+  "gymReads": 0
+ },
+ "router-hop / G4: kill switch + an ask marker, the ask authority unreachable": {
+  "answers": [
+   {
+    "status": 508,
+    "body": {
+     "error": "hygiene gate loop: HYGIENE_GATE_REMOTE points at a follower"
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": null,
+  "sent": [],
+  "gymReads": 0
+ },
+ "router-hop / G4: a follower with the authority down (deliverForOutage)": {
+  "answers": [
+   {
+    "status": 508,
+    "body": {
+     "error": "hygiene gate loop: HYGIENE_GATE_REMOTE points at a follower"
+    }
+   },
+   {
+    "status": 508,
+    "body": {
+     "error": "hygiene gate loop: HYGIENE_GATE_REMOTE points at a follower"
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": null,
+  "sent": [],
+  "gymReads": 0
+ },
+ "router-hop / positive control: disabled, unindexed ordinary input forwards": {
+  "answers": [
+   {
+    "status": 200,
+    "body": {
+     "action": "forward"
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": null,
+  "sent": [],
+  "gymReads": 0
  },
  "follower-hop / ordinary text, clear": {
   "answers": [
@@ -1507,7 +2209,8 @@
    "extraGatedTriggers": []
   },
   "held": null,
-  "sent": []
+  "sent": [],
+  "gymReads": 0
  },
  "follower-hop / ordinary text, armed (held)": {
   "answers": [
@@ -1547,7 +2250,8 @@
    "extraGatedTriggers": []
   },
   "held": "{\n  \"held\": [\n    {\n      \"thread\": \"01a10494-b499-7af3-986b-3c30d8c94b91\",\n      \"key\": \"3e63c48ab61d287f1f049cdf01bedf82e8431bc2a76570deb08086536bfb23d8:0\",\n      \"at\": \"2026-10-08T12:30:00.000Z\",\n      \"text\": \"hi\",\n      \"attachments\": 0,\n      \"machine\": \"arch\"\n    }\n  ],\n  \"wakes\": []\n}\n",
-  "sent": []
+  "sent": [],
+  "gymReads": 0
  },
  "follower-hop / a command (BYPASS) releases two chats": {
   "answers": [
@@ -1624,7 +2328,8 @@
     "machine": "arch",
     "text": "Hygiene gate unlocked at 05:32 (BYPASS). While it was armed it held these messages from Alex in this chat and answered them only with its lock text, so nobody has acted on them yet:\n- 05:31 Thu, Oct 8: second\nAnswer them now, before anything else."
    }
-  ]
+  ],
+  "gymReads": 0
  },
  "follower-hop / a held message released by a photo in the same chat (note) and another chat (wake)": {
   "answers": [
@@ -1850,7 +2555,8 @@
     "thread": "0b7c3073-04a4-404f-87d1-50e7f6359ba1",
     "text": "credited: morning teeth 05:41; later: shower photo (before midnight), night teeth photo (17:00 to midnight)"
    }
-  ]
+  ],
+  "gymReads": 0
  },
  "follower-hop / a withheld proof replayed": {
   "answers": [
@@ -1991,7 +2697,8 @@
     "thread": "0b7c3073-04a4-404f-87d1-50e7f6359ba1",
     "text": "credited: morning teeth 05:40; later: shower photo (before midnight), night teeth photo (17:00 to midnight)"
    }
-  ]
+  ],
+  "gymReads": 0
  },
  "follower-hop / kill switch": {
   "answers": [
@@ -2017,7 +2724,8 @@
    "extraGatedTriggers": []
   },
   "held": null,
-  "sent": []
+  "sent": [],
+  "gymReads": 0
  },
  "follower-hop / a non-human turn passes (reapply)": {
   "answers": [
@@ -2043,7 +2751,8 @@
    "extraGatedTriggers": []
   },
   "held": null,
-  "sent": []
+  "sent": [],
+  "gymReads": 0
  },
  "follower-hop / MOVE (LATER 21:00) releases another chat's held message": {
   "answers": [
@@ -2108,7 +2817,8 @@
     "machine": "arch",
     "text": "Hygiene gate unlocked at 05:31 (MOVE). While it was armed it held these messages from Alex in this chat and answered them only with its lock text, so nobody has acted on them yet:\n- 05:30 Thu, Oct 8: waiting\nAnswer them now, before anything else."
    }
-  ]
+  ],
+  "gymReads": 0
  },
  "follower-hop / DELAY releases another chat's held message": {
   "answers": [
@@ -2160,7 +2870,8 @@
     "machine": "arch",
     "text": "Hygiene gate unlocked at 05:31 (DELAY). While it was armed it held these messages from Alex in this chat and answered them only with its lock text, so nobody has acted on them yet:\n- 05:30 Thu, Oct 8: waiting\nAnswer them now, before anything else."
    }
-  ]
+  ],
+  "gymReads": 0
  },
  "follower-hop / ASK STATUS while armed": {
   "answers": [
@@ -2200,7 +2911,298 @@
    "extraGatedTriggers": []
   },
   "held": "{\n  \"held\": [\n    {\n      \"thread\": \"01a10494-b499-7af3-986b-3c30d8c94b91\",\n      \"key\": \"cc30791e27899d14516d5f673101f5b85bd41abf09cfb3428f12e34df471b2e7:0\",\n      \"at\": \"2026-10-08T12:30:00.000Z\",\n      \"text\": \"ASK STATUS\",\n      \"attachments\": 0,\n      \"machine\": \"arch\"\n    }\n  ],\n  \"wakes\": []\n}\n",
-  "sent": []
+  "sent": [],
+  "gymReads": 0
+ },
+ "follower-hop / a gym deadline passed: the decision refreshes first": {
+  "answers": [
+   {
+    "status": 200,
+    "body": {
+     "action": "respond",
+     "text": "🪥 gate armed: morning teeth photo, gym session planned Thu, Oct 8 01:00 (no Start at the gym by 01:30)\nSend a fresh photo and log a gym session in Uplifting (Start and Finish at the gym, or send a photo taken at the gym with location on) to unlock, or reply BYPASS maple river otter.\nDoing it later today? Reply LATER and a time before midnight, e.g. LATER 21:00 (not a bypass)."
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": [],
+    "phrase": {
+     "words": "maple river otter",
+     "issuedAt": "2026-10-08T12:30:00.000Z",
+     "slots": [
+      "2026-10-08/morning-teeth",
+      "gym/g1"
+     ]
+    }
+   },
+   "delay": {
+    "count": 0,
+    "until": null,
+    "day": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": [],
+   "gym": {
+    "plans": [
+     {
+      "id": "g1",
+      "start": "2026-10-08T08:00:00.000Z",
+      "graceMin": 30,
+      "status": "planned",
+      "createdAt": "2026-10-08T07:10:00.000Z",
+      "log": [],
+      "proof": "checkins",
+      "tagPattern": "gold"
+     }
+    ],
+    "sessions": [],
+    "checkins": [],
+    "syncedAt": "2026-10-08T12:30:00.000Z",
+    "readAt": "2026-10-08T12:30:00.000Z"
+   }
+  },
+  "held": "{\n  \"held\": [\n    {\n      \"thread\": \"01a10494-b499-7af3-986b-3c30d8c94b91\",\n      \"key\": \"3e63c48ab61d287f1f049cdf01bedf82e8431bc2a76570deb08086536bfb23d8:0\",\n      \"at\": \"2026-10-08T12:30:00.000Z\",\n      \"text\": \"hi\",\n      \"attachments\": 0,\n      \"machine\": \"arch\"\n    }\n  ],\n  \"wakes\": []\n}\n",
+  "sent": [],
+  "gymReads": 1
+ },
+ "follower-hop / checking reply during a slow photo check, refresh skipped": {
+  "answers": [
+   {
+    "status": 200,
+    "body": {
+     "action": "respond",
+     "text": "📸 photo received, checking. This message is held; the chat wakes on its own once the gate unlocks."
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": [],
+   "gym": {
+    "plans": [
+     {
+      "id": "g1",
+      "start": "2026-10-08T08:00:00.000Z",
+      "graceMin": 30,
+      "status": "planned",
+      "createdAt": "2026-10-08T07:10:00.000Z",
+      "log": []
+     }
+    ],
+    "sessions": [],
+    "checkins": [],
+    "syncedAt": "2026-10-08T07:30:00.000Z"
+   }
+  },
+  "held": "{\n  \"held\": [\n    {\n      \"thread\": \"01a10494-b499-7af3-986b-3c30d8c94b91\",\n      \"key\": \"9517f9f8f3998049f4a104b6f3cafac4056f160cbfc8ef81cc87fee0c54c1560:0\",\n      \"at\": \"2026-10-08T12:30:00.000Z\",\n      \"text\": \"is it done?\",\n      \"attachments\": 0,\n      \"machine\": \"arch\"\n    }\n  ],\n  \"wakes\": []\n}\n",
+  "sent": [],
+  "gymReads": 0
+ },
+ "follower-hop / a non-human turn with a gym deadline: reapply, no refresh": {
+  "answers": [
+   {
+    "status": 200,
+    "body": {
+     "action": "forward"
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": [],
+   "gym": {
+    "plans": [
+     {
+      "id": "g1",
+      "start": "2026-10-08T08:00:00.000Z",
+      "graceMin": 30,
+      "status": "planned",
+      "createdAt": "2026-10-08T07:10:00.000Z",
+      "log": []
+     }
+    ],
+    "sessions": [],
+    "checkins": [],
+    "syncedAt": "2026-10-08T07:30:00.000Z"
+   }
+  },
+  "held": null,
+  "sent": [],
+  "gymReads": 0
+ },
+ "follower-hop / G4: kill switch + a matched ask denial entry": {
+  "answers": [
+   {
+    "status": 200,
+    "body": {
+     "action": "respond",
+     "text": "Item ask pending a ruling; authority unavailable. Still locked.",
+     "restrictedAsk": true
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": null,
+  "sent": [],
+  "gymReads": 0
+ },
+ "follower-hop / G4: kill switch + an unreadable ask index": {
+  "answers": [
+   {
+    "status": 200,
+    "body": {
+     "action": "respond",
+     "text": "Item ask denial index unavailable; request refused.",
+     "restrictedAsk": true
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": null,
+  "sent": [],
+  "gymReads": 0
+ },
+ "follower-hop / G4: kill switch + an ask marker, the ask authority unreachable": {
+  "answers": [
+   {
+    "status": 508,
+    "body": {
+     "error": "hygiene gate loop: HYGIENE_GATE_REMOTE points at a follower"
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": null,
+  "sent": [],
+  "gymReads": 0
+ },
+ "follower-hop / G4: a follower with the authority down (deliverForOutage)": {
+  "answers": [
+   {
+    "status": 508,
+    "body": {
+     "error": "hygiene gate loop: HYGIENE_GATE_REMOTE points at a follower"
+    }
+   },
+   {
+    "status": 508,
+    "body": {
+     "error": "hygiene gate loop: HYGIENE_GATE_REMOTE points at a follower"
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": null,
+  "sent": [],
+  "gymReads": 0
+ },
+ "follower-hop / positive control: disabled, unindexed ordinary input forwards": {
+  "answers": [
+   {
+    "status": 200,
+    "body": {
+     "action": "forward"
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": null,
+  "sent": [],
+  "gymReads": 0
  },
  "follower-native-gate / ordinary text, clear": {
   "answers": [
@@ -2226,7 +3228,8 @@
    "extraGatedTriggers": []
   },
   "held": null,
-  "sent": []
+  "sent": [],
+  "gymReads": 0
  },
  "follower-native-gate / ordinary text, armed (held)": {
   "answers": [
@@ -2266,7 +3269,8 @@
    "extraGatedTriggers": []
   },
   "held": "{\n  \"held\": [\n    {\n      \"thread\": \"01a10494-b499-7af3-986b-3c30d8c94b91\",\n      \"key\": \"3e63c48ab61d287f1f049cdf01bedf82e8431bc2a76570deb08086536bfb23d8:0\",\n      \"at\": \"2026-10-08T12:30:00.000Z\",\n      \"text\": \"hi\",\n      \"attachments\": 0\n    }\n  ],\n  \"wakes\": []\n}\n",
-  "sent": []
+  "sent": [],
+  "gymReads": 0
  },
  "follower-native-gate / a command (BYPASS) releases two chats": {
   "answers": [
@@ -2341,7 +3345,8 @@
     "thread": "01a15cc2-0000-7000-8000-000000000001",
     "text": "Hygiene gate unlocked at 05:32 (BYPASS). While it was armed it held these messages from Alex in this chat and answered them only with its lock text, so nobody has acted on them yet:\n- 05:31 Thu, Oct 8: second\nAnswer them now, before anything else."
    }
-  ]
+  ],
+  "gymReads": 0
  },
  "follower-native-gate / a held message released by a photo in the same chat (note) and another chat (wake)": {
   "answers": [
@@ -2566,7 +3571,8 @@
     "thread": "0b7c3073-04a4-404f-87d1-50e7f6359ba1",
     "text": "credited: morning teeth 05:41; later: shower photo (before midnight), night teeth photo (17:00 to midnight)"
    }
-  ]
+  ],
+  "gymReads": 0
  },
  "follower-native-gate / a withheld proof replayed": {
   "answers": [
@@ -2707,7 +3713,8 @@
     "thread": "0b7c3073-04a4-404f-87d1-50e7f6359ba1",
     "text": "credited: morning teeth 05:40; later: shower photo (before midnight), night teeth photo (17:00 to midnight)"
    }
-  ]
+  ],
+  "gymReads": 0
  },
  "follower-native-gate / kill switch": {
   "answers": [
@@ -2733,7 +3740,8 @@
    "extraGatedTriggers": []
   },
   "held": null,
-  "sent": []
+  "sent": [],
+  "gymReads": 0
  },
  "follower-native-gate / a non-human turn passes (reapply)": {
   "answers": [
@@ -2759,7 +3767,8 @@
    "extraGatedTriggers": []
   },
   "held": null,
-  "sent": []
+  "sent": [],
+  "gymReads": 0
  },
  "follower-native-gate / MOVE (LATER 21:00) releases another chat's held message": {
   "answers": [
@@ -2823,7 +3832,8 @@
     "thread": "01a15cc2-0000-7000-8000-000000000001",
     "text": "Hygiene gate unlocked at 05:31 (MOVE). While it was armed it held these messages from Alex in this chat and answered them only with its lock text, so nobody has acted on them yet:\n- 05:30 Thu, Oct 8: waiting\nAnswer them now, before anything else."
    }
-  ]
+  ],
+  "gymReads": 0
  },
  "follower-native-gate / DELAY releases another chat's held message": {
   "answers": [
@@ -2874,7 +3884,8 @@
     "thread": "01a15cc2-0000-7000-8000-000000000001",
     "text": "Hygiene gate unlocked at 05:31 (DELAY). While it was armed it held these messages from Alex in this chat and answered them only with its lock text, so nobody has acted on them yet:\n- 05:30 Thu, Oct 8: waiting\nAnswer them now, before anything else."
    }
-  ]
+  ],
+  "gymReads": 0
  },
  "follower-native-gate / ASK STATUS while armed": {
   "answers": [
@@ -2914,7 +3925,307 @@
    "extraGatedTriggers": []
   },
   "held": "{\n  \"held\": [\n    {\n      \"thread\": \"01a10494-b499-7af3-986b-3c30d8c94b91\",\n      \"key\": \"cc30791e27899d14516d5f673101f5b85bd41abf09cfb3428f12e34df471b2e7:0\",\n      \"at\": \"2026-10-08T12:30:00.000Z\",\n      \"text\": \"ASK STATUS\",\n      \"attachments\": 0\n    }\n  ],\n  \"wakes\": []\n}\n",
-  "sent": []
+  "sent": [],
+  "gymReads": 0
+ },
+ "follower-native-gate / a gym deadline passed: the decision refreshes first": {
+  "answers": [
+   {
+    "status": 200,
+    "body": {
+     "action": "respond",
+     "text": "🪥 gate armed: morning teeth photo, gym session planned Thu, Oct 8 01:00 (no Start at the gym by 01:30)\nSend a fresh photo and log a gym session in Uplifting (Start and Finish at the gym, or send a photo taken at the gym with location on) to unlock, or reply BYPASS maple river otter.\nDoing it later today? Reply LATER and a time before midnight, e.g. LATER 21:00 (not a bypass)."
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": [],
+    "phrase": {
+     "words": "maple river otter",
+     "issuedAt": "2026-10-08T12:30:00.000Z",
+     "slots": [
+      "2026-10-08/morning-teeth",
+      "gym/g1"
+     ]
+    }
+   },
+   "delay": {
+    "count": 0,
+    "until": null,
+    "day": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": [],
+   "gym": {
+    "plans": [
+     {
+      "id": "g1",
+      "start": "2026-10-08T08:00:00.000Z",
+      "graceMin": 30,
+      "status": "planned",
+      "createdAt": "2026-10-08T07:10:00.000Z",
+      "log": [],
+      "proof": "checkins",
+      "tagPattern": "gold"
+     }
+    ],
+    "sessions": [],
+    "checkins": [],
+    "syncedAt": "2026-10-08T12:30:00.000Z",
+    "readAt": "2026-10-08T12:30:00.000Z"
+   }
+  },
+  "held": "{\n  \"held\": [\n    {\n      \"thread\": \"01a10494-b499-7af3-986b-3c30d8c94b91\",\n      \"key\": \"3e63c48ab61d287f1f049cdf01bedf82e8431bc2a76570deb08086536bfb23d8:0\",\n      \"at\": \"2026-10-08T12:30:00.000Z\",\n      \"text\": \"hi\",\n      \"attachments\": 0\n    }\n  ],\n  \"wakes\": []\n}\n",
+  "sent": [],
+  "gymReads": 1
+ },
+ "follower-native-gate / checking reply during a slow photo check, refresh skipped": {
+  "answers": [
+   {
+    "status": 200,
+    "body": {
+     "action": "respond",
+     "text": "📸 photo received, checking. This message is held; the chat wakes on its own once the gate unlocks."
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": [],
+   "gym": {
+    "plans": [
+     {
+      "id": "g1",
+      "start": "2026-10-08T08:00:00.000Z",
+      "graceMin": 30,
+      "status": "planned",
+      "createdAt": "2026-10-08T07:10:00.000Z",
+      "log": []
+     }
+    ],
+    "sessions": [],
+    "checkins": [],
+    "syncedAt": "2026-10-08T07:30:00.000Z"
+   }
+  },
+  "held": "{\n  \"held\": [\n    {\n      \"thread\": \"01a10494-b499-7af3-986b-3c30d8c94b91\",\n      \"key\": \"9517f9f8f3998049f4a104b6f3cafac4056f160cbfc8ef81cc87fee0c54c1560:0\",\n      \"at\": \"2026-10-08T12:30:00.000Z\",\n      \"text\": \"is it done?\",\n      \"attachments\": 0\n    }\n  ],\n  \"wakes\": []\n}\n",
+  "sent": [],
+  "gymReads": 0
+ },
+ "follower-native-gate / a non-human turn with a gym deadline: reapply, no refresh": {
+  "answers": [
+   {
+    "status": 200,
+    "body": {
+     "action": "forward"
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": [],
+   "gym": {
+    "plans": [
+     {
+      "id": "g1",
+      "start": "2026-10-08T08:00:00.000Z",
+      "graceMin": 30,
+      "status": "planned",
+      "createdAt": "2026-10-08T07:10:00.000Z",
+      "log": []
+     }
+    ],
+    "sessions": [],
+    "checkins": [],
+    "syncedAt": "2026-10-08T07:30:00.000Z"
+   }
+  },
+  "held": null,
+  "sent": [],
+  "gymReads": 0
+ },
+ "follower-native-gate / G4: kill switch + a matched ask denial entry": {
+  "answers": [
+   {
+    "status": 200,
+    "body": {
+     "action": "respond",
+     "text": "Item ask pending a ruling; authority unavailable. Still locked.",
+     "restrictedAsk": true
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": null,
+  "sent": [],
+  "gymReads": 0
+ },
+ "follower-native-gate / G4: kill switch + an unreadable ask index": {
+  "answers": [
+   {
+    "status": 200,
+    "body": {
+     "action": "respond",
+     "text": "Item ask denial index unavailable; request refused.",
+     "restrictedAsk": true
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": null,
+  "sent": [],
+  "gymReads": 0
+ },
+ "follower-native-gate / G4: kill switch + an ask marker, the ask authority unreachable": {
+  "answers": [
+   {
+    "status": 403,
+    "body": {
+     "error": {
+      "message": "Authenticated authority hop required",
+      "type": "invalid_request_error"
+     }
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": null,
+  "sent": [],
+  "gymReads": 0
+ },
+ "follower-native-gate / G4: a follower with the authority down (deliverForOutage)": {
+  "answers": [
+   {
+    "status": 403,
+    "body": {
+     "error": {
+      "message": "Authenticated authority hop required",
+      "type": "invalid_request_error"
+     }
+    }
+   },
+   {
+    "status": 403,
+    "body": {
+     "error": {
+      "message": "Authenticated authority hop required",
+      "type": "invalid_request_error"
+     }
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": null,
+  "sent": [],
+  "gymReads": 0
+ },
+ "follower-native-gate / positive control: disabled, unindexed ordinary input forwards": {
+  "answers": [
+   {
+    "status": 200,
+    "body": {
+     "action": "forward"
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": null,
+  "sent": [],
+  "gymReads": 0
  },
  "native-prepare / ordinary text, clear": {
   "answers": [
@@ -2966,7 +4277,8 @@
    "extraGatedTriggers": []
   },
   "held": null,
-  "sent": []
+  "sent": [],
+  "gymReads": 0
  },
  "native-prepare / ordinary text, armed (held)": {
   "answers": [
@@ -3003,7 +4315,8 @@
    "extraGatedTriggers": []
   },
   "held": "{\n  \"held\": [\n    {\n      \"thread\": \"01a10494-b499-7af3-986b-3c30d8c94b91\",\n      \"key\": \"3e63c48ab61d287f1f049cdf01bedf82e8431bc2a76570deb08086536bfb23d8:0\",\n      \"at\": \"2026-10-08T12:30:00.000Z\",\n      \"text\": \"hi\",\n      \"attachments\": 0\n    }\n  ],\n  \"wakes\": []\n}\n",
-  "sent": []
+  "sent": [],
+  "gymReads": 0
  },
  "native-prepare / a command (BYPASS) releases two chats": {
   "answers": [
@@ -3069,7 +4382,8 @@
     "thread": "01a15cc2-0000-7000-8000-000000000001",
     "text": "Hygiene gate unlocked at 05:32 (BYPASS). While it was armed it held these messages from Alex in this chat and answered them only with its lock text, so nobody has acted on them yet:\n- 05:31 Thu, Oct 8: second\nAnswer them now, before anything else."
    }
-  ]
+  ],
+  "gymReads": 0
  },
  "native-prepare / a held message released by a photo in the same chat (note) and another chat (wake)": {
   "answers": [
@@ -3279,7 +4593,8 @@
     "thread": "0b7c3073-04a4-404f-87d1-50e7f6359ba1",
     "text": "credited: morning teeth 05:41; later: shower photo (before midnight), night teeth photo (17:00 to midnight)"
    }
-  ]
+  ],
+  "gymReads": 0
  },
  "native-prepare / a withheld proof replayed": {
   "answers": [
@@ -3414,7 +4729,8 @@
     "thread": "0b7c3073-04a4-404f-87d1-50e7f6359ba1",
     "text": "credited: morning teeth 05:40; later: shower photo (before midnight), night teeth photo (17:00 to midnight)"
    }
-  ]
+  ],
+  "gymReads": 0
  },
  "native-prepare / kill switch": {
   "answers": [
@@ -3466,7 +4782,8 @@
    "extraGatedTriggers": []
   },
   "held": null,
-  "sent": []
+  "sent": [],
+  "gymReads": 0
  },
  "native-prepare / a non-human turn passes (reapply)": {
   "answers": [
@@ -3518,7 +4835,8 @@
    "extraGatedTriggers": []
   },
   "held": null,
-  "sent": []
+  "sent": [],
+  "gymReads": 0
  },
  "native-prepare / MOVE (LATER 21:00) releases another chat's held message": {
   "answers": [
@@ -3602,7 +4920,8 @@
     "thread": "01a15cc2-0000-7000-8000-000000000001",
     "text": "Hygiene gate unlocked at 05:31 (MOVE). While it was armed it held these messages from Alex in this chat and answered them only with its lock text, so nobody has acted on them yet:\n- 05:30 Thu, Oct 8: waiting\nAnswer them now, before anything else."
    }
-  ]
+  ],
+  "gymReads": 0
  },
  "native-prepare / DELAY releases another chat's held message": {
   "answers": [
@@ -3647,7 +4966,8 @@
     "thread": "01a15cc2-0000-7000-8000-000000000001",
     "text": "Hygiene gate unlocked at 05:31 (DELAY). While it was armed it held these messages from Alex in this chat and answered them only with its lock text, so nobody has acted on them yet:\n- 05:30 Thu, Oct 8: waiting\nAnswer them now, before anything else."
    }
-  ]
+  ],
+  "gymReads": 0
  },
  "native-prepare / ASK STATUS while armed": {
   "answers": [
@@ -3684,6 +5004,399 @@
    "extraGatedTriggers": []
   },
   "held": "{\n  \"held\": [\n    {\n      \"thread\": \"01a10494-b499-7af3-986b-3c30d8c94b91\",\n      \"key\": \"cc30791e27899d14516d5f673101f5b85bd41abf09cfb3428f12e34df471b2e7:0\",\n      \"at\": \"2026-10-08T12:30:00.000Z\",\n      \"text\": \"ASK STATUS\",\n      \"attachments\": 0\n    }\n  ],\n  \"wakes\": []\n}\n",
-  "sent": []
+  "sent": [],
+  "gymReads": 0
+ },
+ "native-prepare / a gym deadline passed: the decision refreshes first": {
+  "answers": [
+   {
+    "action": "respond",
+    "text": "🪥 gate armed: morning teeth photo, gym session planned Thu, Oct 8 01:00 (no Start at the gym by 01:30)\nSend a fresh photo and log a gym session in Uplifting (Start and Finish at the gym, or send a photo taken at the gym with location on) to unlock, or reply BYPASS maple river otter.\nDoing it later today? Reply LATER and a time before midnight, e.g. LATER 21:00 (not a bypass)."
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": [],
+    "phrase": {
+     "words": "maple river otter",
+     "issuedAt": "2026-10-08T12:30:00.000Z",
+     "slots": [
+      "2026-10-08/morning-teeth",
+      "gym/g1"
+     ]
+    }
+   },
+   "delay": {
+    "count": 0,
+    "until": null,
+    "day": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": [],
+   "gym": {
+    "plans": [
+     {
+      "id": "g1",
+      "start": "2026-10-08T08:00:00.000Z",
+      "graceMin": 30,
+      "status": "planned",
+      "createdAt": "2026-10-08T07:10:00.000Z",
+      "log": [],
+      "proof": "checkins",
+      "tagPattern": "gold"
+     }
+    ],
+    "sessions": [],
+    "checkins": [],
+    "syncedAt": "2026-10-08T12:30:00.000Z",
+    "readAt": "2026-10-08T12:30:00.000Z"
+   }
+  },
+  "held": "{\n  \"held\": [\n    {\n      \"thread\": \"01a10494-b499-7af3-986b-3c30d8c94b91\",\n      \"key\": \"3e63c48ab61d287f1f049cdf01bedf82e8431bc2a76570deb08086536bfb23d8:0\",\n      \"at\": \"2026-10-08T12:30:00.000Z\",\n      \"text\": \"hi\",\n      \"attachments\": 0\n    }\n  ],\n  \"wakes\": []\n}\n",
+  "sent": [],
+  "gymReads": 1
+ },
+ "native-prepare / checking reply during a slow photo check, refresh skipped": {
+  "answers": [
+   {
+    "action": "respond",
+    "text": "📸 photo received, checking. This message is held; the chat wakes on its own once the gate unlocks."
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": [],
+   "gym": {
+    "plans": [
+     {
+      "id": "g1",
+      "start": "2026-10-08T08:00:00.000Z",
+      "graceMin": 30,
+      "status": "planned",
+      "createdAt": "2026-10-08T07:10:00.000Z",
+      "log": []
+     }
+    ],
+    "sessions": [],
+    "checkins": [],
+    "syncedAt": "2026-10-08T07:30:00.000Z"
+   }
+  },
+  "held": "{\n  \"held\": [\n    {\n      \"thread\": \"01a10494-b499-7af3-986b-3c30d8c94b91\",\n      \"key\": \"9517f9f8f3998049f4a104b6f3cafac4056f160cbfc8ef81cc87fee0c54c1560:0\",\n      \"at\": \"2026-10-08T12:30:00.000Z\",\n      \"text\": \"is it done?\",\n      \"attachments\": 0\n    }\n  ],\n  \"wakes\": []\n}\n",
+  "sent": [],
+  "gymReads": 0
+ },
+ "native-prepare / a non-human turn with a gym deadline: reapply, no refresh": {
+  "answers": [
+   {
+    "action": "forward",
+    "request": {
+     "model": "opus",
+     "prompt_cache_key": "01a10494-b499-7af3-986b-3c30d8c94b91",
+     "client_metadata": {
+      "x-codex-turn-metadata": "{\"request_kind\":\"turn\",\"thread_source\":\"user\",\"turn_trigger\":\"automation_heartbeat_scheduled\"}"
+     },
+     "input": [
+      {
+       "type": "message",
+       "role": "user",
+       "content": [
+        {
+         "type": "input_text",
+         "text": "<environment_context>\n  <cwd>/tmp</cwd>\n</environment_context>"
+        }
+       ]
+      },
+      {
+       "type": "message",
+       "role": "user",
+       "content": [
+        {
+         "type": "input_text",
+         "text": "<heartbeat>\n<automation_id>x</automation_id>"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": [],
+   "gym": {
+    "plans": [
+     {
+      "id": "g1",
+      "start": "2026-10-08T08:00:00.000Z",
+      "graceMin": 30,
+      "status": "planned",
+      "createdAt": "2026-10-08T07:10:00.000Z",
+      "log": []
+     }
+    ],
+    "sessions": [],
+    "checkins": [],
+    "syncedAt": "2026-10-08T07:30:00.000Z"
+   }
+  },
+  "held": null,
+  "sent": [],
+  "gymReads": 0
+ },
+ "native-prepare / G4: kill switch + a matched ask denial entry": {
+  "answers": [
+   {
+    "action": "respond",
+    "text": "Item ask pending a ruling; authority unavailable. Still locked.",
+    "restrictedAsk": true
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": null,
+  "sent": [],
+  "gymReads": 0
+ },
+ "native-prepare / G4: kill switch + an unreadable ask index": {
+  "answers": [
+   {
+    "action": "respond",
+    "text": "Item ask denial index unavailable; request refused.",
+    "restrictedAsk": true
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": null,
+  "sent": [],
+  "gymReads": 0
+ },
+ "native-prepare / G4: kill switch + an ask marker, the ask authority unreachable": {
+  "answers": [
+   {
+    "action": "respond",
+    "text": "Item ask pending a ruling; authority unavailable. Still locked.",
+    "restrictedAsk": true
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": null,
+  "sent": [],
+  "gymReads": 0
+ },
+ "native-prepare / G4: a follower with the authority down (deliverForOutage)": {
+  "answers": [
+   {
+    "action": "forward",
+    "request": {
+     "model": "opus",
+     "prompt_cache_key": "01a10494-b499-7af3-986b-3c30d8c94b91",
+     "client_metadata": {
+      "x-codex-turn-metadata": "{\"request_kind\":\"turn\",\"thread_source\":\"user\",\"turn_trigger\":\"composer\"}"
+     },
+     "input": [
+      {
+       "type": "message",
+       "role": "user",
+       "content": [
+        {
+         "type": "input_text",
+         "text": "<environment_context>\n  <cwd>/tmp</cwd>\n</environment_context>"
+        }
+       ]
+      },
+      {
+       "type": "message",
+       "role": "user",
+       "content": [
+        {
+         "type": "input_text",
+         "text": "hi"
+        }
+       ]
+      }
+     ]
+    },
+    "gateUnavailable": true
+   },
+   {
+    "action": "forward",
+    "request": {
+     "model": "opus",
+     "prompt_cache_key": "01a15cc2-0000-7000-8000-000000000001",
+     "client_metadata": {
+      "x-codex-turn-metadata": "{\"request_kind\":\"turn\",\"thread_source\":\"user\",\"turn_trigger\":\"composer\"}"
+     },
+     "input": [
+      {
+       "type": "message",
+       "role": "user",
+       "content": [
+        {
+         "type": "input_text",
+         "text": "<environment_context>\n  <cwd>/tmp</cwd>\n</environment_context>"
+        }
+       ]
+      },
+      {
+       "type": "message",
+       "role": "user",
+       "content": [
+        {
+         "type": "input_image",
+         "image_url": "data:image/jpeg;base64,dGVldGgtMw==",
+         "detail": "auto"
+        },
+        {
+         "type": "input_text",
+         "text": "[hygiene-gate: photo not checked yet (gate unreachable)]"
+        },
+        {
+         "type": "input_text",
+         "text": "and a photo"
+        }
+       ]
+      }
+     ]
+    },
+    "gateUnavailable": true
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": null,
+  "sent": [],
+  "gymReads": 0
+ },
+ "native-prepare / positive control: disabled, unindexed ordinary input forwards": {
+  "answers": [
+   {
+    "action": "forward",
+    "request": {
+     "model": "opus",
+     "prompt_cache_key": "01a10494-b499-7af3-986b-3c30d8c94b91",
+     "client_metadata": {
+      "x-codex-turn-metadata": "{\"request_kind\":\"turn\",\"thread_source\":\"user\",\"turn_trigger\":\"composer\"}"
+     },
+     "input": [
+      {
+       "type": "message",
+       "role": "user",
+       "content": [
+        {
+         "type": "input_text",
+         "text": "<environment_context>\n  <cwd>/tmp</cwd>\n</environment_context>"
+        }
+       ]
+      },
+      {
+       "type": "message",
+       "role": "user",
+       "content": [
+        {
+         "type": "input_text",
+         "text": "plain words"
+        }
+       ]
+      }
+     ]
+    }
+   }
+  ],
+  "state": {
+   "version": 1,
+   "startsAt": "2026-10-08T12:00:00.000Z",
+   "images": [],
+   "filled": {},
+   "bypass": {
+    "count": 0,
+    "until": null,
+    "history": []
+   },
+   "debts": [],
+   "notes": [],
+   "extraGatedTriggers": []
+  },
+  "held": null,
+  "sent": [],
+  "gymReads": 0
  }
 }
