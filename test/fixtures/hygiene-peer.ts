@@ -16,6 +16,8 @@
  *   (app.ts) on a free port, written to `${PEER_READY}.port`. It queues X (b1) at once, then waits
  *   until a follower's `/hygiene/native-gate` decision R has queued behind X, then queues Y (b2):
  *   B's queue is X, R, Y. Only X and Y pause; R's own save (a hold) does not.
+ * - `ticket` (dhg3 M3, T-10): a follower (HYGIENE_GATE_REMOTE = PEER_BASE) sends one outage
+ *   ticket PEER_TICKET for key PEER_KEY with `sendOutageTicket`; writes `{ok, ms}` to PEER_READY.
  */
 import { existsSync, writeFileSync } from "node:fs";
 import { flushWakes, gateRequest, loadState, setGateDeps, statePath, testOnlyRunInternals } from "../../src/hygiene-gate";
@@ -114,4 +116,9 @@ if (mode === "settle") {
   // Let the queue-empty step (unregister, clear) finish before saying so.
   await Bun.sleep(200);
   ready();
+} else if (mode === "ticket") {
+  const { sendOutageTicket } = await import("../../src/hygiene-remote");
+  const start = Date.now();
+  const ok = await sendOutageTicket(env("PEER_BASE"), env("PEER_TICKET"), [env("PEER_KEY")]);
+  writeFileSync(env("PEER_READY"), JSON.stringify({ ok, ms: Date.now() - start }));
 } else throw new Error(`peer: unknown mode ${mode}`);

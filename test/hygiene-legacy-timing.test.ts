@@ -2,17 +2,22 @@
  * dhg3 M2: the legacy timing rows (design-r5 §17.3, G2, D11). A hold here is an arming
  * save staged behind a release permit written straight into the permit file with a short
  * remaining life (`ttl`), so the bound is that life rather than the full G = 20 s.
- * T-7 and T-10 need a follower proxy and come with M3's hop; T-8 and T-13 are in M1's files.
+ * T-8 and T-13 are in M1's files. dhg3 M3 adds T-7 and T-10, the follower rows: this process is
+ * the authority, served on a free port; T-7's follower is `remoteGateRequest` here, T-10's is a
+ * second process (test/fixtures/hygiene-peer.ts `ticket`), since a follower refuses the route.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { handleRequest } from "../src/app";
 import { setGymFetcher } from "../src/gym-sync";
 import { zonedTime, type GateState } from "../src/hygiene";
 import { CHECKING_TEXT, gateRequest, gateStatus, handleHygieneRoute, loadState, permitRequest, resetGateCache, setGateDeps, testOnlyRunInternals } from "../src/hygiene-gate";
 import { PERMIT_MS, permitsPath, readPermits, releasePermitLock, tryPermitLock, openPermits, type Permit, type PermitFile } from "../src/hygiene-permits";
 import { monoMs, self } from "../src/hygiene-run";
+import { remoteGateRequest } from "../src/hygiene-remote";
+import { issueTicket } from "../src/native-delivery";
 import { whileChecking } from "../src/hygiene-wake";
 import type { ResponseInputItem, ResponsesRequest } from "../src/types";
 
@@ -48,6 +53,28 @@ const meta = { "x-codex-turn-metadata": JSON.stringify({ request_kind: "turn", t
 const user = (text: string): ResponseInputItem => ({ type: "message", role: "user", content: [{ type: "input_text", text }] }) as ResponseInputItem;
 const env = user("<environment_context>\n  <cwd>/tmp</cwd>\n</environment_context>");
 const say = (thread: string, text: string) => gateRequest({ model: "opus", prompt_cache_key: thread, client_metadata: meta, input: [env, user(text)] } as ResponsesRequest);
+const KEY = "timing-test-key";
+const AUTHORITY_ENV = ["PROXY_API_KEY", "PROXY_NATIVE_ENGINE", "PORT"];
+/** Serves this process (the authority) on a free port; `close` restores the environment. */
+function authority() {
+  const before = Object.fromEntries(AUTHORITY_ENV.map((k) => [k, process.env[k]]));
+  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (request, s) => handleRequest(request, s.requestIP(request)?.address) });
+  process.env.PROXY_API_KEY = KEY;
+  process.env.PROXY_NATIVE_ENGINE = "1";
+  // The Host check and the follower's hop both use the configured service PORT.
+  process.env.PORT = String(server.port);
+  return {
+    base: `http://127.0.0.1:${server.port}`,
+    port: server.port,
+    close: () => {
+      server.stop(true);
+      for (const [k, v] of Object.entries(before)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    },
+  };
+}
 const route = async (path: string, body: unknown) => {
   const url = new URL(`http://localhost/hygiene/${path}`);
   return (await handleHygieneRoute(new Request(url, { method: "POST", body: JSON.stringify(body) }), url)) ?? new Response(null, { status: 404 });
@@ -239,3 +266,89 @@ test("T-12: a status read during a hold shows the pre-hold state until the renam
   await h.done;
   expect(gateStatus().armed).toBe(true);
 });
+
+test("T-7: T-6 with the Codex decisions sent by a follower through /hygiene/native-gate: each <= ttl + 2 s, none through the outage path", async () => {
+  const auth = authority();
+  try {
+    const ttl = 1_500;
+    const h = await hold(ttl);
+    const markerSeen = Date.now();
+    const grants: number[] = [];
+    let polling = true;
+    const poll = (async () => {
+      while (polling) {
+        for (const thread of ["c1", "c2", "c3"]) {
+          const answer = await permitRequest({ kind: "lookup", thread, members: [], shas: [] });
+          if (answer.ok) grants.push(Date.now());
+        }
+        await Bun.sleep(100);
+      }
+    })();
+    const t0 = Date.now();
+    const follow = (thread: string, text: string) =>
+      remoteGateRequest(auth.base, { model: "opus", prompt_cache_key: thread, client_metadata: meta, input: [env, user(text)] } as ResponsesRequest, true);
+    const decisions = Array.from({ length: 5 }, (_, i) => follow(i % 2 ? A : B, `hello ${i}`).then((d) => [d, Date.now() - t0] as const));
+    const second = testOnlyRunInternals.serialized(async () => testOnlyRunInternals.saveState({ ...(loadState() as GateState), debts: [...loadState().debts, penance("p2") as never] } as GateState)).then(() => Date.now() - t0);
+    const answers = await Promise.all(decisions);
+    const times = [...answers.map(([, t]) => t), await second];
+    await h.done;
+    const cleared = Date.now();
+    await Bun.sleep(300);
+    polling = false;
+    await poll;
+    // Every follower decision came from the authority: none was an outage forward (null here).
+    for (const [decision] of answers) {
+      expect(decision).not.toBeNull();
+      expect(decision).toMatchObject({ action: "respond" }); // armed by the held save: each is held
+      expect((decision as { gateUnavailable?: boolean }).gateUnavailable).toBeUndefined();
+    }
+    expect(grants.filter((t) => t >= markerSeen && t < cleared)).toEqual([]);
+    for (const t of times) expect(t).toBeLessThanOrEqual(ttl + 2_000);
+    expect(disk().debts.map((d: { id: string }) => d.id)).toEqual(["p", "p2"]);
+  } finally {
+    auth.close();
+  }
+}, 20_000);
+
+test("T-10: a follower's outage ticket during a hold is answered < 3 s and acknowledged", async () => {
+  const auth = authority();
+  const follower = join(directory, `follower-${run}`);
+  mkdirSync(follower, { recursive: true });
+  const ready = join(follower, "ticket.ready");
+  let child: ReturnType<typeof Bun.spawn> | undefined;
+  try {
+    const key = "t10-outage-key";
+    const ticket = issueTicket([key])!;
+    const h = await hold(4_000);
+    child = Bun.spawn([process.execPath, join(import.meta.dir, "fixtures", "hygiene-peer.ts"), "ticket"], {
+      env: {
+        ...process.env,
+        PEER_CLOCK_MS: String(clock),
+        PEER_READY: ready,
+        PEER_BASE: auth.base,
+        PEER_TICKET: ticket,
+        PEER_KEY: key,
+        HYGIENE_GATE_REMOTE: auth.base,
+        PROXY_STATE_DIR: follower,
+        HYGIENE_GATE_STATE: join(follower, "hygiene-gate.json"),
+      },
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    const end = Date.now() + 10_000;
+    while (!existsSync(ready)) {
+      if (Date.now() > end) throw new Error("no ticket answer");
+      await Bun.sleep(10);
+    }
+    const answer = JSON.parse(readFileSync(ready, "utf8")) as { ok: boolean; ms: number };
+    // Answered while the hold still stands: the route does not wait for the gate's queue.
+    expect(permitFile().hold).not.toBeNull();
+    expect(answer.ok).toBe(true);
+    expect(answer.ms).toBeLessThan(3_000);
+    await h.done;
+  } finally {
+    child?.kill("SIGKILL");
+    await child?.exited;
+    auth.close();
+  }
+}, 20_000);
