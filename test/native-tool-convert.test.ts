@@ -4,25 +4,54 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resetAccountState } from "../src/accounts";
 import { closeIdleWorkers, runClaude } from "../src/claude";
-import { nudgeMessage } from "../src/native-tools";
 import { responseObject } from "../src/responses";
-import type { ResponsesRequest } from "../src/types";
+import type { ResponseInputItem, ResponsesRequest } from "../src/types";
 
 const outputItems = (req: ResponsesRequest, output: Parameters<typeof responseObject>[1]) =>
   responseObject(req, output).output;
 
-// Synthetic fixtures: a native tool_use of a Codex tool, Claude Code's in-query result
-// for it, then StructuredOutput. The proxy should turn a refused, well-formed native
-// call into the Codex tool_call itself instead of spending a nudge round.
+// Synthetic fixtures: native tool_uses of Codex tools, Claude Code's in-query results
+// for them, then StructuredOutput. The proxy turns one refused, well-formed parallel
+// batch into the Codex tool_calls itself instead of spending a nudge round.
 const ARGS_SENTINEL = "ARGS-SENTINEL-7f3a";
 const MODEL_SENTINEL = "MODEL-SENTINEL-41c9";
 const NO_SUCH_TOOL = "No such tool available";
 const PATCH = `*** Begin Patch\n*** Add File: x.txt\n+${ARGS_SENTINEL}\n*** End Patch\n`;
 
+// The nudge exactly as alex/main d452958 sends it, so the kill switch is pinned to
+// that text and not to whatever nudgeMessage() says now.
+const D452958_NUDGE_EXEC_AND_MACHINE_EXEC =
+  "<tool_error>\nNo tool ran: you called a Codex tool as a native Claude tool, and Claude Code has no native tools here.\n" +
+  '`exec_command` is a Codex tool. Call it by returning it in StructuredOutput tool_calls: {"name":"exec_command","arguments":"<json string>"}\n' +
+  '`today.machine_exec` is a Codex tool. Call it by returning it in StructuredOutput tool_calls: {"name":"today.machine_exec","arguments":"<json string>"}\n' +
+  "Reply again with the corrected text and tool_calls.\n</tool_error>";
+const nudge = (...names: string[]) =>
+  "<tool_error>\nNo tool ran: you called a Codex tool as a native Claude tool, and Claude Code has no native tools here.\n" +
+  names
+    .map((name) => `\`${name}\` is a Codex tool. Call it by returning it in StructuredOutput tool_calls: {"name":${JSON.stringify(name)},"arguments":"<json string>"}\n`)
+    .join("") +
+  "Reply again with the corrected text and tool_calls.\n</tool_error>";
+
 /** How Claude Code answered the native call inside the query. */
-type InQuery = "refused" | "ran" | "error" | "none";
+type InQuery =
+  | "refused" // is_error, "No such tool available: <its name>"
+  | "ran" // a plain result
+  | "error" // is_error, some other failure
+  | "none" // no result at all
+  | "refused-other-id" // a refusal whose tool_use_id names another call
+  | "ok-with-refusal-text" // is_error false, text that looks like a refusal
+  | "refused-other-name"; // is_error, a refusal naming another tool
 type Native = { name: string; input?: unknown; result?: InQuery };
-type Step = { native?: Native[]; text: string; tool_calls?: Array<{ name: string; arguments: string }> };
+type Step = {
+  native?: Native[];
+  // How the natives arrive: each in its own message with its result right after
+  // (default), all in one assistant event, or one event each sharing a message id;
+  // the last two send every result after every use.
+  batch?: "one-event" | "same-id" | "two-messages" | "same-id-result-between";
+  reverseResults?: boolean;
+  text: string;
+  tool_calls?: Array<{ name: string; arguments: string }>;
+};
 
 const TOOLS: ResponsesRequest["tools"] = [
   { type: "tool_search" },
@@ -41,7 +70,7 @@ const TOOLS: ResponsesRequest["tools"] = [
     name: "write_stdin",
     parameters: {
       type: "object",
-      properties: { session_id: { type: "number" }, chars: { type: "string" } },
+      properties: { session_id: { type: "integer" }, chars: { type: "string" } },
       required: ["session_id"],
     },
   },
@@ -113,33 +142,65 @@ afterEach(async () => {
 });
 
 /** A fake Claude Code that plays `steps`, one per stdin message (the last repeats). */
-async function fakeClaude(steps: Step[]): Promise<{ messages: () => Promise<string[]> }> {
+async function fakeClaude(steps: Step[]): Promise<{ messages: () => Promise<string[]>; sessionId: () => Promise<string> }> {
   const fake = join(root, `fake-${crypto.randomUUID()}.mjs`);
   const inbox = join(root, `inbox-${crypto.randomUUID()}`);
+  const session = join(root, `session-${crypto.randomUUID()}`);
   await writeFile(fake, `#!${process.execPath}
-import { appendFileSync } from "node:fs";
+import { appendFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
-const steps = ${JSON.stringify(steps)};
+// Parsed, not pasted as a literal: a literal's "__proto__" key would set the prototype.
+const steps = JSON.parse(${JSON.stringify(JSON.stringify(steps))});
+writeFileSync(${JSON.stringify(session)}, process.argv[process.argv.indexOf("--session-id") + 1]);
+const refusal = (name) => "<tool_use_error>Error: ${NO_SUCH_TOOL}: " + name + "</tool_use_error>";
+function resultFor(native, id) {
+  switch (native.result ?? "refused") {
+    case "refused": return { type: "tool_result", tool_use_id: id, is_error: true, content: refusal(native.name) };
+    case "ran": return { type: "tool_result", tool_use_id: id, content: [{ type: "text", text: "ok" }] };
+    case "error": return { type: "tool_result", tool_use_id: id, is_error: true, content: "Blocked by a PreToolUse hook" };
+    case "refused-other-id": return { type: "tool_result", tool_use_id: "toolu_other", is_error: true, content: refusal(native.name) };
+    case "ok-with-refusal-text": return { type: "tool_result", tool_use_id: id, is_error: false, content: refusal(native.name) };
+    case "refused-other-name": return { type: "tool_result", tool_use_id: id, is_error: true, content: refusal("SomeOtherTool") };
+    default: return undefined;
+  }
+}
 let count = 0;
 for await (const line of createInterface({ input: process.stdin })) {
   const content = JSON.parse(line).message.content;
   appendFileSync(${JSON.stringify(inbox)}, JSON.stringify(content.map((block) => block.text ?? "").join("")) + "\\n");
   const step = steps[Math.min(count++, steps.length - 1)];
-  const say = (role, blocks) => console.log(JSON.stringify({ type: role, message: { role, content: blocks } }));
-  for (const [index, native] of (step.native ?? []).entries()) {
-    const id = "toolu_" + count + "_" + index;
-    say("assistant", [{ type: "tool_use", id, name: native.name, input: native.input ?? {} }]);
-    const result = native.result ?? "refused";
-    if (result === "refused")
-      say("user", [{ type: "tool_result", tool_use_id: id, is_error: true,
-        content: "<tool_use_error>Error: ${NO_SUCH_TOOL}: " + native.name + "</tool_use_error>" }]);
-    if (result === "ran")
-      say("user", [{ type: "tool_result", tool_use_id: id, content: [{ type: "text", text: "ok" }] }]);
-    if (result === "error")
-      say("user", [{ type: "tool_result", tool_use_id: id, is_error: true, content: "Blocked by a PreToolUse hook" }]);
+  const say = (role, blocks, id) => console.log(JSON.stringify({ type: role, message: { id, role, content: blocks } }));
+  const natives = step.native ?? [];
+  const ids = natives.map((_, index) => "toolu_" + count + "_" + index);
+  const use = (native, index) => ({ type: "tool_use", id: ids[index], name: native.name, input: native.input ?? {} });
+  const results = () => {
+    const order = natives.map((native, index) => resultFor(native, ids[index]));
+    for (const result of step.reverseResults ? order.reverse() : order) if (result) say("user", [result]);
+  };
+  if (step.batch === "one-event") {
+    say("assistant", natives.map(use), "msg_" + count);
+    results();
+  } else if (step.batch === "same-id") {
+    natives.forEach((native, index) => say("assistant", [use(native, index)], "msg_" + count));
+    results();
+  } else if (step.batch === "two-messages") {
+    natives.forEach((native, index) => say("assistant", [use(native, index)], "msg_" + count + "_" + index));
+    results();
+  } else if (step.batch === "same-id-result-between") {
+    natives.forEach((native, index) => {
+      say("assistant", [use(native, index)], "msg_" + count);
+      const result = resultFor(native, ids[index]);
+      if (result) say("user", [result]);
+    });
+  } else {
+    natives.forEach((native, index) => {
+      say("assistant", [use(native, index)], "msg_" + count + "_" + index);
+      const result = resultFor(native, ids[index]);
+      if (result) say("user", [result]);
+    });
   }
   const output = { text: step.text, tool_calls: step.tool_calls ?? [] };
-  say("assistant", [{ type: "tool_use", id: "toolu_so_" + count, name: "StructuredOutput", input: output }]);
+  say("assistant", [{ type: "tool_use", id: "toolu_so_" + count, name: "StructuredOutput", input: output }], "msg_so_" + count);
   console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false, structured_output: output }));
 }
 `);
@@ -148,6 +209,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   return {
     messages: async () =>
       (await readFile(inbox, "utf8").catch(() => "")).split("\n").filter(Boolean).map((line) => JSON.parse(line)),
+    sessionId: async () => readFile(session, "utf8"),
   };
 }
 
@@ -162,292 +224,456 @@ const calls = (output: { toolCalls: Array<{ name: string; arguments: string }> }
   output.toolCalls.map(({ name, arguments: args }) => ({ name, arguments: args }));
 const hitLines = () =>
   logs.filter((line) => line.includes("nativeToolHit")).map((line) => JSON.parse(line).nativeToolHit);
+const reasons = () => hitLines().map((hit) => `${hit.tool}:${hit.action}:${hit.reason}`);
 const nudgeLines = () =>
   logs.filter((line) => line.includes("nativeToolNudge")).map((line) => JSON.parse(line).nativeToolNudge);
 
+/** Runs one request against `steps`; returns the output and what the fake was sent. */
+async function play(steps: Step[], req = request()) {
+  closeIdleWorkers();
+  logs = [];
+  const fake = await fakeClaude(steps);
+  const output = await runClaude(req);
+  return { output, messages: await fake.messages(), req };
+}
+
+/** A step whose answer is the nudge's expected follow-up: these calls, made properly. */
+const fixed = (...toolCalls: Array<{ name: string; arguments: string }>): Step => ({ text: "fixed", tool_calls: toolCalls });
+
+// ---- conversion ----
+
 test("a refused native exec_command becomes one Codex tool_call with no nudge round", async () => {
-  const fake = await fakeClaude([
+  const { output, messages } = await play([
     { native: [{ name: "exec_command", input: { cmd: `echo ${ARGS_SENTINEL}` } }], text: "Running it." },
     { text: "a nudge was sent" },
   ]);
-  const output = await runClaude(request());
   expect(calls(output)).toEqual([{ name: "exec_command", arguments: JSON.stringify({ cmd: `echo ${ARGS_SENTINEL}` }) }]);
   expect(output.text).toBe("Running it.");
-  expect(await fake.messages()).toHaveLength(1);
+  expect(messages).toHaveLength(1);
   expect(nudgeLines()).toEqual([]);
 });
 
-test("a native custom tool converts to its raw string input", async () => {
-  for (const key of ["input", "arguments"]) {
-    closeIdleWorkers();
-    const fake = await fakeClaude([{ native: [{ name: "apply_patch", input: { [key]: PATCH } }], text: "" }, { text: "nudged" }]);
-    const req = request();
-    const output = await runClaude(req);
+test("a native custom tool converts its input, patch or arguments key to the raw string", async () => {
+  for (const key of ["input", "patch", "arguments"]) {
+    const { output, messages, req } = await play([{ native: [{ name: "apply_patch", input: { [key]: PATCH } }], text: "" }, { text: "nudged" }]);
     expect(calls(output)).toEqual([{ name: "apply_patch", arguments: PATCH }]);
-    expect(await fake.messages()).toHaveLength(1);
+    expect(messages).toHaveLength(1);
     const items = outputItems(req, output) as Array<{ type: string; input?: string }>;
     expect(items.find((item) => item.type === "custom_tool_call")?.input).toBe(PATCH);
   }
 });
 
-test("a custom tool without exactly one string input keeps today's nudge", async () => {
-  for (const input of [{}, { input: PATCH, extra: "x" }, { input: 7 }, { input: "" }]) {
-    closeIdleWorkers();
-    logs = [];
-    const fake = await fakeClaude([
+test("a custom tool input under any other key, or not exactly one non-empty string, keeps today's nudge", async () => {
+  const bad: unknown[] = [{}, { input: PATCH, extra: "x" }, { input: 7 }, { input: "" }, { description: PATCH }, { path: "x.txt" }];
+  for (const input of bad) {
+    const { output, messages } = await play([
       { native: [{ name: "apply_patch", input }], text: "" },
-      { text: "", tool_calls: [{ name: "apply_patch", arguments: PATCH }] },
+      fixed({ name: "apply_patch", arguments: PATCH }),
     ]);
-    const output = await runClaude(request());
     expect(calls(output)).toEqual([{ name: "apply_patch", arguments: PATCH }]);
-    const messages = await fake.messages();
     expect(messages).toHaveLength(2);
-    expect(messages[1]).toBe(nudgeMessage(["apply_patch"]));
+    expect(messages[1]).toBe(nudge("apply_patch"));
     expect(hitLines()).toEqual([{ tool: "apply_patch", threadId: expect.stringContaining(THREAD), action: "nudged", reason: "invalid-args" }]);
   }
 });
 
-test("function arguments are checked against the contract; a JSON string of the declared type is decoded", async () => {
-  const fake = await fakeClaude([
+test("a JSON string of a field's declared type is decoded", async () => {
+  const { output, messages } = await play([
     {
       native: [
         { name: "write_stdin", input: { session_id: "12", chars: "" } },
         { name: "today.wake_on_exit", input: { id: "w1", target: '{"pid":5}' } },
       ],
+      batch: "one-event",
       text: "",
     },
     { text: "nudged" },
   ]);
-  const output = await runClaude(request());
   expect(calls(output)).toEqual([
     { name: "write_stdin", arguments: JSON.stringify({ session_id: 12, chars: "" }) },
     { name: "today.wake_on_exit", arguments: JSON.stringify({ id: "w1", target: { pid: 5 } }) },
   ]);
-  expect(await fake.messages()).toHaveLength(1);
+  expect(messages).toHaveLength(1);
+});
+
+test("a decoded value must have the declared type, and a number must decode exactly", async () => {
+  // 'true' and '"12"' parse, but to a boolean and a string, not an integer;
+  // 9007199254740993 parses to ...992; 'twelve' does not parse.
+  for (const session_id of ["true", '"12"', "9007199254740993", "12.0", "twelve"]) {
+    const { messages } = await play([
+      { native: [{ name: "write_stdin", input: { session_id } }], text: "" },
+      fixed({ name: "write_stdin", arguments: '{"session_id":1}' }),
+    ]);
+    expect(messages).toHaveLength(2);
+    expect(messages[1]).toBe(nudge("write_stdin"));
+    expect(reasons()).toEqual(["write_stdin:nudged:invalid-args"]);
+  }
 });
 
 test("function arguments that break the contract keep today's nudge", async () => {
-  const bad: unknown[] = [
-    { session_id: "twelve" }, // not a number, not JSON of one
-    { chars: "x" }, // required session_id missing
-    ["not", "an", "object"],
+  const cases: Array<[string, unknown]> = [
+    ["write_stdin", { chars: "x" }], // required session_id missing
+    ["write_stdin", ["not", "an", "object"]],
+    ["exec_command", { cmd: "ls", shell: "bash" }], // additionalProperties: false
+    ["exec_command", { cmd: "ls", toString: "x" }], // an inherited name is not a declared property
   ];
-  for (const input of bad) {
-    closeIdleWorkers();
-    logs = [];
-    const fake = await fakeClaude([
-      { native: [{ name: "write_stdin", input }], text: "" },
-      { text: "", tool_calls: [{ name: "write_stdin", arguments: '{"session_id":1}' }] },
-    ]);
-    await runClaude(request());
-    const messages = await fake.messages();
+  for (const [name, input] of cases) {
+    const { messages } = await play([{ native: [{ name, input }], text: "" }, fixed({ name, arguments: "{}" })]);
     expect(messages).toHaveLength(2);
-    expect(messages[1]).toBe(nudgeMessage(["write_stdin"]));
-    expect(hitLines().map((hit) => hit.reason)).toEqual(["invalid-args"]);
+    expect(reasons()).toEqual([`${name}:nudged:invalid-args`]);
   }
-  // additionalProperties: false
-  closeIdleWorkers();
-  const fake = await fakeClaude([
-    { native: [{ name: "exec_command", input: { cmd: "ls", shell: "bash" } }], text: "" },
-    { text: "", tool_calls: [{ name: "exec_command", arguments: '{"cmd":"ls"}' }] },
-  ]);
-  await runClaude(request());
-  expect(await fake.messages()).toHaveLength(2);
 });
+
+test("an own __proto__ key passes through as data", async () => {
+  const input = JSON.parse('{"session_id":3,"__proto__":{"polluted":true}}');
+  const { output } = await play([{ native: [{ name: "write_stdin", input }], text: "" }]);
+  expect(output.toolCalls).toHaveLength(1);
+  expect(JSON.parse(output.toolCalls[0]!.arguments)).toEqual(JSON.parse('{"session_id":3,"__proto__":{"polluted":true}}'));
+  expect(output.toolCalls[0]!.arguments).toContain('"__proto__"');
+  expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+});
+
+test("a string-typed field holding JSON-looking text is passed through unchanged", async () => {
+  for (const cmd of ['{"a":1}', "123", "true", "[1]"]) {
+    const { output } = await play([{ native: [{ name: "exec_command", input: { cmd } }], text: "" }]);
+    expect(calls(output)).toEqual([{ name: "exec_command", arguments: JSON.stringify({ cmd }) }]);
+  }
+});
+
+// ---- names ----
 
 test("a native name not in this request's tool list converts nothing and nudges nothing", async () => {
-  const fake = await fakeClaude([
-    { native: [{ name: "exec_command", input: { cmd: "ls" } }], text: `${MODEL_SENTINEL} answered` },
-    { text: "a nudge was sent" },
-  ]);
-  const output = await runClaude({ ...request(), tools: [{ type: "function", name: "other", parameters: { type: "object" } }] });
-  expect(output.toolCalls).toEqual([]);
-  expect(output.text).toBe(`${MODEL_SENTINEL} answered`);
-  expect(await fake.messages()).toHaveLength(1);
-  expect(hitLines()).toEqual([]);
-});
-
-test("a bare name that only matches a namespaced tool by suffix is nudged, not converted", async () => {
-  const fake = await fakeClaude([
-    { native: [{ name: "create_thread", input: { title: "w" } }], text: "" },
-    { text: "", tool_calls: [{ name: "today.create_thread", arguments: "{}" }] },
-  ]);
-  await runClaude(request());
-  const messages = await fake.messages();
-  expect(messages).toHaveLength(2);
-  expect(messages[1]).toBe(nudgeMessage(["today.create_thread"]));
-  expect(hitLines().map((hit) => hit.reason)).toEqual(["inexact-name"]);
-});
-
-test("a call that ran in-query, failed another way, or got no refusal, is never converted", async () => {
-  for (const result of ["ran", "error", "none"] as const) {
-    closeIdleWorkers();
-    logs = [];
-    const fake = await fakeClaude([
-      { native: [{ name: "exec_command", input: { cmd: "ls" }, result }], text: "" },
-      { text: "", tool_calls: [{ name: "exec_command", arguments: '{"cmd":"ls"}' }] },
-    ]);
-    const output = await runClaude(request());
-    expect(calls(output)).toEqual([{ name: "exec_command", arguments: '{"cmd":"ls"}' }]);
-    expect(await fake.messages()).toHaveLength(2);
-    expect(hitLines().map((hit) => hit.reason)).toEqual(["not-refused"]);
+  for (const native of ["exec_command", "WebFetch"]) {
+    const { output, messages } = await play(
+      [{ native: [{ name: native, input: { cmd: "ls" } }], text: `${MODEL_SENTINEL} answered` }, { text: "a nudge was sent" }],
+      { ...request(), tools: [{ type: "function", name: "other", parameters: { type: "object" } }] },
+    );
+    expect(output.toolCalls).toEqual([]);
+    expect(output.text).toBe(`${MODEL_SENTINEL} answered`);
+    expect(messages).toHaveLength(1);
+    expect(hitLines()).toEqual([]);
   }
 });
 
+test("only the verbatim name or mcp__server__tool converts; other spellings are nudged", async () => {
+  const nudged: Array<[string, string]> = [
+    ["create_thread", "today.create_thread"], // a bare suffix match
+    ["mcp__exec_command", "exec_command"], // mcp__ with no server
+    ["mcp__today.create_thread", "today.create_thread"],
+  ];
+  for (const [native, codex] of nudged) {
+    const { messages } = await play([{ native: [{ name: native, input: {} }], text: "" }, fixed({ name: codex, arguments: "{}" })]);
+    expect(messages).toHaveLength(2);
+    expect(messages[1]).toBe(nudge(codex));
+    expect(reasons()).toEqual([`${codex}:nudged:inexact-name`]);
+  }
+  const { output, messages } = await play([{ native: [{ name: "mcp__today__machine_exec", input: { argv: ["ls"] } }], text: "" }]);
+  expect(calls(output)).toEqual([{ name: "today.machine_exec", arguments: '{"argv":["ls"]}' }]);
+  expect(messages).toHaveLength(1);
+});
+
+// ---- in-query results ----
+
+test("only an is_error 'No such tool available: <its name>' result on its own id counts as refused", async () => {
+  for (const result of ["ran", "error", "none", "refused-other-id", "ok-with-refusal-text", "refused-other-name"] as const) {
+    const { output, messages } = await play([
+      { native: [{ name: "exec_command", input: { cmd: "ls" }, result }], text: "" },
+      fixed({ name: "exec_command", arguments: '{"cmd":"ls"}' }),
+    ]);
+    expect(calls(output)).toEqual([{ name: "exec_command", arguments: '{"cmd":"ls"}' }]);
+    expect(messages).toHaveLength(2);
+    expect(reasons()).toEqual(["exec_command:nudged:not-refused"]);
+  }
+});
+
+// ---- the answer as a whole ----
+
 test("a call the final StructuredOutput already makes is not converted again", async () => {
-  const fake = await fakeClaude([
-    {
-      native: [{ name: "exec_command", input: { cmd: "ls" } }],
-      text: "",
-      tool_calls: [{ name: "exec_command", arguments: '{"cmd":"ls"}' }],
-    },
+  const { output, messages } = await play([
+    { native: [{ name: "exec_command", input: { cmd: "ls" } }], text: "", tool_calls: [{ name: "exec_command", arguments: '{"cmd":"ls"}' }] },
     { text: "a nudge was sent" },
   ]);
-  const output = await runClaude(request());
   expect(calls(output)).toEqual([{ name: "exec_command", arguments: '{"cmd":"ls"}' }]);
-  expect(await fake.messages()).toHaveLength(1);
+  expect(messages).toHaveLength(1);
   expect(hitLines()).toEqual([]);
 });
 
 test("an answer whose StructuredOutput makes any tool call converts nothing: the natives are nudged", async () => {
-  // Two native calls beside one proper call: with a proper call present, a native
-  // call may be a draft of it, so nothing converts and today's nudge goes out.
-  const fake = await fakeClaude([
+  const { output, messages } = await play([
     {
       native: [
         { name: "exec_command", input: { cmd: "first" } },
         { name: "today.machine_exec", input: { argv: ["second"] } },
       ],
+      batch: "one-event",
       text: "",
       tool_calls: [{ name: "today.create_thread", arguments: "{}" }],
     },
-    { text: "", tool_calls: [{ name: "today.create_thread", arguments: "{}" }] },
+    fixed({ name: "today.create_thread", arguments: "{}" }),
   ]);
-  const output = await runClaude(request());
   expect(calls(output)).toEqual([{ name: "today.create_thread", arguments: "{}" }]);
-  const messages = await fake.messages();
   expect(messages).toHaveLength(2);
-  expect(messages[1]).toBe(nudgeMessage(["exec_command", "today.machine_exec"]));
-  expect(hitLines()).toEqual([
-    { tool: "exec_command", threadId: expect.stringContaining(THREAD), action: "nudged", reason: "answer-has-calls" },
-    { tool: "today.machine_exec", threadId: expect.stringContaining(THREAD), action: "nudged", reason: "answer-has-calls" },
-  ]);
+  expect(messages[1]).toBe(nudge("exec_command", "today.machine_exec"));
+  expect(reasons()).toEqual(["exec_command:nudged:answer-has-calls", "today.machine_exec:nudged:answer-has-calls"]);
 });
 
 // Seen live (pnts worker, Dec 9): a native machine_write_file with placeholder content
-// was a draft of the apply_patch the same answer made properly. Converting it would
-// have run after the patch and overwritten the file with "placeholder".
+// was a draft of the apply_patch the same answer made properly.
 test("a native draft of a different tool the answer calls properly is nudged, never converted", async () => {
-  const fake = await fakeClaude([
+  const { output, messages } = await play([
     {
       native: [{ name: "today.machine_write_file", input: { path: "/tmp/x.txt", content: "placeholder" } }],
       text: "",
       tool_calls: [{ name: "apply_patch", arguments: PATCH }],
     },
-    { text: "", tool_calls: [{ name: "apply_patch", arguments: PATCH }] },
+    fixed({ name: "apply_patch", arguments: PATCH }),
   ]);
-  const output = await runClaude(request());
   expect(calls(output)).toEqual([{ name: "apply_patch", arguments: PATCH }]);
-  expect(output.toolCalls.some((call) => call.name === "today.machine_write_file")).toBe(false);
-  const messages = await fake.messages();
   expect(messages).toHaveLength(2);
-  expect(messages[1]).toBe(nudgeMessage(["today.machine_write_file"]));
-  expect(hitLines().map((hit) => [hit.action, hit.reason])).toEqual([["nudged", "answer-has-calls"]]);
+  expect(messages[1]).toBe(nudge("today.machine_write_file"));
+  expect(reasons()).toEqual(["today.machine_write_file:nudged:answer-has-calls"]);
 });
 
-test("two refused natives in an answer with no tool_calls convert in the order the model made them", async () => {
-  await fakeClaude([
+test("one parallel batch converts whole, in the model's order, however its results arrive", async () => {
+  const batch: Native[] = [
+    { name: "exec_command", input: { cmd: "first" } },
+    { name: "today.machine_exec", input: { argv: ["second"] } },
+  ];
+  for (const shape of [
+    { batch: "one-event" as const },
+    { batch: "same-id" as const },
+    { batch: "one-event" as const, reverseResults: true },
+  ]) {
+    const { output, messages } = await play([{ native: batch, ...shape, text: "" }, { text: "nudged" }]);
+    expect(calls(output)).toEqual([
+      { name: "exec_command", arguments: '{"cmd":"first"}' },
+      { name: "today.machine_exec", arguments: '{"argv":["second"]}' },
+    ]);
+    expect(new Set(output.toolCalls.map((call) => call.callId)).size).toBe(2);
+    expect(messages).toHaveLength(1);
+  }
+});
+
+test("a retry after a refusal is not one batch: the same call twice, or a fallback, is nudged", async () => {
+  const retries: Native[][] = [
+    [{ name: "exec_command", input: { cmd: "git push" } }, { name: "exec_command", input: { cmd: "git push" } }],
+    [{ name: "exec_command", input: { cmd: "git push" } }, { name: "exec_command", input: { cmd: "git push origin" } }],
+    [{ name: "exec_command", input: { cmd: "git push" } }, { name: "today.machine_exec", input: { argv: ["git", "push"] } }],
+  ];
+  for (const native of retries) {
+    const { output, messages } = await play([{ native, text: "" }, fixed()]);
+    expect(output.toolCalls).toEqual([]);
+    expect(messages).toHaveLength(2);
+    expect(hitLines().every((hit) => hit.action === "nudged" && hit.reason === "not-one-batch")).toBe(true);
+    expect(hitLines()).toHaveLength(2);
+  }
+});
+
+test("a batch with the same call twice is nudged", async () => {
+  const { output, messages } = await play([
+    {
+      native: [
+        { name: "exec_command", input: { cmd: "git push", yield_time_ms: 5 } },
+        { name: "exec_command", input: { yield_time_ms: 5, cmd: "git push" } },
+      ],
+      batch: "one-event",
+      text: "",
+    },
+    fixed(),
+  ]);
+  expect(output.toolCalls).toEqual([]);
+  expect(messages).toHaveLength(2);
+  expect(reasons()).toEqual(["exec_command:nudged:duplicate", "exec_command:nudged:duplicate"]);
+});
+
+test("natives from two assistant messages are not one batch, even before any result", async () => {
+  const { output, messages } = await play([
     {
       native: [
         { name: "exec_command", input: { cmd: "first" } },
         { name: "today.machine_exec", input: { argv: ["second"] } },
       ],
+      batch: "two-messages",
       text: "",
     },
+    fixed(),
   ]);
-  const output = await runClaude(request());
-  expect(calls(output)).toEqual([
-    { name: "exec_command", arguments: '{"cmd":"first"}' },
-    { name: "today.machine_exec", arguments: '{"argv":["second"]}' },
-  ]);
-  expect(new Set(output.toolCalls.map((call) => call.callId)).size).toBe(2);
+  expect(output.toolCalls).toEqual([]);
+  expect(messages).toHaveLength(2);
+  expect(reasons()).toEqual(["exec_command:nudged:not-one-batch", "today.machine_exec:nudged:not-one-batch"]);
 });
 
-test("a string-typed field holding JSON-looking text is passed through unchanged", async () => {
-  for (const cmd of ['{"a":1}', "123", "true", "[1]"]) {
-    closeIdleWorkers();
-    await fakeClaude([{ native: [{ name: "exec_command", input: { cmd } }], text: "" }]);
-    const output = await runClaude(request());
-    expect(calls(output)).toEqual([{ name: "exec_command", arguments: JSON.stringify({ cmd }) }]);
-  }
+test("a native after any tool_result is a retry, even under the same message id", async () => {
+  const { output, messages } = await play([
+    {
+      native: [
+        { name: "exec_command", input: { cmd: "first" } },
+        { name: "today.machine_exec", input: { argv: ["second"] } },
+      ],
+      batch: "same-id-result-between",
+      text: "",
+    },
+    fixed(),
+  ]);
+  expect(output.toolCalls).toEqual([]);
+  expect(messages).toHaveLength(2);
+  expect(reasons()).toEqual(["exec_command:nudged:not-one-batch", "today.machine_exec:nudged:not-one-batch"]);
 });
 
-test("one unconvertible native call in an answer keeps today's nudge for all of them", async () => {
-  const fake = await fakeClaude([
+test("any native call that maps to no Codex tool makes the whole answer nudge", async () => {
+  const { output, messages } = await play([
+    {
+      native: [
+        { name: "exec_command", input: { cmd: "ls" } },
+        { name: "WebFetch", input: { url: "https://example.com" } },
+      ],
+      batch: "one-event",
+      text: "",
+    },
+    fixed({ name: "exec_command", arguments: '{"cmd":"ls"}' }),
+  ]);
+  expect(calls(output)).toEqual([{ name: "exec_command", arguments: '{"cmd":"ls"}' }]);
+  expect(messages).toHaveLength(2);
+  expect(messages[1]).toBe(nudge("exec_command"));
+  expect(reasons()).toEqual(["exec_command:nudged:other-native"]);
+});
+
+test("one unconvertible native call in a batch keeps today's nudge for all of them", async () => {
+  const { output, messages } = await play([
     {
       native: [
         { name: "exec_command", input: { cmd: "ls" } },
         { name: "apply_patch", input: {} },
       ],
+      batch: "one-event",
       text: "",
     },
-    { text: "", tool_calls: [{ name: "exec_command", arguments: '{"cmd":"ls"}' }, { name: "apply_patch", arguments: PATCH }] },
+    fixed({ name: "exec_command", arguments: '{"cmd":"ls"}' }, { name: "apply_patch", arguments: PATCH }),
   ]);
-  const output = await runClaude(request());
   expect(output.toolCalls.map((call) => call.name)).toEqual(["exec_command", "apply_patch"]);
-  const messages = await fake.messages();
   expect(messages).toHaveLength(2);
-  expect(messages[1]).toBe(nudgeMessage(["exec_command", "apply_patch"]));
-  expect(hitLines()).toEqual([
-    { tool: "exec_command", threadId: expect.stringContaining(THREAD), action: "nudged", reason: "mixed" },
-    { tool: "apply_patch", threadId: expect.stringContaining(THREAD), action: "nudged", reason: "invalid-args" },
-  ]);
+  expect(messages[1]).toBe(nudge("exec_command", "apply_patch"));
+  expect(reasons()).toEqual(["exec_command:nudged:mixed", "apply_patch:nudged:invalid-args"]);
 });
 
 test("the computer tool is never converted", async () => {
-  const fake = await fakeClaude([
+  const { output, messages } = await play([
     { native: [{ name: "__codex_computer_use", input: { type: "click", x: 1, y: 1 } }], text: "" },
-    { text: "", tool_calls: [] },
+    fixed(),
   ]);
-  const output = await runClaude(request());
   expect(output.toolCalls).toEqual([]);
-  expect(await fake.messages()).toHaveLength(2);
-  expect(hitLines().map((hit) => hit.reason)).toEqual(["unsupported-type"]);
+  expect(messages).toHaveLength(2);
+  expect(reasons()).toEqual(["__codex_computer_use:nudged:unsupported-type"]);
 });
 
 test("a name nudged earlier in the turn converts when the model repeats it well-formed", async () => {
-  const fake = await fakeClaude([
+  const { output, messages } = await play([
     { native: [{ name: "apply_patch", input: {} }], text: "" },
     { native: [{ name: "apply_patch", input: { input: PATCH } }], text: "" },
     { text: "third answer" },
   ]);
-  const output = await runClaude(request());
   expect(calls(output)).toEqual([{ name: "apply_patch", arguments: PATCH }]);
-  expect(await fake.messages()).toHaveLength(2);
+  expect(messages).toHaveLength(2);
 });
 
-test("PROXY_NATIVE_CONVERT=0 restores the nudge byte-for-byte", async () => {
-  process.env.PROXY_NATIVE_CONVERT = "0";
+// ---- the next turn ----
+
+test("the next request shows the worker its converted call before that call's result", async () => {
+  closeIdleWorkers();
   const fake = await fakeClaude([
     { native: [{ name: "exec_command", input: { cmd: "ls" } }], text: "" },
-    { text: "Again.", tool_calls: [{ name: "exec_command", arguments: '{"cmd":"ls"}' }] },
+    { text: "done" },
   ]);
-  const output = await runClaude(request());
-  expect(calls(output)).toEqual([{ name: "exec_command", arguments: '{"cmd":"ls"}' }]);
-  expect(output.text).toBe("Again.");
+  const first = request();
+  const output = await runClaude(first);
+  const callId = output.toolCalls[0]!.callId;
+  const follow: ResponseInputItem[] = [
+    { role: "user", content: "go" },
+    { type: "function_call", call_id: callId, name: "exec_command", arguments: '{"cmd":"ls"}' },
+    { type: "function_call_output", call_id: callId, output: "OUTPUT-OF-LS" },
+  ];
+  await runClaude({ ...first, input: follow });
   const messages = await fake.messages();
   expect(messages).toHaveLength(2);
-  expect(messages[1]).toBe(nudgeMessage(["exec_command"]));
-  expect(nudgeLines()).toEqual([{ sessionId: expect.any(String), name: "exec_command" }]);
-  expect(hitLines()).toEqual([{ tool: "exec_command", threadId: expect.stringContaining(THREAD), action: "nudged", reason: "disabled" }]);
+  const shown = messages[1]!;
+  const call = shown.indexOf(`<assistant_tool_call name="exec_command" call_id=${JSON.stringify(callId)}>\n{"cmd":"ls"}\n</assistant_tool_call>`);
+  const result = shown.indexOf(`<tool_result call_id=${JSON.stringify(callId)}>`);
+  expect(call).toBeGreaterThanOrEqual(0);
+  expect(result).toBeGreaterThan(call);
+  expect(shown).toContain("OUTPUT-OF-LS");
+});
+
+test("control: the echo of a call the model made in StructuredOutput is still not repeated to it", async () => {
+  closeIdleWorkers();
+  const fake = await fakeClaude([{ text: "", tool_calls: [{ name: "exec_command", arguments: '{"cmd":"ls"}' }] }, { text: "done" }]);
+  const first = request();
+  const output = await runClaude(first);
+  const callId = output.toolCalls[0]!.callId;
+  await runClaude({
+    ...first,
+    input: [
+      { role: "user", content: "go" },
+      { type: "function_call", call_id: callId, name: "exec_command", arguments: '{"cmd":"ls"}' },
+      { type: "function_call_output", call_id: callId, output: "OUTPUT-OF-LS" },
+    ],
+  });
+  const messages = await fake.messages();
+  expect(messages).toHaveLength(2);
+  expect(messages[1]).not.toContain("<assistant_tool_call");
+  expect(messages[1]).toContain("OUTPUT-OF-LS");
+});
+
+// ---- kill switch and logs ----
+
+test("the kill switch restores d452958's nudge text byte-for-byte (0, false, off, no)", async () => {
+  for (const value of ["0", "false", "off", "no", "OFF"]) {
+    process.env.PROXY_NATIVE_CONVERT = value;
+    const { output, messages } = await play([
+      {
+        native: [
+          { name: "exec_command", input: { cmd: "ls" } },
+          { name: "today.machine_exec", input: { argv: ["ls"] } },
+        ],
+        batch: "one-event",
+        text: "",
+      },
+      { text: "Again.", tool_calls: [{ name: "exec_command", arguments: '{"cmd":"ls"}' }] },
+    ]);
+    expect(calls(output)).toEqual([{ name: "exec_command", arguments: '{"cmd":"ls"}' }]);
+    expect(messages).toHaveLength(2);
+    expect(messages[1]).toBe(D452958_NUDGE_EXEC_AND_MACHINE_EXEC);
+    expect(nudgeLines().map((line) => line.name)).toEqual(["exec_command", "today.machine_exec"]);
+    expect(reasons()).toEqual(["exec_command:nudged:disabled", "today.machine_exec:nudged:disabled"]);
+  }
+});
+
+test("the kill switch keeps d452958's two failure messages word for word", async () => {
+  process.env.PROXY_NATIVE_CONVERT = "0";
+  closeIdleWorkers();
+  let fake = await fakeClaude([
+    { native: [{ name: "exec_command", input: { cmd: "ls" } }], text: "" },
+    { native: [{ name: "exec_command", input: { cmd: "ls" } }], text: "" },
+  ]);
+  let error = await runClaude(request()).then(() => undefined, (cause: Error) => cause);
+  expect(error?.message).toBe(
+    `Claude called Codex tool exec_command as a native tool again after a correction (session ${await fake.sessionId()}); no tool ran`,
+  );
+  closeIdleWorkers();
+  fake = await fakeClaude([
+    { native: [{ name: "exec_command", input: {} }], text: "" },
+    { native: [{ name: "write_stdin", input: {} }], text: "" },
+    { native: [{ name: "apply_patch", input: {} }], text: "" },
+  ]);
+  error = await runClaude(request()).then(() => undefined, (cause: Error) => cause);
+  expect(error?.message).toBe(
+    `Claude kept calling Codex tools as native tools after 2 corrections: apply_patch (session ${await fake.sessionId()}); no tool ran`,
+  );
 });
 
 test("the hit log line carries tool, threadId, action and reason only, never arguments or text", async () => {
-  await fakeClaude([
+  const { req } = await play([
     { native: [{ name: "exec_command", input: { cmd: `echo ${ARGS_SENTINEL}` } }], text: `${MODEL_SENTINEL} running` },
   ]);
-  const req = request();
-  await runClaude(req);
   expect(hitLines()).toEqual([{ tool: "exec_command", threadId: req.prompt_cache_key, action: "converted", reason: "refused-in-query" }]);
   const raw = logs.filter((line) => line.includes("nativeToolHit")).join("\n");
   for (const leak of [ARGS_SENTINEL, MODEL_SENTINEL, NO_SUCH_TOOL, "echo"]) expect(raw).not.toContain(leak);
@@ -457,9 +683,7 @@ test("the hit log line carries tool, threadId, action and reason only, never arg
 // rewritten, so a reply that calls the tool unavailable reaches Codex beside the call.
 test("measure: text that says the tool is unavailable goes out unchanged beside the converted call", async () => {
   const said = "The exec_command tool is unavailable here, so I could not run it.";
-  await fakeClaude([{ native: [{ name: "exec_command", input: { cmd: "ls" } }], text: said }]);
-  const req = request();
-  const output = await runClaude(req);
+  const { output, req } = await play([{ native: [{ name: "exec_command", input: { cmd: "ls" } }], text: said }]);
   const items = outputItems(req, output) as Array<{ type: string; name?: string; content?: Array<{ text?: string }> }>;
   expect(items.map((item) => item.type)).toEqual(["message", "function_call"]);
   expect(items[0]!.content?.[0]?.text).toBe(said);
