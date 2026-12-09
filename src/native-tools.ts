@@ -187,6 +187,8 @@ function decodeExact(text: string): { value: unknown } | undefined {
     value = JSON.parse(text, (_key: string, item: unknown, context?: { source?: unknown }) => {
       if (typeof item === "number" && (typeof context?.source !== "string" || JSON.stringify(item) !== context.source))
         exact = false;
+      // Written exactly is not enough past 2^53: the value can't be passed on safely (Banach-pntcf-r2 M1).
+      if (typeof item === "number" && Number.isInteger(item) && !Number.isSafeInteger(item)) exact = false;
       return item;
     });
   } catch {
@@ -201,7 +203,8 @@ function decodeExact(text: string): { value: unknown } | undefined {
  * on as written; fail closed. Non-integers are left as decoded (review r1 F2 ruling).
  */
 function hasUnsafeInteger(value: unknown): boolean {
-  if (typeof value === "number") return Number.isInteger(value) && !Number.isSafeInteger(value);
+  // 1e309 parses to Infinity, which JSON.stringify writes as null (Banach-pntcf-r2 H2).
+  if (typeof value === "number") return !Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value));
   if (Array.isArray(value)) return value.some(hasUnsafeInteger);
   return isRecord(value) && Object.values(value).some(hasUnsafeInteger);
 }
@@ -249,9 +252,14 @@ function canonical(value: unknown): string {
 }
 
 /** Nudges sent so far for one Codex request, shared by all its account attempts. */
-export type NudgeState = { nudged: Set<string>; count: number };
+/**
+ * One Codex request's corrections. `sawText`: an answer of this request had text (or
+ * came through the fallback, so its text is unknown); nothing converts after that,
+ * since the text never reached Codex (Banach-pntcf-r2 H1, Bubble's H4 rule).
+ */
+export type NudgeState = { nudged: Set<string>; count: number; sawText: boolean };
 
-export const newNudgeState = (): NudgeState => ({ nudged: new Set(), count: 0 });
+export const newNudgeState = (): NudgeState => ({ nudged: new Set(), count: 0, sawText: false });
 
 export function nudgeMessage(names: readonly string[]): string {
   const lines = names.map(
@@ -313,6 +321,8 @@ export class NativeToolGuard {
     text: string,
     viaFallback: boolean,
   ): NativeVerdict | undefined {
+    // Every answer counts, even one with no native call (corrected for another reason).
+    if (viaFallback || text.trim() !== "") this.state.sawText = true;
     // A name the answer already calls properly needs no correction.
     const called = new Set(toolCalls.map((call) => call.name));
     const hits = uses
@@ -377,6 +387,7 @@ export class NativeToolGuard {
     // Bubble, 03:22 PCT Dec 9: with any text the proxy cannot tell "I couldn't run it"
     // from "I've decided not to", so only a silent answer converts.
     if (text.trim() !== "") return "has-text";
+    if (this.state.sawText) return "text-earlier";
     const matches = uses.map((use) => codexToolMatch(use.name, this.allowed));
     if (matches.some((match) => match === undefined)) return "other-native";
     if (uses.some((use) => use.afterResult) || new Set(uses.map((use) => use.messageId)).size > 1)

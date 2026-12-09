@@ -1091,11 +1091,17 @@ function errorCategory(error: unknown): string {
   return failureCategory(error instanceof ClaudeFailure ? error.status : undefined, String(error));
 }
 
-// Answers parsed from the result's plain-text JSON instead of a StructuredOutput call;
-// the native guard never converts one (review r1 F1).
-const viaFallback = new WeakSet<StructuredOutput>();
+// Answers that came from a real StructuredOutput call. Everything else (the
+// plain-text JSON fallback, or any future path) counts as fallback, so the native
+// guard never converts it (review r1 F1; allow-list per pntcf r2 Bacon L1).
+const viaStructuredOutput = new WeakSet<StructuredOutput>();
 
-function parseStructuredOutput(result: ClaudeResult): StructuredOutput {
+/** True unless the answer was parsed from a StructuredOutput call. */
+export function cameViaFallback(answer: StructuredOutput): boolean {
+  return !viaStructuredOutput.has(answer);
+}
+
+export function parseStructuredOutput(result: ClaudeResult): StructuredOutput {
   if (result.is_error)
     throw new ClaudeFailure(result);
   let structured: ClaudeResult["structured_output"];
@@ -1110,7 +1116,7 @@ function parseStructuredOutput(result: ClaudeResult): StructuredOutput {
     !Array.isArray(structured.tool_calls)
   )
     throw new Error("Claude CLI returned invalid structured output");
-  if (!result.structured_output) viaFallback.add(structured);
+  if (result.structured_output) viaStructuredOutput.add(structured);
   return structured;
 }
 
@@ -1135,7 +1141,11 @@ export async function runIsolatedClaude(request: ResponsesRequest, signal: Abort
     const result = await worker.run(prepared.content, turn, 1);
     signal.throwIfAborted();
     const output = parseStructuredOutput(result);
-    return { text: "", toolCalls: output.tool_calls.map(call => ({ ...call, callId: `call_${crypto.randomUUID().replaceAll("-", "")}` })), usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 } };
+    // Strip a model-supplied `native` marker, as the main path does (pntcf r2 Bacon L3).
+    return { text: "", toolCalls: output.tool_calls.map(call => {
+      const { native: _dropped, ...rest } = call as typeof call & { native?: unknown };
+      return { ...rest, callId: `call_${crypto.randomUUID().replaceAll("-", "")}` };
+    }), usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 } };
   } finally {
     signal.removeEventListener("abort", abort);
     await prepared?.cleanup();
@@ -1420,7 +1430,7 @@ async function corrected(
         worker.nativeToolUses,
         structured.tool_calls,
         structured.text,
-        viaFallback.has(structured),
+        cameViaFallback(structured),
       );
       // Decided: the native calls (and their arguments) are not needed again.
       worker.nativeToolUses = [];
