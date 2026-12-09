@@ -13,6 +13,7 @@ import { deliverForOutage } from "../src/hygiene-remote";
 import { DEFAULT_GYM_SETTINGS } from "../src/gym";
 import { zonedTime } from "../src/hygiene";
 import { setRunTestHooks } from "../src/hygiene-run";
+import { admitImage, admitRequest, type AdmitBody } from "../src/hygiene-admit";
 import { dlopen, FFIType } from "bun:ffi";
 import { closeSync, constants, openSync } from "node:fs";
 import type { ResponsesRequest, ResponseInputItem } from "../src/types";
@@ -864,5 +865,54 @@ describe("dhg3 X-7 / T-13: an ASK save that fails at its staged commit", () => {
     const held = JSON.parse(readFileSync(join(process.env.PROXY_STATE_DIR!, "hygiene-held.json"), "utf8"));
     expect(held.wakes.filter((w: any) => w.ask && !w.fence)).toHaveLength(1);
     expect((await api("jobs?machine=forge")).body.jobs).toHaveLength(1);
+  });
+
+  // dhg3 M3 r2 (Copernicus M1): the native admit route answers a native shape on the same failure.
+  test("native admit: a staged ASK commit that fails answers the whole restricted native respond, with no journal row or wake", async () => {
+    stageFirstSave(true);
+    const answer = await admitRequest(native("m1", `ASK ${SLOT} excuse: I am ill`));
+    setRunTestHooks({});
+    expect(answer).toEqual({ outcome: "decision", action: "respond", restricted: true, held: false, text: REFUSAL.text, gate: expect.any(Object), parts: [], notes: [] });
+    expect(disk().asks ?? []).toHaveLength(0);
+    expect(disk().commands?.[`${THREAD}/m1/0`]).toBeUndefined();
+    const held = JSON.parse(readFileSync(join(process.env.PROXY_STATE_DIR!, "hygiene-held.json"), "utf8"));
+    expect(held.wakes.filter((w: any) => w.ask)).toHaveLength(0);
+    expect((await api("jobs?machine=forge")).body.jobs).toHaveLength(0);
+  });
+});
+
+// dhg3 M3 r2: native admissions of ASK (design-r5 §2.2 D10, §3.4).
+function native(dispatch: string, text: string, over: Partial<AdmitBody> = {}): AdmitBody {
+  return { thread: THREAD, engineThread: ENGINE, dispatch, generation: 0, epoch: 1, origin: { client: "window", kind: "window" }, human: { text, images: [] }, reconcile: [], ...over };
+}
+
+describe("dhg3 M3 r2 H1: a released message's ASK is refused whatever its attachments (D10)", () => {
+  const bytes = Buffer.from("\xff\xd8\xffh1-photo", "latin1");
+  const sha = createHash("sha256").update(bytes).digest("hex");
+  const released = (enrolled: boolean, verifiedPhone = false) => ({ client: "unenrolled:x", kind: "released" as const, releasedBy: { enrolled, verifiedPhone } });
+  const withPhoto = (dispatch: string, text: string, origin: AdmitBody["origin"]) => {
+    expect(admitImage(sha, bytes)).toEqual({ ok: true });
+    return native(dispatch, text, { origin, human: { text, images: [{ part: 0, sha256: sha }] } });
+  };
+  const REFUSED = "Send that from your window or phone.";
+  const textOf = (a: Awaited<ReturnType<typeof admitRequest>>) => (a.outcome === "decision" ? a.text : a.outcome);
+
+  test("released, untrusted, a photo and ASK submit: refused, no ask, no job", async () => {
+    expect(textOf(await admitRequest(withPhoto("h1a", `ASK ${SLOT} excuse: I am ill`, released(false))))).toBe(REFUSED);
+    expect(disk().asks ?? []).toHaveLength(0);
+    expect((await api("jobs?machine=forge")).body.jobs).toHaveLength(0);
+  });
+  test("released, untrusted, a photo and ASK STATUS: refused", async () => {
+    expect(textOf(await admitRequest(withPhoto("h1b", "ASK STATUS", released(false))))).toBe(REFUSED);
+  });
+  test("control: an enrolled release's photo + ASK is admitted", async () => {
+    expect(textOf(await admitRequest(withPhoto("h1c", `ASK ${SLOT} excuse: I am ill`, released(true))))).toContain("Ask queued for Bubble");
+    expect(disk().asks).toHaveLength(1);
+  });
+  test("control: a verified phone's photo + ASK STATUS is answered", async () => {
+    expect(textOf(await admitRequest(withPhoto("h1d", "ASK STATUS", released(false, true))))).toContain("No item asks");
+  });
+  test("control: an untrusted release's photo with an ordinary caption keeps its photo handling", async () => {
+    expect(textOf(await admitRequest(withPhoto("h1e", "here you go", released(false))))).not.toBe(REFUSED);
   });
 });
