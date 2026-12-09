@@ -39,18 +39,23 @@ export function acceptance(intervals: Interval[], meets: (times: number[]) => bo
  * Splits a span into intervals at each `sample()`: wall time from `clock`, this thread's
  * run-queue wait from `counter` (cumulative ms; null when unreadable). `span()` is the wall time
  * from the first read to the latest sample.
+ *
+ * Both counter reads of an interval sit inside its two wall reads, as `timed()` does (r3b, Galileo
+ * G-M1): wait counted for an interval happened in it. Wait that falls between a wall read and the
+ * counter read next to it stays in raw and is never deducted, so the net figure can only overstate
+ * the code's own time, never hide a block.
  */
 export function sampler(clock: () => number, counter: () => number | null) {
   const intervals: Interval[] = [];
   const first = clock();
   let last = first;
-  let lastWait = counter();
+  let start = counter();
   const sample = () => {
+    const end = counter();
     const now = clock();
-    const wait = counter();
-    intervals.push({ raw: now - last, wait: wait === null || lastWait === null ? null : Math.max(0, wait - lastWait) });
+    intervals.push({ raw: now - last, wait: end === null || start === null ? null : Math.max(0, end - start) });
     last = now;
-    lastWait = wait;
+    start = counter();
   };
   return { intervals, sample, span: () => last - first };
 }

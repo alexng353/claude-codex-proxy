@@ -13,6 +13,8 @@ const within = (p: Promise<unknown>, ms = 1_500): Promise<Outcome> =>
     ),
     Bun.sleep(ms).then(() => ({ hung: true }) as const),
   ]);
+/** The rejection message, or a description of what happened instead. */
+const errorOf = (o: Outcome) => ("error" in o ? o.error : JSON.stringify(o));
 function deferred() {
   let resolve!: () => void;
   let reject!: (e: Error) => void;
@@ -42,8 +44,8 @@ test("a join that never settles: teardown fails as an undrained fixture by its d
   let resets = 0;
   const fixtures = [fixture("stuck", signals, "stuck"), fixture("poller", signals)];
   const outcome = await within(teardown(fixtures, { drained: () => true, reset: () => resets++, deadlineMs: 200 }));
-  expect(outcome).toMatchObject({ error: expect.stringContaining("undrained fixture") });
-  expect((outcome as { error: string }).error).toContain("stuck");
+  expect(errorOf(outcome)).toContain("undrained fixture");
+  expect(errorOf(outcome)).toContain("stuck");
   expect(signals.sort()).toEqual(["poller", "stuck"]);
   expect(resets).toBe(1);
   expect(fixtures).toHaveLength(0);
@@ -54,8 +56,8 @@ test("a join that throws: the other fixtures are still stopped and joined, the r
   let resets = 0;
   const other = fixture("barrier", signals);
   const outcome = await within(teardown([other, fixture("bad", signals, "throws")], { drained: () => true, reset: () => resets++, deadlineMs: 200 }));
-  expect(outcome).toMatchObject({ error: expect.stringContaining("undrained fixture") });
-  expect((outcome as { error: string }).error).toContain("bad boom");
+  expect(errorOf(outcome)).toContain("undrained fixture");
+  expect(errorOf(outcome)).toContain("bad boom");
   expect(signals.sort()).toEqual(["bad", "barrier"]);
   expect(other.joined()).toBe(true);
   expect(resets).toBe(1);
@@ -77,7 +79,7 @@ test("every stop is signalled before any join is awaited (a join that ends only 
 test("a queue that does not drain fails teardown as an undrained fixture by its deadline, and the reset still runs", async () => {
   let resets = 0;
   const outcome = await within(teardown([], { drained: () => false, reset: () => resets++, deadlineMs: 200 }));
-  expect(outcome).toMatchObject({ error: expect.stringContaining("undrained fixture") });
+  expect(errorOf(outcome)).toContain("undrained fixture");
   expect(resets).toBe(1);
 });
 

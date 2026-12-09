@@ -367,14 +367,27 @@ test("T-9: the checking reply during a hold is answered with no added wait (it t
 
 test("T-11: during a hold the event loop never blocks (every 10 ms tick within 50 ms, from before the arming save through the hold's end)", async () => {
   const s = sampler(() => performance.now(), runQueueMs);
-  const timer = setInterval(s.sample, 10);
-  // Started before the hold (r3, Nietzsche N-M1): the arming save, its marker write and anything
-  // synchronous right after it are inside the measured span.
-  const h = await hold(1_500);
-  await h.done;
-  // The interval the hold ended in (its final staged commit), which no tick may have closed.
-  s.sample();
-  clearInterval(timer);
+  let ticks = 0;
+  const timer = setInterval(() => {
+    ticks++;
+    s.sample();
+  }, 10);
+  try {
+    // Started before the hold (r3, Nietzsche N-M1): the arming save, its marker write and anything
+    // synchronous right after it are inside the measured span.
+    const h = await hold(1_500);
+    await h.done;
+    // The interval the hold ended in (its final staged commit), which no tick may have closed.
+    s.sample();
+  } finally {
+    // r3b (Galileo L1): a failed hold must not leave the sampler ticking into the next row.
+    clearInterval(timer);
+  }
+  // r3b (Galileo L2): the span covers the hold (its 1.5 s ttl) and real ticks sampled it, not
+  // only the final manual sample.
+  expect(s.span()).toBeGreaterThanOrEqual(1_000);
+  expect(ticks).toBeGreaterThanOrEqual(50);
+  expect(s.intervals).toHaveLength(ticks + 1);
   expectLatency("T-11", s.intervals, (times) => times.every((t) => t < 50));
 });
 
