@@ -12,7 +12,8 @@ import { handleRequest } from "../src/app";
 import { setGymFetcher } from "../src/gym-sync";
 import { zonedTime } from "../src/hygiene";
 import { admitImage, admitRequest, daemonHeldPath, type AdmitBody } from "../src/hygiene-admit";
-import { CHECKING_TEXT, flushWakes, gateRequest, resetGateCache, setGateDeps } from "../src/hygiene-gate";
+import { AdmitAmbiguous, CHECKING_TEXT, flushWakes, gateRequest, resetGateCache, setGateDeps } from "../src/hygiene-gate";
+import { setRunTestHooks } from "../src/hygiene-run";
 import { registerAskDenial } from "../src/hygiene-ask-index";
 import { whileChecking } from "../src/hygiene-wake";
 import type { ResponsesRequest } from "../src/types";
@@ -243,6 +244,49 @@ describe("A-11 journal (§16)", () => {
     writeFileSync(statePath(), "{not json");
     resetGateCache();
     expect(await admit(body("d1", "hi"))).toEqual({ outcome: "state_outage" });
+  });
+  // §6.2: a throw inside the decision's save is ambiguous (500), never state_outage, because the
+  // rename may have happened. The retry of the same evalId then decides once (§16).
+  const throwOnce = (hook: "beforeSave" | "afterRename") => {
+    let armed = true;
+    setRunTestHooks({
+      [hook]: () => {
+        if (!armed) return;
+        armed = false;
+        throw new Error(`injected ${hook}`);
+      },
+    });
+  };
+  test("a throw inside the save before the rename is a 500 on the route; the retry has one effect", async () => {
+    throwOnce("beforeSave");
+    try {
+      const answer = await handleRequest(
+        new Request("http://localhost:3456/native/v1/admit", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${KEY}` }, body: JSON.stringify(body("d1", PHRASE)) }),
+        "127.0.0.1",
+      );
+      expect({ status: answer.status, body: await answer.json() }).toEqual({ status: 500, body: { error: "Admission outcome unknown" } });
+      expect(bypassCount()).toBe(0);
+      expect(await admit(body("d1", PHRASE))).toMatchObject({ outcome: "decision", action: "respond" });
+      expect(bypassCount()).toBe(1);
+    } finally {
+      setRunTestHooks({});
+    }
+  });
+  test("A-11 crash: a throw after the rename is ambiguous; the retry (after a restart) answers from the row, one effect", async () => {
+    throwOnce("afterRename");
+    try {
+      await expect(admit(body("d1", PHRASE))).rejects.toBeInstanceOf(AdmitAmbiguous);
+    } finally {
+      setRunTestHooks({});
+    }
+    expect(bypassCount()).toBe(1);
+    const row = disk().commands[evalId("d1")];
+    expect(row).toMatchObject({ action: "respond" });
+    resetGateCache();
+    clock += 1_000;
+    const retry = await admit(body("d1", PHRASE));
+    expect(retry).toMatchObject({ outcome: "decision", action: "respond", text: row.answer });
+    expect(bypassCount()).toBe(1);
   });
 });
 
