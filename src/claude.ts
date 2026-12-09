@@ -55,7 +55,14 @@ import {
 } from "./sessions";
 import { markThreadInFlight } from "./in-flight";
 import { codexSpawnCorrection, noteAgentCodexStarts } from "./codex-cap";
-import { NativeToolGuard, newNudgeState, noteThirdPerson, type NudgeState } from "./native-tools";
+import {
+  NativeToolGuard,
+  newNudgeState,
+  noteThirdPerson,
+  NO_SUCH_TOOL,
+  type NativeToolUse,
+  type NudgeState,
+} from "./native-tools";
 import { recordForkSource, retireForkSourcesOf } from "./prediction-fork";
 import { keepwarmHolds, noteKeepwarmPark, noteKeepwarmTurnStart } from "./keepwarm";
 import { recordWorkerEvent, type CloseReason } from "./worker-events";
@@ -301,8 +308,8 @@ type PendingTurn = {
   reject: (error: Error) => void;
   // Plain text the model wrote this turn outside StructuredOutput.
   prose: string[];
-  // Native tool_use names other than StructuredOutput (see native-tools.ts).
-  nativeTools: string[];
+  // Native tool_uses other than StructuredOutput (see native-tools.ts).
+  nativeTools: NativeToolUse[];
 };
 /** What the worker answered last, so the next request can be checked against it. */
 type LastTurn = { text: string; callIds: Set<string> };
@@ -348,8 +355,8 @@ class ClaudeWorker {
   seenCount = 0;
   prefixHash = "";
   lastTurn: LastTurn = { text: "", callIds: new Set() };
-  /** Native tool_use names (not StructuredOutput) the latest run produced. */
-  nativeToolUses: string[] = [];
+  /** Native tool_uses (not StructuredOutput) the latest run produced. */
+  nativeToolUses: NativeToolUse[] = [];
   private readonly subprocess: Bun.Subprocess<"pipe", "pipe", "pipe">;
   private pending?: PendingTurn;
   private readonly workerId = crypto.randomUUID();
@@ -729,7 +736,8 @@ class ClaudeWorker {
     let event:
       | ClaudeResult
       | { type: "rate_limit_event"; rate_limit_info?: Record<string, unknown> }
-      | { type: "assistant"; message?: { content?: Array<{ type: string; text?: string; name?: string }> } }
+      | { type: "assistant"; message?: { content?: Array<{ type: string; text?: string; name?: string; id?: string; input?: unknown }> } }
+      | { type: "user"; message?: { content?: unknown } }
       | undefined;
     try {
       event = JSON.parse(line);
@@ -744,7 +752,20 @@ class ClaudeWorker {
       for (const block of event.message?.content ?? []) {
         if (block.type === "text" && block.text?.trim()) this.pending?.prose.push(block.text);
         if (block.type === "tool_use" && typeof block.name === "string" && block.name !== "StructuredOutput")
-          this.pending?.nativeTools.push(block.name);
+          this.pending?.nativeTools.push({ id: String(block.id ?? ""), name: block.name, input: block.input, refused: false });
+      }
+      return;
+    }
+    if (event?.type === "user") {
+      // Claude Code's in-query results for those calls. Only a "No such tool" error
+      // proves a call never ran, which is what lets the proxy convert it.
+      const content = Array.isArray(event.message?.content) ? event.message.content : [];
+      for (const block of content as Array<{ type?: string; tool_use_id?: string; is_error?: boolean; content?: unknown }>) {
+        if (block?.type !== "tool_result") continue;
+        const use = this.pending?.nativeTools.find((tool) => tool.id !== "" && tool.id === block.tool_use_id);
+        if (!use) continue;
+        const text = typeof block.content === "string" ? block.content : JSON.stringify(block.content ?? "");
+        use.refused = block.is_error === true && text.includes(NO_SUCH_TOOL);
       }
       return;
     }
@@ -1286,12 +1307,13 @@ async function runClaudeTurn(
 
   // Tool names are validated here instead of by a schema enum (see
   // outputSchema).
-  const allowedTools = new Set(
-    toolDescriptors(requestTools(request)).map((tool) => tool.proxyName),
+  const descriptors = new Map(
+    toolDescriptors(requestTools(request)).map((tool) => [tool.proxyName, tool] as const),
   );
+  const allowedTools = new Set(descriptors.keys());
   const compaction = isCompactionRequest(request);
   // A compaction turn wants no tool calls at all, so a native call there is not nudged.
-  const native = compaction ? undefined : new NativeToolGuard(allowedTools, worker.sessionId, nudges);
+  const native = compaction ? undefined : new NativeToolGuard(descriptors, worker.sessionId, nudges, turn.threadId);
   if (compaction)
     return await compactionOutput(worker, request, turn, structured, native);
 
@@ -1353,7 +1375,12 @@ async function corrected(
   try {
     let retries = 0;
     for (let attempt = 2; ; attempt++) {
-      const nudge = native?.check(worker.nativeToolUses, structured.tool_calls);
+      const verdict = native?.check(worker.nativeToolUses, structured.tool_calls);
+      // Converted native calls run as if the model had returned them, after its own
+      // tool_calls and in the order it made them; the checks below see them too.
+      if (verdict?.converted)
+        structured = { ...structured, tool_calls: [...structured.tool_calls, ...verdict.converted] };
+      const nudge = verdict?.nudge;
       const correction = nudge === undefined ? await check(structured) : undefined;
       if (nudge === undefined && !correction) return structured;
       if (correction && retries++ >= MAX_CORRECTIONS) throw new Error(correction.failure);
