@@ -14,6 +14,7 @@ import { zonedTime } from "../src/hygiene";
 import { admitImage, admitRequest, daemonHeldPath, imageDir, setImageStoreLimitsForTests, type AdmitBody } from "../src/hygiene-admit";
 import { AdmitAmbiguous, CHECKING_TEXT, flushWakes, gateRequest, resetGateCache, setGateDeps } from "../src/hygiene-gate";
 import { setRunTestHooks } from "../src/hygiene-run";
+import { holdDaemon } from "../src/hygiene-daemon-held";
 import { registerAskDenial } from "../src/hygiene-ask-index";
 import { whileChecking } from "../src/hygiene-wake";
 import type { ResponsesRequest } from "../src/types";
@@ -143,12 +144,12 @@ describe("A-1 typed: daemon text is never classified", () => {
   test("a held message is a daemon hold (§9.1), never the legacy held store", async () => {
     await admit(body("d1", "hi"));
     const held = JSON.parse(readFileSync(daemonHeldPath(statePath()), "utf8"));
-    expect(held.held).toEqual([{ thread: T, machine: "forge", key: "cm:d1", since: iso(clock) }]);
+    expect(held.held).toEqual([{ thread: T, machine: "forge", key: "cm:d1", since: iso(clock), generation: 0, seq: 1 }]);
     expect(existsSync(join(process.env.PROXY_STATE_DIR!, "hygiene-held.json"))).toBe(false);
     // `since` is never reset by a re-admission.
     clock += 60_000;
     await admit(body("d1", "hi", { generation: 1 }));
-    expect(JSON.parse(readFileSync(daemonHeldPath(statePath()), "utf8")).held).toEqual([{ thread: T, machine: "forge", key: "cm:d1", since: iso(clock - 60_000) }]);
+    expect(JSON.parse(readFileSync(daemonHeldPath(statePath()), "utf8")).held).toEqual([{ thread: T, machine: "forge", key: "cm:d1", since: iso(clock - 60_000), generation: 1, seq: 2 }]);
   });
   // M3 r2 (Copernicus M4 / Lorentz M1): a hold ends when its message is admitted, or at 24 h.
   const heldKeys = () => (existsSync(daemonHeldPath(statePath())) ? JSON.parse(readFileSync(daemonHeldPath(statePath()), "utf8")).held.map((h: { key: string }) => h.key) : []);
@@ -165,6 +166,51 @@ describe("A-1 typed: daemon text is never classified", () => {
     writeFileSync(daemonHeldPath(statePath()), JSON.stringify({ held: [hold("cm:d1", clock - DAY_MS), hold("cm:d2", clock - DAY_MS + 1)] }));
     expect(await admit(body("d3", "hi"))).toMatchObject({ held: true });
     expect(heldKeys()).toEqual(["cm:d2", "cm:d3"]);
+  });
+  // M4 (R2-M1): a late answer for an older generation never ends a newer generation's hold.
+  test("old forward after a new hold: the late generation-0 answer keeps generation 1's hint", async () => {
+    await admit(body("d2", PHRASE));
+    expect(await admit(body("d1", "hi"))).toMatchObject({ action: "forward", held: false });
+    // The gate locks again before generation 0 was delivered; its forward row stays.
+    put(baseState({ commands: disk().commands }));
+    clock += 60_000;
+    expect(await admit(body("d1", "hi", { generation: 1, previous: evalId("d1") }))).toMatchObject({ held: true });
+    expect(heldKeys()).toEqual(["cm:d1"]);
+    // The stale generation-0 retry answers from its committed forward row.
+    expect(await admit(body("d1", "hi"))).toMatchObject({ action: "forward", held: false });
+    expect(heldKeys()).toEqual(["cm:d1"]);
+  });
+  test("old superseded after a new hold: voiding generation 0 keeps generation 1's hint", async () => {
+    expect(await admit(body("d1", "hi"))).toMatchObject({ held: true });
+    clock += 60_000;
+    expect(await admit(body("d1", "hi", { generation: 1, previous: evalId("d1"), reconcile: [evalId("d1")] }))).toMatchObject({ held: true });
+    expect(heldKeys()).toEqual(["cm:d1"]);
+    expect(await admit(body("d1", "hi"))).toEqual({ outcome: "superseded" });
+    expect(heldKeys()).toEqual(["cm:d1"]);
+  });
+  test("control: another dispatch's forward leaves this dispatch's hold alone", async () => {
+    expect(await admit(body("d1", "hi"))).toMatchObject({ held: true });
+    await admit(body("d2", PHRASE));
+    expect(await admit(body("d3", "hi"))).toMatchObject({ action: "forward" });
+    expect(heldKeys()).toEqual(["cm:d1"]);
+  });
+  test("a hold written while the decision ran (another copy's A6) outlives that decision's forward", async () => {
+    await admit(body("d2", PHRASE));
+    let raced = false;
+    setRunTestHooks({
+      beforeSave: () => {
+        if (raced) return;
+        raced = true;
+        holdDaemon(statePath(), { thread: T, machine: "forge", key: "cm:d1", since: iso(clock), generation: 0 }, clock);
+      },
+    });
+    try {
+      expect(await admit(body("d1", "hi"))).toMatchObject({ action: "forward", held: false });
+    } finally {
+      setRunTestHooks({});
+    }
+    expect(raced).toBe(true);
+    expect(heldKeys()).toEqual(["cm:d1"]);
   });
 });
 
@@ -362,7 +408,7 @@ describe("A6 checking reply", () => {
       answer = await admit(body("d1", "hi"));
     });
     expect(answer).toMatchObject({ outcome: "decision", action: "respond", held: true, text: CHECKING_TEXT });
-    expect(JSON.parse(readFileSync(daemonHeldPath(statePath()), "utf8")).held).toEqual([{ thread: T, machine: "forge", key: "cm:d1", since: iso(clock) }]);
+    expect(JSON.parse(readFileSync(daemonHeldPath(statePath()), "utf8")).held).toEqual([{ thread: T, machine: "forge", key: "cm:d1", since: iso(clock), generation: 0, seq: 1 }]);
     expect(disk().commands).toBeUndefined();
   });
 });
@@ -639,7 +685,7 @@ describe("H-1 the daemon held file (§9.1, F7)", () => {
     // Positive control: the Codex hold is released as today.
     expect(legacyHeld()).toEqual([]);
     // The agy hold is in its own file, untouched, and the unlock hinted its chat once.
-    expect(JSON.parse(readFileSync(daemonHeldPath(statePath()), "utf8")).held).toEqual([{ thread: T, machine: "forge", key: "cm:d1", since: iso(clock - 60_000) }]);
+    expect(JSON.parse(readFileSync(daemonHeldPath(statePath()), "utf8")).held).toEqual([{ thread: T, machine: "forge", key: "cm:d1", since: iso(clock - 60_000), generation: 0, seq: 1 }]);
     expect(hints).toEqual([{ thread: T, machine: "forge" }]);
   });
 
