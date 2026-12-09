@@ -343,6 +343,14 @@ type AdmitRow = BlockRow & { owner: string | null; owner_until: number | null; r
 export type AdmitPlateTurn = { thread: string; dispatch: string; evalId: string; previous?: string };
 
 const admitKey = (dispatch: string) => `cm:${dispatch}`;
+/** The generation in an evalId `thread/dispatch/generation`; -1 when unreadable. */
+const generationOf = (evalId: string | null) => {
+  const n = Number(evalId?.slice(evalId.lastIndexOf("/") + 1));
+  return Number.isSafeInteger(n) ? n : -1;
+};
+/** A successor of the row's owner: its named `previous`, or a later generation of the dispatch (M3 r2). */
+const succeeds = (turn: AdmitPlateTurn, owner: string | null) =>
+  owner === null || turn.previous === owner || generationOf(turn.evalId) > generationOf(owner);
 const admitRow = (threadId: string, key: string) =>
   open()
     .query<AdmitRow, [string, string]>(
@@ -396,7 +404,9 @@ export async function renderAdmitPlate(
       if (!row) return null;
       if (row.status === "released" || row.status === "expired")
         store.query("UPDATE blocks SET status = 'reserved', owner = ?, owner_until = ? WHERE thread_id = ? AND message_key = ?").run(turn.evalId, now + ADMIT_OWNER_MS, thread, key);
-      else if (row.status === "reserved" && row.owner !== turn.evalId)
+      // An older generation's late retry reads its pinned bytes and leaves the owner alone, so its
+      // release can't free a later generation's block.
+      else if (row.status === "reserved" && row.owner !== turn.evalId && succeeds(turn, row.owner))
         store.query("UPDATE blocks SET owner = ? WHERE thread_id = ? AND message_key = ?").run(turn.evalId, thread, key);
       return { block: row.block };
     })();

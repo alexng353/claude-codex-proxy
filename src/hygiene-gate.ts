@@ -205,7 +205,7 @@ import {
   type NoticeEvent,
   type WakeSender,
 } from "./hygiene-wake";
-import { holdDaemon, readDaemonHeld } from "./hygiene-daemon-held";
+import { holdDaemon, liveDaemonHolds, readDaemonHeld } from "./hygiene-daemon-held";
 import { relaySender, startPhoneWake, wakeFilePath, type PhoneWakeSender } from "./phone-wake";
 import { ensurePhrase, isBareBypass, isBypassAttempt, matchesPhrase, randomWords, retire } from "./bypass-phrase";
 import { stateDir } from "./sessions";
@@ -1234,7 +1234,7 @@ const hinted = new Map<string, { keys: string; at: number }>();
 function hintDaemonHolds(): void {
   let held;
   try {
-    held = readDaemonHeld(statePath());
+    held = liveDaemonHolds(readDaemonHeld(statePath()), deps.now());
   } catch (error) {
     console.error("hygiene-gate: could not read the daemon holds for a release hint:", (error as Error).message);
     return;
@@ -2700,7 +2700,7 @@ export async function admitDecision(t: AdmitTurn, follow?: () => Promise<AdmitAn
     const now = deps.now();
     const current = loadState();
     if (checkingPredicate(turn, () => text, current)) {
-      holdDaemon(statePath(), { thread: t.thread, machine, key: messageKey(t), since: new Date(now).toISOString() });
+      holdDaemon(statePath(), { thread: t.thread, machine, key: messageKey(t), since: new Date(now).toISOString() }, now);
       return { outcome: "decision", action: "respond", held: true, text: CHECKING_TEXT, gate: gateView(current, now), parts: [], notes: [] };
     }
   } catch (error) {
@@ -2770,7 +2770,7 @@ async function admitHuman(
     askTextFor: () => turn.own,
     // No batch on agy: one admission is one message.
     holdAskBatch: () => {},
-    hold: (held) => holdDaemon(statePath(), { thread: t.thread, machine, key: held.key, since: held.at }),
+    hold: (held) => holdDaemon(statePath(), { thread: t.thread, machine, key: held.key, since: held.at }, now),
     // The daemon keeps the message durably; there is no legacy fallback to link.
     linkAsk: () => {},
     sentAt: sendTime(t.sentAtMs, now),

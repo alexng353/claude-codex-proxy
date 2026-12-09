@@ -18,6 +18,9 @@ export type DaemonHold = { thread: string; machine: string; key: string; since: 
 type Store = { held: DaemonHold[] };
 
 export const daemonHeldPath = (statePath: string) => join(dirname(statePath), "hygiene-daemon-held.json");
+/** §9.1: a hold is a hint for 24 h (`>=`, from `since`); after that the daemon's own age-out rules. */
+export const DAEMON_HOLD_MS = 24 * 3_600_000;
+const aged = (h: DaemonHold, now: number) => !(now - Date.parse(h.since) < DAEMON_HOLD_MS);
 
 export function readDaemonHeld(statePath: string): DaemonHold[] {
   const path = daemonHeldPath(statePath);
@@ -39,12 +42,14 @@ function update(statePath: string, edit: (held: DaemonHold[]) => boolean): void 
   });
 }
 
-/** Records a daemon hold; a re-admission of the same message keeps its first `since` (§9.2). Never throws. */
-export function holdDaemon(statePath: string, hold: DaemonHold): void {
+/** Records a daemon hold; a re-admission of the same message keeps its first `since` (§9.2). Ages out holds of 24 h. Never throws. */
+export function holdDaemon(statePath: string, hold: DaemonHold, now = Date.parse(hold.since)): void {
   if (!THREAD_ID.test(hold.thread) || !hold.key.startsWith("cm:")) return;
   try {
     update(statePath, (held) => {
-      if (held.some((h) => h.thread === hold.thread && h.key === hold.key)) return false;
+      const before = held.length;
+      for (let i = held.length - 1; i >= 0; i--) if (aged(held[i], now)) held.splice(i, 1);
+      if (held.some((h) => h.thread === hold.thread && h.key === hold.key)) return held.length !== before;
       held.push({ thread: hold.thread, machine: hold.machine, key: hold.key, since: hold.since });
       return true;
     });
@@ -54,12 +59,20 @@ export function holdDaemon(statePath: string, hold: DaemonHold): void {
   }
 }
 
-/** Drops a daemon hold the daemon released or gave up (its own re-admission, §9.2). */
+/** The holds still worth a hint at `now` (under 24 h). */
+export const liveDaemonHolds = (held: DaemonHold[], now: number) => held.filter((h) => !aged(h, now));
+
+/** Drops a message's daemon hold once its admission answered anything but a hold (§9.2). Never throws. */
 export function dropDaemonHold(statePath: string, thread: string, key: string): void {
-  update(statePath, (held) => {
-    const at = held.findIndex((h) => h.thread === thread && h.key === key);
-    if (at < 0) return false;
-    held.splice(at, 1);
-    return true;
-  });
+  try {
+    if (!existsSync(daemonHeldPath(statePath))) return;
+    update(statePath, (held) => {
+      const at = held.findIndex((h) => h.thread === thread && h.key === key);
+      if (at < 0) return false;
+      held.splice(at, 1);
+      return true;
+    });
+  } catch (error) {
+    console.error("hygiene-gate: could not drop a daemon hold:", (error as Error).message);
+  }
 }

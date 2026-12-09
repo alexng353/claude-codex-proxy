@@ -67,7 +67,7 @@ function nativeAuthorityHost(base: string): string | undefined {
 
 /** dhg3 §15.2 (T-L5): why a hop got no answer. */
 export type HopFailure = "authority_unreachable" | "authority_unknown";
-export type HopReply = { status: number; contentType: string; body: Uint8Array<ArrayBuffer> };
+export type HopReply = { status: number; contentType: string; body: Uint8Array<ArrayBuffer>; retryAfter?: string };
 /** Errors raised before any request byte left: the authority is down, so the §4.8 outage rule applies. */
 const UNREACHABLE = new Set(["ConnectionRefused", "ECONNREFUSED", "FailedToOpenSocket", "ENOTFOUND", "EHOSTUNREACH", "ENETUNREACH", "EADDRNOTAVAIL"]);
 
@@ -104,7 +104,8 @@ export async function admitHop(
     });
     // Read inside the try: a reset mid-body is unknown too.
     const body = new Uint8Array(await reply.arrayBuffer());
-    return { status: reply.status, contentType: reply.headers.get("content-type") ?? "application/json", body };
+    const retryAfter = reply.headers.get("retry-after");
+    return { status: reply.status, contentType: reply.headers.get("content-type") ?? "application/json", body, ...(retryAfter ? { retryAfter } : {}) };
   } catch (error) {
     const failure = hopFailure(error);
     console.error(`hygiene-gate: admit hop ${path}: ${failure}:`, (error as { code?: string }).code ?? (error as Error).message);

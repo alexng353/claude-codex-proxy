@@ -35,6 +35,7 @@ import { refuseNonlocal } from "./pins";
 import { admitDispatch, commitAdmitPlate, releaseAdmitPlate, renderAdmitPlate } from "./plate-activity";
 
 export { daemonHeldPath } from "./hygiene-daemon-held";
+import { dropDaemonHold } from "./hygiene-daemon-held";
 
 export type AdmitBody = {
   thread: string;
@@ -53,6 +54,9 @@ export type AdmitRefusal = { outcome: "admission_refused"; reason: "malformed" |
 const SHA256 = /^[0-9a-f]{64}$/;
 const IMAGE_KEEP_MS = 7 * 86_400_000;
 const IMAGE_MAX_BYTES = 20 * 1024 * 1024;
+/** The store's bound (M3 r2): a new image past it is refused before it is written. */
+const IMAGE_STORE = { count: 2_000, bytes: 2 * 1024 * 1024 * 1024 };
+let storeLimits = IMAGE_STORE;
 const TEXT_MAX = 200_000;
 
 export const imageDir = () => join(dirname(statePath()), "admit-images");
@@ -70,21 +74,30 @@ function mediaType(bytes: Uint8Array): string | null {
   return null;
 }
 
-/** For tests: the store bound (M3 r2 red seam; no bound yet). */
-export function setImageStoreLimitsForTests(_limits: { count: number; bytes: number } | null): void {}
+/** For tests: the store bound; null restores the default. */
+export function setImageStoreLimitsForTests(limits: { count: number; bytes: number } | null): void {
+  storeLimits = limits ?? IMAGE_STORE;
+}
 
-/** Drops stored images past 7 days. Never throws. */
-function pruneImages(now = Date.now()): void {
+/** Drops stored images past 7 days; the survivors' count and bytes. Never throws. */
+function pruneImages(now = Date.now()): { count: number; bytes: number } {
+  const kept = { count: 0, bytes: 0 };
   try {
     for (const name of readdirSync(imageDir())) {
       const path = join(imageDir(), name);
-      if (now - statSync(path).mtimeMs >= IMAGE_KEEP_MS) unlinkSync(path);
+      const stat = statSync(path);
+      if (now - stat.mtimeMs >= IMAGE_KEEP_MS) unlinkSync(path);
+      else {
+        kept.count++;
+        kept.bytes += stat.size;
+      }
     }
   } catch {}
+  return kept;
 }
 
 /** Stores one image under its sha256 (§3.1); idempotent, and a resend restarts its 7 days. */
-export function admitImage(sha: string, bytes: Uint8Array): { ok: true } | AdmitRefusal {
+export function admitImage(sha: string, bytes: Uint8Array): { ok: true } | { full: true } | AdmitRefusal {
   if (!SHA256.test(sha)) return { outcome: "admission_refused", reason: "malformed" };
   if (bytes.length > IMAGE_MAX_BYTES) return { outcome: "admission_refused", reason: "too_large" };
   if (sha256(bytes) !== sha) return { outcome: "admission_refused", reason: "sha_mismatch" };
@@ -95,9 +108,13 @@ export function admitImage(sha: string, bytes: Uint8Array): { ok: true } | Admit
     const now = new Date();
     utimesSync(path, now, now);
   } else {
+    // Expired images first, then the bound, before anything is written.
+    const kept = pruneImages();
+    if (kept.count + 1 > storeLimits.count || kept.bytes + bytes.length > storeLimits.bytes) return { full: true };
     const temporary = `${path}.${process.pid}.tmp`;
     writeFileSync(temporary, bytes, { mode: 0o600 });
     renameSync(temporary, path);
+    return { ok: true };
   }
   pruneImages();
   return { ok: true };
@@ -141,6 +158,18 @@ class HopRefused extends Error {
     super(`authority refused: ${refusal.reason}`);
   }
 }
+/**
+ * The authority answered a status the daemon classifies itself (design A-4: 401/403/404/405
+ * capability lost, 408 ambiguous, 429 retry); the follower answers the same status and body.
+ */
+export class HopStatus extends Error {
+  constructor(readonly hop: HopReply) {
+    super(`authority answered ${hop.status}`);
+  }
+  response(): Response {
+    return new Response(this.hop.body, { status: this.hop.status, headers: { "content-type": this.hop.contentType, ...(this.hop.retryAfter ? { "retry-after": this.hop.retryAfter } : {}) } });
+  }
+}
 const REFUSALS = new Set(["malformed", "image_missing", "not_image", "too_large", "sha_mismatch"]);
 const MACHINE = /^[A-Za-z0-9._-]{1,64}$/;
 
@@ -160,6 +189,7 @@ async function followAdmit(remote: string, body: AdmitBody): Promise<AdmitAnswer
   if (hop.status === 200) return typeof answer?.outcome === "string" ? (answer as AdmitAnswer) : { outcome: "authority_unknown" };
   if (answer?.outcome === "admission_refused" && REFUSALS.has(answer.reason)) throw new HopRefused({ outcome: "admission_refused", reason: answer.reason });
   if (hop.status === 500) throw new AdmitAmbiguous("authority: admission outcome unknown");
+  if (hop.status >= 400 && hop.status < 500) throw new HopStatus(hop);
   throw new Error(`authority answered ${hop.status}`);
 }
 
@@ -171,6 +201,8 @@ export async function admitRequest(raw: unknown, opts: { hopped?: boolean; machi
   const body = admitBody(raw);
   if (!body) return { outcome: "admission_refused", reason: "malformed" };
   const remote = remoteGate();
+  // Expiry without an upload (M3 r2): every admission on the authority prunes; at most 2000 entries, human rate.
+  if (!remote) pruneImages();
   const images: Array<{ part: number; sha256: string; url: string }> = [];
   // A follower stores no images: the authority reads its own store (A1-A2 need only the shas).
   if (remote) for (const image of body.human.images) images.push({ ...image, url: "" });
@@ -205,6 +237,9 @@ export async function admitRequest(raw: unknown, opts: { hopped?: boolean; machi
     if (error instanceof HopRefused) return error.refusal;
     throw error;
   }
+  // §9.2: the message was admitted and answered without a hold, so its release hint ends (M3 r2).
+  if ((answer.outcome === "decision" && !answer.held) || answer.outcome === "superseded")
+    dropDaemonHold(statePath(), body.thread, `cm:${body.dispatch}`);
   if (answer.outcome !== "decision" || answer.action !== "forward" || opts.hopped) return answer;
   // §11: plate is this machine's own, rendered after the decision (which may hop), never hopped.
   const plate = await renderAdmitPlate({
@@ -299,6 +334,7 @@ export async function handleAdmitRoute(request: Request, url: URL, peer?: string
     }
     try {
       const stored = admitImage(image[1], bytes);
+      if ("full" in stored) return reply({ error: "Image store full" }, 503);
       return "ok" in stored ? reply(stored) : reply(stored, refusalStatus(stored));
     } catch (error) {
       console.error("native: admit image failed:", (error as Error).message);
@@ -316,6 +352,7 @@ export async function handleAdmitRoute(request: Request, url: URL, peer?: string
       return answer.outcome === "admission_refused" ? reply(answer, refusalStatus(answer)) : reply(answer);
     } catch (error) {
       // §6.2: a throw inside the decision's save is ambiguous (500); anything else is untyped too.
+      if (error instanceof HopStatus) return error.response();
       console.error("native: admit failed:", (error as Error).message);
       const ambiguous = error instanceof AdmitAmbiguous;
       return reply({ error: ambiguous ? "Admission outcome unknown" : "Admission failed" }, ambiguous ? 500 : 503);
