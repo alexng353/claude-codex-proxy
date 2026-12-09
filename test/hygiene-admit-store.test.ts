@@ -7,7 +7,7 @@
  */
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleRequest } from "../src/app";
@@ -165,4 +165,44 @@ test("an expired image another copy already pruned is skipped, and expiry still 
 test("control: writes nothing into the image folder but images (the store lock lives beside it)", () => {
   expect(store("l0")).toEqual({ ok: true });
   expect(readdirSync(imageDir())).toEqual([shaOf("l0")]);
+});
+
+// M4 Part A r2 (Noether M1): a copy never waits for the store lock on its serving thread (design-r5 P-19).
+test("while a peer holds the store, an upload here is refused at once (503 unavailable), not after a blocking wait", async () => {
+  const limits = { count: 100, bytes: 1 << 20 };
+  setImageStoreLimitsForTests(limits);
+  const peer = peerImage("w1", limits, 1_500);
+  await peer.scanned();
+  const started = performance.now();
+  const answer = await upload("w2");
+  const blocked = performance.now() - started;
+  expect(answer).toEqual({ status: 503, body: { error: "Image store unavailable" } });
+  // The peer holds the lock ~1.5 s: a sync wait would block this thread for most of that.
+  expect(blocked).toBeLessThan(500);
+  expect(await peer.done()).toEqual({ ok: true });
+  // Positive control: once the peer let go, the same upload is stored.
+  expect(await upload("w2")).toEqual({ status: 200, body: { ok: true } });
+});
+
+// M4 Part A r2 (Noether M2): a resend never acknowledges an unreadable store, nor renews it.
+test("a resend of a stored image on an unreadable store is 503 and its 7 days are not renewed", async () => {
+  expect(store("r0")).toEqual({ ok: true });
+  const path = join(imageDir(), shaOf("r0"));
+  const old = new Date(Date.now() - 86_400_000);
+  utimesSync(path, old, old);
+  symlinkSync("loop", join(imageDir(), "loop"));
+  expect(await upload("r0")).toEqual({ status: 503, body: { error: "Image store unavailable" } });
+  expect(await upload("r1")).toEqual({ status: 503, body: { error: "Image store unavailable" } });
+  expect(Math.abs(statSync(path).mtimeMs - old.getTime())).toBeLessThan(1_000);
+});
+
+test("control: a resend on a healthy, full store is 200 and renews its 7 days", async () => {
+  setImageStoreLimitsForTests({ count: 1, bytes: 1 << 20 });
+  expect(store("h0")).toEqual({ ok: true });
+  const path = join(imageDir(), shaOf("h0"));
+  const old = new Date(Date.now() - 86_400_000);
+  utimesSync(path, old, old);
+  expect(await upload("h0")).toEqual({ status: 200, body: { ok: true } });
+  expect(statSync(path).mtimeMs).toBeGreaterThan(old.getTime() + 3_600_000);
+  expect(await upload("h1")).toEqual({ status: 503, body: { error: "Image store full" } });
 });
