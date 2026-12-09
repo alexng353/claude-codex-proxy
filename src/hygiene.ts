@@ -189,7 +189,21 @@ export type Debt = {
  * the note lists. It is renamed with the note, so the note and "these are released" reach
  * disk together; a covered message is never noted or woken again.
  */
-export type HiddenNote = { thread: string; key: string; debtId: string; text: string; covers?: string[] };
+export type HiddenNote = {
+  thread: string;
+  key: string;
+  debtId: string;
+  text: string;
+  covers?: string[];
+  /** dhg3 §10: the admission (evalId) that reserved it; absent on Codex's legacy notes. */
+  owner?: string;
+  /** When `owner` reserved it; an unconfirmed owner gives it up after 24 h. */
+  ownedAt?: string;
+  /** Admissions that rendered it; a plain generation move is not a render. */
+  renders?: number;
+  /** The daemon saw it delivered, or the render cap ended it. Never rendered again. */
+  delivered?: true;
+};
 
 export type GateState = {
   asks?: ItemAsk[];

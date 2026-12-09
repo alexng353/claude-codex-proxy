@@ -131,6 +131,7 @@ import {
   type SlotMove,
   type Debt,
   type GateState,
+  type HiddenNote,
   type ImageRecord,
   type JournalPart,
   type JournalRow,
@@ -2421,8 +2422,66 @@ const journalRow = (state: GateState, evalId: string): JournalRow | undefined =>
   Object.hasOwn(state.commands ?? {}, evalId) ? state.commands![evalId] : undefined;
 const evalIdOf = (t: AdmitTurn) => `${t.thread}/${t.dispatch}/${t.generation}`;
 const messageKey = (t: AdmitTurn) => `cm:${t.dispatch}`;
+/** §10: an owner that never confirmed (Uncertain) gives its notes up after this long. */
+const NOTE_HOLD_MS = 24 * 3_600_000;
+/** §10: a note rendered this many times is ended (delivered) instead of handed on. */
+const NOTE_RENDERS = 3;
+/** §10: only the owning admission sees a note, and never once delivered. */
 const notesFor = (state: GateState, t: AdmitTurn) =>
-  state.notes.filter((n) => n.thread === t.thread && n.key === messageKey(t)).map((n) => ({ debtId: n.debtId, text: n.text }));
+  state.notes
+    .filter((n) => n.thread === t.thread && n.owner === evalIdOf(t) && !n.delivered)
+    .map((n) => ({ debtId: n.debtId, text: n.text }));
+
+/**
+ * §10, inside the decision's save: reserves this thread's notes for `t`. A note this message's
+ * decision just wrote is stamped; the previous generation's notes move here (not a render); a
+ * forwarded admission takes over a note whose owner `t` reconciles (Send again) or that went
+ * unconfirmed for 24 h, and the fourth render ends it instead. Ownerless notes on other keys
+ * are Codex's legacy notes and stay untouched.
+ */
+function ownNotes(state: GateState, t: AdmitTurn, forward: boolean, now: number): void {
+  const evalId = evalIdOf(t);
+  const stamp = new Date(now).toISOString();
+  for (const note of state.notes) {
+    if (note.thread !== t.thread || note.delivered || note.owner === evalId) continue;
+    if (note.owner === undefined) {
+      if (!forward || note.key !== messageKey(t)) continue;
+      Object.assign(note, { owner: evalId, ownedAt: stamp, renders: 1 });
+      continue;
+    }
+    if (t.previous !== undefined && note.owner === t.previous) {
+      Object.assign(note, { owner: evalId, ownedAt: stamp });
+      continue;
+    }
+    if (!forward) continue;
+    const owned = Date.parse(note.ownedAt ?? "");
+    const lapsed = t.reconcile.includes(note.owner) || !Number.isFinite(owned) || now - owned >= NOTE_HOLD_MS;
+    if (!lapsed) continue;
+    if ((note.renders ?? 1) >= NOTE_RENDERS) {
+      note.delivered = true;
+      continue;
+    }
+    Object.assign(note, { owner: evalId, ownedAt: stamp, renders: (note.renders ?? 1) + 1, key: messageKey(t) });
+  }
+}
+
+/**
+ * `POST /native/v1/admit/notes/release` and `/admit/delivered` (§10): the daemon's outbox ends an
+ * owner's reservation. Release deletes its undelivered notes (the message never reached the
+ * model); delivered marks them. Another evalId, a late generation or a legacy note counts 0.
+ */
+export async function admitNotes(op: "release" | "delivered", thread: string, evalId: string): Promise<{ ok: true; notes: number }> {
+  return serialized(async () => {
+    const state = structuredClone(loadState());
+    const mine = (n: HiddenNote) => n.thread === thread && n.owner === evalId && !n.delivered;
+    const count = state.notes.filter(mine).length;
+    if (!count) return { ok: true as const, notes: 0 };
+    if (op === "release") state.notes = state.notes.filter((n) => !mine(n));
+    else for (const n of state.notes) if (mine(n)) n.delivered = true;
+    saveState(state);
+    return { ok: true as const, notes: count };
+  });
+}
 const uncheckedParts = (t: AdmitTurn): AdmitPart[] =>
   t.images.map((i) => ({ part: i.part, sha256: i.sha256, kind: "unchecked", credit: { result: "none" } }));
 
@@ -2498,6 +2557,7 @@ function respondRow(
     firstAt: prior?.firstAt ?? new Date(now).toISOString(),
   };
   voidAll(state, t.reconcile, evalId, machine, now);
+  ownNotes(state, t, false, now);
   pruneJournal(state, now);
   ctx.saving = true;
   saveState(state);
@@ -2672,6 +2732,7 @@ async function admitHuman(
         firstAt: prior?.firstAt ?? new Date(now).toISOString(),
       };
       voidAll(state, t.reconcile, evalId, machine, now);
+      ownNotes(state, t, what.what === "through", now);
       pruneJournal(state, now);
     },
   };

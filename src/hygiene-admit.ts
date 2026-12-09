@@ -5,6 +5,7 @@
  *
  * - `PUT  /native/v1/admit/image/<sha256>`: one image, idempotent, kept 7 days.
  * - `POST /native/v1/admit`: the decision (A1-A8, hygiene-gate.ts `admitDecision`).
+ * - `POST /native/v1/admit/notes/release|delivered`: the outbox ends a note owner (§10).
  * - `POST /native/v1/admit/permit|permit/commit|permit/abort|probe`: the permit (M2).
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
@@ -13,6 +14,7 @@ import { createHash } from "node:crypto";
 import {
   AdmitAmbiguous,
   admitDecision,
+  admitNotes,
   permitClose,
   permitProbe,
   permitRequest,
@@ -170,6 +172,11 @@ function permitBody(body: any): PermitBody | null {
 }
 
 const PERMIT_PATHS = ["/native/v1/admit/permit", "/native/v1/admit/permit/commit", "/native/v1/admit/permit/abort", "/native/v1/admit/probe"];
+const NOTES_PATHS: Record<string, "release" | "delivered"> = {
+  "/native/v1/admit/notes/release": "release",
+  "/native/v1/admit/delivered": "delivered",
+};
+const shortText = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 1024;
 const IMAGE_PATH = /^\/native\/v1\/admit\/image\/([0-9a-f]{64})$/;
 const refusalStatus = (r: AdmitRefusal) => (r.reason === "malformed" ? 400 : r.reason === "too_large" ? 413 : 422);
 
@@ -209,6 +216,19 @@ export async function handleAdmitRoute(request: Request, url: URL, peer?: string
       console.error("native: admit failed:", (error as Error).message);
       const ambiguous = error instanceof AdmitAmbiguous;
       return reply({ error: ambiguous ? "Admission outcome unknown" : "Admission failed" }, ambiguous ? 500 : 503);
+    }
+  }
+  const notesOp = Object.hasOwn(NOTES_PATHS, path) ? NOTES_PATHS[path] : undefined;
+  if (notesOp) {
+    if (!shortText(body?.thread) || !shortText(body?.evalId)) return reply({ error: "Invalid notes request" }, 400);
+    // The notes live with the gate authority; the follower hop comes with M3 step 7.
+    if (remoteGate()) return reply({ error: "Not the gate authority" }, 409);
+    try {
+      return reply(await admitNotes(notesOp, body.thread, body.evalId));
+    } catch (error) {
+      // Release and delivered are idempotent: the daemon's outbox retries a 503.
+      console.error(`native: admit ${notesOp} failed:`, (error as Error).message);
+      return reply({ error: "Gate state unavailable" }, 503);
     }
   }
   if (!PERMIT_PATHS.includes(path)) return reply({ error: "Not found" }, 404);
