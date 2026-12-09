@@ -36,7 +36,12 @@ let logSpy: ReturnType<typeof spyOn>;
 
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), "native-nudge-"));
-  saved = Object.fromEntries(["CLAUDE_BIN", "CLAUDE_CONFIG_DIR", "PROXY_STATE_DIR"].map((key) => [key, process.env[key]]));
+  saved = Object.fromEntries(
+    ["CLAUDE_BIN", "CLAUDE_CONFIG_DIR", "PROXY_STATE_DIR", "PROXY_NATIVE_CONVERT"].map((key) => [key, process.env[key]]),
+  );
+  // These cases pin the nudge path, which the kill switch restores unchanged; with
+  // conversion on, their well-formed refused calls convert (native-tool-convert.test.ts).
+  process.env.PROXY_NATIVE_CONVERT = "0";
   await mkdir(join(root, "base"));
   await mkdir(join(root, "state"));
   process.env.CLAUDE_CONFIG_DIR = join(root, "base");
