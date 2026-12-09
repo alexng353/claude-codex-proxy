@@ -728,6 +728,53 @@ export function wakeCommand(wake: { id: string; thread: string; machine?: string
   ];
 }
 
+/** A release hint for one chat's daemon holds (dhg3 §9.2): no text, no id. */
+export type HintSender = (hint: { thread: string; machine: string }) => Promise<void>;
+
+/**
+ * The command that hints one chat: `today-daemon gate-release <thread>`, on the chat's machine
+ * (local, or that machine's daemon over ssh), like `wakeCommand`. It only schedules the daemon's
+ * own re-admission; it releases nothing. Null when an argument fails validation.
+ */
+export function hintCommand(hint: { thread: string; machine?: string }, here = localMachine()): string[] | null {
+  if (!THREAD_ID.test(hint.thread)) return null;
+  if (hint.machine && !MACHINE_NAME.test(hint.machine)) return null;
+  const machine = remoteMachine(hint.machine, here);
+  if (!machine)
+    return [
+      process.env.TODAY_DAEMON_BIN ?? join(homedir(), ".local/bin/today-daemon"),
+      "gate-release", "--socket", `/run/user/${process.getuid!()}/today/daemon.sock`, "--", hint.thread,
+    ];
+  return [
+    "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", machine,
+    `exec env -u CODEX_THREAD_ID "$HOME/.local/bin/today-daemon" gate-release --socket "/run/user/$(id -u)/today/daemon.sock" -- ${hint.thread}`,
+  ];
+}
+
+/**
+ * Sends one hint. A lost hint costs only time: the daemon's 5-minute backstop probe finds the
+ * open gate itself (§9.2). So a failure is logged, never retried here.
+ */
+export const todayHint: HintSender = async (hint) => {
+  // No test may ever message a real daemon.
+  if (process.env.NODE_ENV === "test" || process.env.HYGIENE_GATE_WAKE === "off") return;
+  const argv = hintCommand(hint);
+  if (!argv) {
+    console.error(`hygiene-gate: refused to hint an invalid chat or machine (${hint.thread.slice(0, 8)})`);
+    return;
+  }
+  const { CODEX_THREAD_ID: _thread, ...env } = process.env;
+  for (const key of STRIPPED_ENV) delete env[key];
+  const child = Bun.spawn(argv, { env, stdin: "ignore", stdout: "ignore", stderr: "pipe" });
+  const timer = setTimeout(() => child.kill("SIGKILL"), hint.machine && remoteMachine(hint.machine) ? 20_000 : 10_000);
+  try {
+    const [code, error] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+    if (code !== 0) console.error(`hygiene-gate: release hint for ${hint.thread.slice(0, 8)} failed (exit ${code}): ${error.trim().slice(0, 200)}`);
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
 /** Exit 3 (id already used differently) and an unknown thread are final; anything else is retried. */
 export const todayWake: WakeSender = async (wake) => {
   // No test may ever message a real chat.

@@ -23,7 +23,7 @@ export type SavePolicy = { kind: "result"; value: unknown } | { kind: "swallow";
  * A deferred effect. `done` runs at DONE, after the run's state is on disk; `failed` runs at
  * FAILED instead (absent: dropped). Each is contained: a throw is logged and the next runs.
  */
-export type RunEffect = { kind: "release" | "kick"; done: () => void; failed?: () => void };
+export type RunEffect = { kind: "release" | "kick" | "hint"; done: () => void; failed?: () => void };
 
 export type RunStore = {
   run: number;

@@ -197,13 +197,15 @@ import {
   releaseHeld,
   setFenceResolver,
   settleFences,
+  todayHint,
   todayWake,
   wakesIdle,
   whileChecking,
+  type HintSender,
   type NoticeEvent,
   type WakeSender,
 } from "./hygiene-wake";
-import { holdDaemon } from "./hygiene-daemon-held";
+import { holdDaemon, readDaemonHeld } from "./hygiene-daemon-held";
 import { relaySender, startPhoneWake, wakeFilePath, type PhoneWakeSender } from "./phone-wake";
 import { ensurePhrase, isBareBypass, isBypassAttempt, matchesPhrase, randomWords, retire } from "./bypass-phrase";
 import { stateDir } from "./sessions";
@@ -227,6 +229,8 @@ export type GateDeps = {
   baseUrl: string;
   /** Starts a turn in a chat whose messages the gate held (hygiene-wake.ts). */
   wake: WakeSender;
+  /** Tells the Today daemon that owns a chat's daemon holds to re-admit them (dhg3 §9.2). */
+  hint: HintSender;
   /** Longest a human turn waits for a fresh Uplifting read before deciding (gym-sync.ts). */
   gymRefreshMs: number;
   /** Three fresh BYPASS words for a new lock (bypass-phrase.ts). */
@@ -245,6 +249,7 @@ const defaults: GateDeps = {
   archiveRejected,
   baseUrl: `http://127.0.0.1:${process.env.PORT ?? 3456}`,
   wake: todayWake,
+  hint: todayHint,
   gymRefreshMs: 5_000,
   bypassWords: () => randomWords(),
 };
@@ -254,6 +259,7 @@ let deps: GateDeps = { ...defaults };
 export function setGateDeps(overrides: Partial<GateDeps>): void {
   deps = { ...defaults, ...overrides };
   unqueued = [];
+  hinted.clear();
 }
 
 // ---- Files ----
@@ -1141,6 +1147,9 @@ export async function flushWakes(): Promise<void> {
       await serialized(async () => { queueBedtimeRequests(structuredClone(loadState())); });
     if (loadState().settingsLock?.notices?.some(n => !n.queuedAt))
       await serialized(async () => { queueLockNotices(structuredClone(loadState())); });
+    // A flush with the gate open hints daemon holds too (H-1); coalesced, so cheap.
+    const state = loadState();
+    if (!withZones(state.zones, () => armed(state, deps.now()))) hintDaemonHolds();
   }
   try {
     queueNotices(deps.now());
@@ -1187,6 +1196,9 @@ function release(state: GateState, now: number, reason: string, current?: string
   if (JSON.stringify(state.asks) !== before) saveState(state);
   if (armed(state, now)) return null;
   const run = currentRun();
+  // The gate is open: hint the chats with daemon holds, once their decision is on disk.
+  if (run) run.effects.push({ kind: "hint", done: hintDaemonHolds, failed: hintDaemonHolds });
+  else hintDaemonHolds();
   if (!run) {
     const released = releaseHeld(statePath(), now, reason, current, askReceipts(state));
     if (released?.woke) kickWakes();
@@ -1207,6 +1219,43 @@ function release(state: GateState, now: number, reason: string, current?: string
 
 const askReceipts = (state: GateState) =>
   new Map((state.asks ?? []).filter(a => a.state === "ruled" && a.receipt).map(a => [`${a.origin.thread}/${a.fallbackKey}`, a.receipt!]));
+
+/** A chat's hint again after this long, even with the same holds: its first may have been lost. */
+const HINT_REPEAT_MS = 5 * 60_000;
+/** Per `thread@machine`: the hold keys last hinted, and when. */
+const hinted = new Map<string, { keys: string; at: number }>();
+
+/**
+ * The gate is open (or a run that found it open failed: a stray hint is harmless, §9.2): hint
+ * each chat with daemon holds (§9.1, H-1), coalesced per chat. A chat is hinted again when its
+ * set of holds changed or after HINT_REPEAT_MS. Hints only schedule the daemon's re-admission,
+ * which releases nothing unless the gate admits it; so this never throws and never waits.
+ */
+function hintDaemonHolds(): void {
+  let held;
+  try {
+    held = readDaemonHeld(statePath());
+  } catch (error) {
+    console.error("hygiene-gate: could not read the daemon holds for a release hint:", (error as Error).message);
+    return;
+  }
+  const chats = new Map<string, { thread: string; machine: string; keys: string[] }>();
+  for (const h of held) {
+    const id = `${h.thread}@${h.machine}`;
+    const chat = chats.get(id) ?? { thread: h.thread, machine: h.machine, keys: [] };
+    chat.keys.push(h.key);
+    chats.set(id, chat);
+  }
+  for (const id of hinted.keys()) if (!chats.has(id)) hinted.delete(id);
+  const now = deps.now();
+  for (const [id, chat] of chats) {
+    const keys = chat.keys.sort().join("\n");
+    const last = hinted.get(id);
+    if (last && last.keys === keys && now - last.at < HINT_REPEAT_MS && now >= last.at) continue;
+    hinted.set(id, { keys, at: now });
+    void deps.hint({ thread: chat.thread, machine: chat.machine }).catch((error) => console.error("hygiene-gate: release hint failed:", (error as Error).message));
+  }
+}
 
 /**
  * A failed run's release (dhg3 C3, MF1, MF2): what the committed state justifies, judged at
