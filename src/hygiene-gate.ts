@@ -132,8 +132,12 @@ import {
   type Debt,
   type GateState,
   type ImageRecord,
+  type JournalPart,
+  type JournalRow,
   type ProofKind,
   type ZoneChange,
+  dthreadText,
+  pruneJournal,
 } from "./hygiene";
 import {
   archivePhoto,
@@ -185,6 +189,7 @@ import {
   heldNoteText,
   holdMessage,
   linkAskFallback,
+  localMachine,
   planRelease,
   queueAskWake,
   photoChecking,
@@ -197,6 +202,7 @@ import {
   type NoticeEvent,
   type WakeSender,
 } from "./hygiene-wake";
+import { holdDaemon } from "./hygiene-daemon-held";
 import { relaySender, startPhoneWake, wakeFilePath, type PhoneWakeSender } from "./phone-wake";
 import { ensurePhrase, isBareBypass, isBypassAttempt, matchesPhrase, randomWords, retire } from "./bypass-phrase";
 import { stateDir } from "./sessions";
@@ -2124,9 +2130,8 @@ function checkingReply(
   state: GateState,
   origin: GateOrigin,
 ): GateDecision | null {
-  if (turn.images.length || (askIntakeEnabled(deps.now()) && parseAsk(newestAskText(request, turn.newest))) || isBypassAttempt(turn.own) || isDelayText(turn.own) || parseMoveText(turn.own)) return null;
+  if (!checkingPredicate(turn, () => newestAskText(request, turn.newest), state)) return null;
   const now = deps.now();
-  if (!armed(state, now) || !photoChecking(statePath())) return null;
   const key = messageKeys(request.input as ResponseInputItem[]).get(turn.newest) ?? "";
   holdMessage(statePath(), {
     thread: request.prompt_cache_key ?? "",
@@ -2143,6 +2148,21 @@ function checkingReply(
     release(loadState(), deps.now(), "photo accepted");
   }).catch((error) => console.error("hygiene-gate: held-message recheck failed:", (error as Error).message));
   return { action: "respond", text: CHECKING_TEXT };
+}
+
+/**
+ * L6/A6 (design-r5 §3.2): the checking reply's test, extracted unchanged. A turn with its own
+ * photo, ASK, BYPASS, DELAY or MOVE waits for the lock; anything else is answered at once while
+ * the gate is armed and a photo is being checked. `askText` is read only when ASK intake is on.
+ */
+function checkingPredicate(
+  turn: Extract<ReturnType<typeof classifyTurn>, { type: "human" }>,
+  askText: () => string,
+  state: GateState,
+): boolean {
+  if (turn.images.length || (askIntakeEnabled(deps.now()) && parseAsk(askText())) || isBypassAttempt(turn.own) || isDelayText(turn.own) || parseMoveText(turn.own)) return false;
+  const now = deps.now();
+  return armed(state, now) && photoChecking(statePath());
 }
 
 /**
@@ -2167,6 +2187,7 @@ async function decideHumanTurn(
     askTextFor: (item) => newestAskText(request, item),
     holdAskBatch: (state, now) => holdAskBatch(request, turn.newest, origin, state, now),
     hold: (held) => holdMessage(statePath(), { thread, machine: origin.machine, ...held }),
+    linkAsk: (key, askId) => linkAskFallback(statePath(), thread, key, askId),
   }, origin);
   return "through" in outcome ? forward(reapply(request, outcome.through)) : outcome;
 }
@@ -2182,6 +2203,18 @@ export type HumanIO = {
   holdAskBatch: (state: GateState, now: number) => void;
   /** Holds a message for the release: the held store (legacy) or a daemon hold (admit, §9.1). */
   hold: (held: { key: string; at: string; text: string; attachments: number }) => void;
+  /** Links an admitted ASK to its durable fallback (legacy: the held store's entry). */
+  linkAsk: (key: string, askId: string) => void;
+  /** The turn's send time for the photo checks (admit: `sentAtMs`); legacy passes none. */
+  sentAt?: number;
+  /** Each image's check outcome, as it is checked (admit: parts and credit, §7). */
+  image?: (image: { item: number; part: number }, outcome: ImageOutcome) => void;
+  /**
+   * Called just before each decision's `saveState`, on the state being saved, with what the
+   * decision is (admit: the journal row in the same save, §16). When set, the lock and
+   * let-through paths always save, so the row is never left out. Legacy leaves it unset.
+   */
+  record?: (state: GateState, decided: { what: "command" | "locked" | "through"; answer?: string }) => void;
 };
 
 /**
@@ -2198,6 +2231,10 @@ async function decideHuman(
   const thread = io.thread;
   let dirty = false;
   let gymOpened = false;
+  const save = (decided: Parameters<NonNullable<HumanIO["record"]>>[1]) => {
+    io.record?.(state, decided);
+    saveState(state);
+  };
   // A move whose day ended unkept is charged first, so this turn carries its note.
   if (chargeBrokenMoves(state, now).length) dirty = true;
 
@@ -2214,14 +2251,14 @@ async function decideHuman(
   };
   if (!turn.images.length && (isBareBypass(turn.own) || (locked && isBypassAttempt(turn.own)))) {
     const text = bypassReply(state, now, turn.own);
-    saveState(state);
+    save({ what: "command", answer: text });
     holdBatched();
     release(state, now, "BYPASS");
     return { action: "respond", text };
   }
   if (isDelayText(turn.own) && !turn.images.length) {
     const text = delayReply(state, now);
-    saveState(state);
+    save({ what: "command", answer: text });
     holdBatched();
     release(state, now, "DELAY");
     return { action: "respond", text };
@@ -2231,7 +2268,7 @@ async function decideHuman(
   // gate never swallows "later 5pm" meant for the chat. A named item (MOVE teeth 08:00) always is.
   if (move && (move.items !== null || move.gym || locked)) {
     const text = moveReply(state, now, move, `chat:${thread || "unknown"}`);
-    saveState(state);
+    save({ what: "command", answer: text });
     holdBatched();
     release(state, now, "MOVE");
     return { action: "respond", text };
@@ -2244,7 +2281,8 @@ async function decideHuman(
     const before = state.images.length;
     const attachmentsBefore = state.contextualImages?.length ?? 0;
     const captioned = !!io.askTextFor(image.item);
-    const outcome = await checkImageRecorded(state, image.url, { thread, key: io.keyFor(image.item) ?? "" }, now, undefined, undefined, captioned);
+    const outcome = await checkImageRecorded(state, image.url, { thread, key: io.keyFor(image.item) ?? "" }, now, undefined, io.sentAt, captioned);
+    io.image?.(image, outcome);
     if ((state.contextualImages?.length ?? 0) !== attachmentsBefore) dirty = true;
     if (outcome.line) lines.push(outcome.line);
     if (!outcome.record || !isWithheld(outcome.record)) attachments++;
@@ -2267,12 +2305,13 @@ async function decideHuman(
       else {
         const result = admitAsk(state, askCommand, { thread, ...(origin.machine ? { machine: origin.machine } : {}) }, io.keyFor(turn.newest) ?? "", now);
         answer = result.text;
-        if (result.ask) linkAskFallback(statePath(), thread, io.keyFor(turn.newest) ?? "", result.ask.id);
+        if (result.ask) io.linkAsk(io.keyFor(turn.newest) ?? "", result.ask.id);
       }
-      saveState(state);
+      const text = [...lines, answer].join("\n");
+      save({ what: "command", answer: text });
       for (const ask of state.asks ?? []) if (askPending(ask)) queueAskWake(statePath(), ask, ASK_OWNER);
       release(state, now, "item ask");
-      return { action: "respond", text: [...lines, answer].join("\n") };
+      return { action: "respond", text };
       });
     } catch {
       return refusal;
@@ -2280,14 +2319,15 @@ async function decideHuman(
   }
   if (due.length && !bypassActive(state, now)) {
     const { words, changed } = lockPhrase(state, due, now);
-    if (dirty || changed) saveState(state);
+    const text = lockedText(due, lines, words, now) + (askIntakeEnabled(now) ? "\nAsk Bubble about one item: " + due.map(item => `ASK ${item.slot} excuse: <reason>`).join("\n") : "");
+    if (dirty || changed || io.record) save({ what: "locked", answer: text });
     io.hold({
       key: io.keyFor(turn.newest) ?? "",
       at: new Date(now).toISOString(),
       text: turn.text,
       attachments,
     });
-    return { action: "respond", text: lockedText(due, lines, words, now) + (askIntakeEnabled(now) ? "\nAsk Bubble about one item: " + due.map(item => `ASK ${item.slot} excuse: <reason>`).join("\n") : "") };
+    return { action: "respond", text };
   }
   // The gate is open: this lock's phrase is spent, and the next lock gets new words.
   if (!due.length && retire(state.bypass)) dirty = true;
@@ -2326,8 +2366,337 @@ async function decideHuman(
       dirty = true;
     }
   }
-  if (dirty) saveState(state);
+  if (dirty || io.record) save({ what: "through" });
   return { through: state };
+}
+
+// ---- Admit (dhg3 design-r5 §3.2 A1-A8, §3.4, §6.3, §7, §16) ----
+
+export type AdmitOrigin = { client: string; kind: string; releasedBy?: { enrolled: boolean; verifiedPhone: boolean } };
+/** An admit request with its images already resolved to data URLs (hygiene-admit.ts). */
+export type AdmitTurn = {
+  thread: string;
+  engineThread: string;
+  dispatch: string;
+  generation: number;
+  epoch: number;
+  origin: AdmitOrigin;
+  text: string;
+  images: Array<{ part: number; sha256: string; url: string }>;
+  sentAtMs?: number;
+  reconcile: string[];
+  previous?: string;
+  /** The admitting daemon's machine (the follower names it on the hop); default this one. */
+  machine?: string;
+};
+export type AdmitPart = { part: number; sha256: string; kind: JournalPart["kind"]; marker?: string; credit: { result: string; line?: string } };
+export type AdmitDecisionAnswer = {
+  outcome: "decision";
+  action: "forward" | "respond";
+  restricted?: true;
+  held: boolean;
+  text?: string;
+  gate: GateView;
+  parts: AdmitPart[];
+  notes: Array<{ debtId: string; text: string }>;
+  reconciled?: true;
+};
+export type AdmitAnswer =
+  | AdmitDecisionAnswer
+  | { outcome: "not_human" }
+  | { outcome: "state_outage" }
+  | { outcome: "superseded" }
+  | { outcome: "authority_unreachable" }
+  | { outcome: "authority_unknown" };
+
+/** A throw inside the decision's save: its effect may have committed, so the route answers 500 (§6.2 A8). */
+export class AdmitAmbiguous extends Error {}
+
+/** D10: a gate command from released input that no enrolled installation or verified phone released. */
+export const RELEASE_REFUSAL = "Send that from your window or phone.";
+/** §6.4's command shape, parity-tested against the daemon's regex (A-10). */
+export const COMMAND_SHAPE = /^\s*(bypass|delay|later|move|ask)\b/i;
+const commandOf = (text: string) => text.trim().toLowerCase().replace(/\s+/g, " ");
+const journalRow = (state: GateState, evalId: string): JournalRow | undefined =>
+  Object.hasOwn(state.commands ?? {}, evalId) ? state.commands![evalId] : undefined;
+const evalIdOf = (t: AdmitTurn) => `${t.thread}/${t.dispatch}/${t.generation}`;
+const messageKey = (t: AdmitTurn) => `cm:${t.dispatch}`;
+const notesFor = (state: GateState, t: AdmitTurn) =>
+  state.notes.filter((n) => n.thread === t.thread && n.key === messageKey(t)).map((n) => ({ debtId: n.debtId, text: n.text }));
+const uncheckedParts = (t: AdmitTurn): AdmitPart[] =>
+  t.images.map((i) => ({ part: i.part, sha256: i.sha256, kind: "unchecked", credit: { result: "none" } }));
+
+/**
+ * §6.3: marks every listed evalId `void` in this save, even one never seen, so a delayed first
+ * arrival gets `superseded` and no permit carries it.
+ */
+function voidAll(state: GateState, ids: string[], self: string, machine: string, now: number): void {
+  for (const id of ids) {
+    if (id === self) continue;
+    state.commands ??= {};
+    const row = journalRow(state, id);
+    if (row) {
+      row.void = true;
+      continue;
+    }
+    const [generation, dispatch, ...thread] = id.split("/").reverse();
+    state.commands[id] = {
+      thread: thread.reverse().join("/"),
+      dispatch: dispatch ?? "",
+      generation: Number(generation) || 0,
+      machine,
+      kind: "void",
+      action: "respond",
+      parts: [],
+      firstAt: new Date(now).toISOString(),
+      void: true,
+    };
+  }
+}
+
+/** A committed row's own answer, for a retry of the same evalId (§16, A-11; credit §7, I-5). */
+function answerFromRow(row: JournalRow, state: GateState, t: AdmitTurn, now: number): AdmitDecisionAnswer {
+  return {
+    outcome: "decision",
+    action: row.action,
+    ...(row.restricted ? { restricted: true as const } : {}),
+    held: false,
+    ...(row.answer !== undefined ? { text: row.answer } : {}),
+    gate: gateView(state, now),
+    parts: row.parts.map((p) => ({ ...p, credit: p.credit ?? { result: "none" } })),
+    notes: row.action === "forward" ? notesFor(state, t) : [],
+  };
+}
+
+type AdmitContext = { saving: boolean };
+
+/** A respond decided without `decideHuman` (A1, a reconciled command, D10), journalled in one save. */
+function respondRow(
+  ctx: AdmitContext,
+  t: AdmitTurn,
+  machine: string,
+  reply: { text: string; restricted?: true; command?: string; reconciled?: true },
+): AdmitAnswer {
+  const now = deps.now();
+  const evalId = evalIdOf(t);
+  const state = structuredClone(loadState());
+  const prior = journalRow(state, evalId);
+  if (prior?.void) return { outcome: "superseded" };
+  const parts = uncheckedParts(t);
+  state.commands ??= {};
+  state.commands[evalId] = {
+    thread: t.thread,
+    dispatch: t.dispatch,
+    generation: t.generation,
+    machine,
+    kind: t.origin.kind,
+    action: "respond",
+    answer: reply.text,
+    ...(reply.restricted ? { restricted: true as const } : {}),
+    ...(reply.command ? { command: reply.command } : {}),
+    parts,
+    firstAt: prior?.firstAt ?? new Date(now).toISOString(),
+  };
+  voidAll(state, t.reconcile, evalId, machine, now);
+  pruneJournal(state, now);
+  ctx.saving = true;
+  saveState(state);
+  return {
+    outcome: "decision",
+    action: "respond",
+    ...(reply.restricted ? { restricted: true as const } : {}),
+    held: false,
+    text: reply.text,
+    gate: gateView(state, now),
+    parts,
+    notes: [],
+    ...(reply.reconciled ? { reconciled: true as const } : {}),
+  };
+}
+
+/**
+ * Runs `work` behind the gate's lock and classifies a failure (§6.2 A8): a throw before the
+ * decision's save is `state_outage` (definite, no effect); a throw inside it or after it is
+ * ambiguous (`AdmitAmbiguous`, the route answers 500). Never fail-open.
+ */
+async function admitLocked(work: (ctx: AdmitContext) => Promise<AdmitAnswer>): Promise<AdmitAnswer> {
+  const ctx: AdmitContext = { saving: false };
+  try {
+    return await serialized(() => work(ctx));
+  } catch (error) {
+    if (ctx.saving) throw new AdmitAmbiguous((error as Error).message);
+    console.error("hygiene-gate: admit state outage:", (error as Error).message);
+    return { outcome: "state_outage" };
+  }
+}
+
+/**
+ * `POST /native/v1/admit` on this proxy (design-r5 §3.2): A1-A8 in the legacy route's order,
+ * with typed results and no fail-open. `follow` is the A3 hop, used when this proxy follows
+ * another machine's gate.
+ */
+export async function admitDecision(t: AdmitTurn, follow?: () => Promise<AdmitAnswer>): Promise<AdmitAnswer> {
+  const machine = t.machine ?? localMachine();
+  // A1: the ask fence, on a minimal request naming the agy engine thread.
+  const minimal = {
+    prompt_cache_key: t.engineThread,
+    input: [{ type: "message", role: "user", content: [{ type: "input_text", text: t.text }] }],
+  } as unknown as ResponsesRequest;
+  const fence = await fenceAskRequest(minimal);
+  if (fence) return admitLocked(async (ctx) => respondRow(ctx, t, machine, { text: fence, restricted: true }));
+  // A2: the kill switch forwards every part as sent, and writes no row (Q2).
+  if (gateDisabled())
+    return {
+      outcome: "decision",
+      action: "forward",
+      held: false,
+      gate: DISABLED_VIEW(deps.now()),
+      parts: t.images.map((i) => ({ part: i.part, sha256: i.sha256, kind: "original", credit: { result: "none" } })),
+      notes: [],
+    };
+  // A3: a follower ran A1-A2 against its own index and switch; the authority runs A1-A8.
+  if (remoteGate()) {
+    if (!follow) throw new Error("admit: this proxy follows another gate and has no hop");
+    return follow();
+  }
+  // A4: daemon text is never classified (A-1). Only a dthread candidate can be "not human".
+  let text = t.text;
+  if (t.origin.kind === "dthread") {
+    const typed = dthreadText({ type: "message", role: "user", content: [{ type: "input_text", text }] } as ResponseInputItem);
+    if (typed === null) return { outcome: "not_human" };
+    text = typed;
+  }
+  const turn = {
+    type: "human" as const,
+    newest: 0,
+    text,
+    own: text,
+    images: t.images.map((image, index) => ({ item: index + 1, part: image.part, url: image.url })),
+  };
+  try {
+    const state = loadState();
+    // A5: as L5, bounded to the gym refresh's wait.
+    if (!photoChecking(statePath())) await refreshIfDeciding(gymHost, state.gym, 60_000, deps.gymRefreshMs);
+    // A6: the L6 predicate; the hold is the daemon's (§9.1), never `holdMessage`, and no row.
+    const now = deps.now();
+    const current = loadState();
+    if (checkingPredicate(turn, () => text, current)) {
+      holdDaemon(statePath(), { thread: t.thread, machine, key: messageKey(t), since: new Date(now).toISOString() });
+      return { outcome: "decision", action: "respond", held: true, text: CHECKING_TEXT, gate: gateView(current, now), parts: [], notes: [] };
+    }
+  } catch (error) {
+    console.error("hygiene-gate: admit state outage:", (error as Error).message);
+    return { outcome: "state_outage" };
+  }
+  // A7: the decision behind the gate's lock, its journal row in the same save.
+  return admitLocked((ctx) => admitHuman(ctx, t, machine, turn));
+}
+
+async function admitHuman(
+  ctx: AdmitContext,
+  t: AdmitTurn,
+  machine: string,
+  turn: Extract<ReturnType<typeof classifyTurn>, { type: "human" }>,
+): Promise<AdmitAnswer> {
+  const now = deps.now();
+  const evalId = evalIdOf(t);
+  const before = loadState();
+  const prior = journalRow(before, evalId);
+  if (prior?.void) return { outcome: "superseded" };
+  // A committed evalId answers from its row: one effect (§16). A hold is re-decided.
+  if (prior && !prior.held) return answerFromRow(prior, before, t, now);
+  const command = turn.images.length ? undefined : commandOf(turn.own);
+  if (command) {
+    // §6.3: a committed ancestor's command, sent again, gets its stored answer and no second effect.
+    const ancestor = t.reconcile.map((id) => journalRow(before, id)).find((row) => row?.command === command && row.answer !== undefined);
+    if (ancestor) return respondRow(ctx, t, machine, { text: ancestor.answer!, command, reconciled: true });
+  }
+  const trusted = t.origin.kind !== "released" || t.origin.releasedBy?.enrolled === true || t.origin.releasedBy?.verifiedPhone === true;
+  if (!trusted && !turn.images.length) {
+    const own = turn.own;
+    if (COMMAND_SHAPE.test(own) || isBypassAttempt(own) || isDelayText(own) || parseMoveText(own) || parseAsk(own))
+      return respondRow(ctx, t, machine, { text: RELEASE_REFUSAL });
+  }
+
+  const outcomes = new Map<number, ImageOutcome>();
+  let decided: { what: "command" | "locked" | "through"; answer?: string } | undefined;
+  let parts: AdmitPart[] | undefined;
+  // §7: a part's first evaluation, from any generation of this dispatch (a retry or a re-admission).
+  const firstCredit = (image: { part: number; sha256: string }) => {
+    for (const row of Object.values(before.commands ?? {})) {
+      if (row.thread !== t.thread || row.dispatch !== t.dispatch || row.void) continue;
+      const credit = row.parts.find((p) => p.part === image.part && p.sha256 === image.sha256)?.credit;
+      if (credit?.line) return credit;
+    }
+    return undefined;
+  };
+  const partsOn = (state: GateState): AdmitPart[] =>
+    t.images.map((image, index) => {
+      const outcome = outcomes.get(index + 1);
+      const record = outcome?.record;
+      const withheld = !!record && isWithheld(record);
+      const kind: AdmitPart["kind"] = withheld ? "withheld" : outcome?.retry || !outcome ? "unchecked" : "original";
+      // §7: the first evaluation's result and line; a replayed photo comes back without its line.
+      const earlier = firstCredit(image);
+      const fresh = { result: outcome?.retry ? "retry" : record?.verdict ?? "none", ...(outcome?.line ? { line: outcome.line } : {}) };
+      const credit = !fresh.line && earlier?.line ? earlier : fresh;
+      return { part: image.part, sha256: image.sha256, kind, ...(withheld ? { marker: imageMarker(record!, state) } : {}), credit };
+    });
+  const io: HumanIO = {
+    thread: t.thread,
+    keyFor: (item) => (item === 0 ? messageKey(t) : t.images[item - 1] ? `${messageKey(t)}/${t.images[item - 1].part}` : undefined),
+    askTextFor: () => turn.own,
+    // No batch on agy: one admission is one message.
+    holdAskBatch: () => {},
+    hold: (held) => holdDaemon(statePath(), { thread: t.thread, machine, key: held.key, since: held.at }),
+    // The daemon keeps the message durably; there is no legacy fallback to link.
+    linkAsk: () => {},
+    sentAt: sendTime(t.sentAtMs, now),
+    image: (image, outcome) => outcomes.set(image.item, outcome),
+    record: (state, what) => {
+      ctx.saving = true;
+      decided = what;
+      parts = partsOn(state);
+      state.commands ??= {};
+      state.commands[evalId] = {
+        thread: t.thread,
+        dispatch: t.dispatch,
+        generation: t.generation,
+        machine,
+        kind: t.origin.kind,
+        action: what.what === "through" ? "forward" : "respond",
+        ...(what.answer !== undefined ? { answer: what.answer } : {}),
+        ...(what.what === "locked" ? { held: true as const } : {}),
+        ...(what.what === "command" && command ? { command } : {}),
+        parts: parts.map(({ credit, ...part }) => ({ ...part, credit })),
+        firstAt: prior?.firstAt ?? new Date(now).toISOString(),
+      };
+      voidAll(state, t.reconcile, evalId, machine, now);
+      pruneJournal(state, now);
+    },
+  };
+  const outcome = await decideHuman(turn, io, { machine });
+  if ("through" in outcome)
+    return {
+      outcome: "decision",
+      action: "forward",
+      held: false,
+      gate: gateView(outcome.through, now),
+      parts: parts ?? partsOn(outcome.through),
+      notes: notesFor(outcome.through, t),
+    };
+  if (outcome.action === "forward") throw new Error("admit: decideHuman forwarded a request");
+  const after = loadState();
+  return {
+    outcome: "decision",
+    action: "respond",
+    ...(outcome.restrictedAsk ? { restricted: true as const } : {}),
+    held: decided?.what === "locked",
+    text: outcome.text,
+    gate: gateView(after, now),
+    parts: parts ?? partsOn(after),
+    notes: [],
+  };
 }
 
 // ---- Status and ruling ----

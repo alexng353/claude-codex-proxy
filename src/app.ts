@@ -2,6 +2,7 @@ import { fenceAskRequest } from "./hygiene-gate";
 import { ASK_HEADER } from "./hygiene-ask";
 import { executeReservedAsk } from "./hygiene-ask-executor";
 import { handleNativeRoute } from "./native-route";
+import { handleAdmitRoute } from "./hygiene-admit";
 import { handlePredictionRoute } from "./prediction-route";
 import { accountStatus, usageHeaders } from "./accounts";
 import { withAgentInstructions } from "./agent-identity";
@@ -146,6 +147,9 @@ export async function handleRequest(request: Request, peer?: string): Promise<Re
   const hygieneApi = await handleHygieneApi(request, url);
   if (hygieneApi) return hygieneApi;
   if (forwarded) return error(`Only ${API_PREFIX} is reachable from outside this machine`, 403);
+  // dhg3 §1.1: before handleNativeRoute, which answers 404 without PROXY_NATIVE_ENGINE.
+  const admit = await handleAdmitRoute(request, url, peer);
+  if (admit) return admit;
   if (url.pathname.startsWith("/native/v1/")) return handleNativeRoute(request, url, peer);
   // Pins also accept their private token and validate the local HTTP envelope.
   const pins = await handlePinsRoute(request, url, peer);

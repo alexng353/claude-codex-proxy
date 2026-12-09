@@ -313,8 +313,17 @@ export function emptyState(startsAt: string): GateState {
 
 // ---- The admit journal (dhg3 design-r5 §16) ----
 
-/** One part of an admitted message as the decision answered it (§3.4). */
-export type JournalPart = { part: number; sha256: string; kind: "original" | "withheld" | "unchecked"; marker?: string };
+/**
+ * One part of an admitted message as the decision answered it (§3.4). `credit` is the first
+ * evaluation's result and line (§7): a replayed photo gets no line, so a retry reads it here.
+ */
+export type JournalPart = {
+  part: number;
+  sha256: string;
+  kind: "original" | "withheld" | "unchecked";
+  marker?: string;
+  credit?: { result: string; line?: string };
+};
 
 /** One admission's outcome, in the same save as the decision (§16). */
 export type JournalRow = {
@@ -328,6 +337,12 @@ export type JournalRow = {
   action: "forward" | "respond";
   /** What a `respond` answered (the held or restricted text). */
   answer?: string;
+  /** A respond that held the message: re-decided on retry (§16), never answered from the row. */
+  held?: true;
+  /** An ask-fence refusal (§3.2 A1); a replacement inherits it (§6.3). */
+  restricted?: true;
+  /** The gate command this row committed, normalized: a replacement that parses the same gets `answer` (§6.3). */
+  command?: string;
   parts: JournalPart[];
   /** The first admission of this evalId; retention runs from here. */
   firstAt: string;

@@ -1,0 +1,229 @@
+/**
+ * dhg3 M3: the admit routes (design-r5 §1.1, §3.1-3.4). Dispatched in app.ts before
+ * `handleNativeRoute`, which answers 404 without PROXY_NATIVE_ENGINE; they keep its loopback
+ * and bearer checks. Nothing calls them before M7.
+ *
+ * - `PUT  /native/v1/admit/image/<sha256>`: one image, idempotent, kept 7 days.
+ * - `POST /native/v1/admit`: the decision (A1-A8, hygiene-gate.ts `admitDecision`).
+ * - `POST /native/v1/admit/permit|permit/commit|permit/abort|probe`: the permit (M2).
+ */
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { createHash } from "node:crypto";
+import {
+  AdmitAmbiguous,
+  admitDecision,
+  permitClose,
+  permitProbe,
+  permitRequest,
+  statePath,
+  type AdmitAnswer,
+  type AdmitOrigin,
+  type PermitBody,
+} from "./hygiene-gate";
+import { remoteGate } from "./hygiene-remote";
+import { nativeAuthorized } from "./native-route";
+import { refuseNonlocal } from "./pins";
+
+export { daemonHeldPath } from "./hygiene-daemon-held";
+
+export type AdmitBody = {
+  thread: string;
+  engineThread: string;
+  dispatch: string;
+  generation: number;
+  epoch: number;
+  origin: AdmitOrigin;
+  human: { text: string; images: Array<{ part: number; sha256: string }> };
+  sentAtMs?: number;
+  reconcile: string[];
+  previous?: string;
+};
+export type AdmitRefusal = { outcome: "admission_refused"; reason: "malformed" | "image_missing" | "not_image" | "too_large" | "sha_mismatch" };
+
+const SHA256 = /^[0-9a-f]{64}$/;
+const IMAGE_KEEP_MS = 7 * 86_400_000;
+const IMAGE_MAX_BYTES = 20 * 1024 * 1024;
+const TEXT_MAX = 200_000;
+
+export const imageDir = () => join(dirname(statePath()), "admit-images");
+const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+
+/** The image's media type from its first bytes; null for anything that isn't a photo we check. */
+function mediaType(bytes: Uint8Array): string | null {
+  const b = (i: number) => bytes[i];
+  const ascii = (from: number, to: number) => Buffer.from(bytes.subarray(from, to)).toString("latin1");
+  if (b(0) === 0xff && b(1) === 0xd8 && b(2) === 0xff) return "image/jpeg";
+  if (b(0) === 0x89 && ascii(1, 4) === "PNG") return "image/png";
+  if (ascii(0, 3) === "GIF") return "image/gif";
+  if (ascii(0, 4) === "RIFF" && ascii(8, 12) === "WEBP") return "image/webp";
+  if (/^ftyp(heic|heix|mif1|msf1)$/.test(ascii(4, 12))) return "image/heic";
+  return null;
+}
+
+/** Drops stored images past 7 days. Never throws. */
+function pruneImages(now = Date.now()): void {
+  try {
+    for (const name of readdirSync(imageDir())) {
+      const path = join(imageDir(), name);
+      if (now - statSync(path).mtimeMs >= IMAGE_KEEP_MS) unlinkSync(path);
+    }
+  } catch {}
+}
+
+/** Stores one image under its sha256 (§3.1); idempotent, and a resend restarts its 7 days. */
+export function admitImage(sha: string, bytes: Uint8Array): { ok: true } | AdmitRefusal {
+  if (!SHA256.test(sha)) return { outcome: "admission_refused", reason: "malformed" };
+  if (bytes.length > IMAGE_MAX_BYTES) return { outcome: "admission_refused", reason: "too_large" };
+  if (sha256(bytes) !== sha) return { outcome: "admission_refused", reason: "sha_mismatch" };
+  if (!mediaType(bytes)) return { outcome: "admission_refused", reason: "not_image" };
+  mkdirSync(imageDir(), { recursive: true, mode: 0o700 });
+  const path = join(imageDir(), sha);
+  if (existsSync(path)) {
+    const now = new Date();
+    utimesSync(path, now, now);
+  } else {
+    const temporary = `${path}.${process.pid}.tmp`;
+    writeFileSync(temporary, bytes, { mode: 0o600 });
+    renameSync(temporary, path);
+  }
+  pruneImages();
+  return { ok: true };
+}
+
+const str = (v: unknown, max = 256): v is string => typeof v === "string" && v.length > 0 && v.length <= max;
+const int = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;
+
+/** An admit body, checked; null when malformed. `/` is refused in a dispatch: it splits evalIds. */
+function admitBody(raw: any): AdmitBody | null {
+  if (!raw || typeof raw !== "object") return null;
+  if (!str(raw.thread) || !str(raw.engineThread) || !str(raw.dispatch) || raw.dispatch.includes("/")) return null;
+  if (!int(raw.generation) || typeof raw.epoch !== "number" || !Number.isFinite(raw.epoch)) return null;
+  const o = raw.origin;
+  if (!o || !str(o.client) || !str(o.kind, 64)) return null;
+  const rb = o.releasedBy;
+  if (rb !== undefined && (typeof rb?.enrolled !== "boolean" || typeof rb?.verifiedPhone !== "boolean")) return null;
+  const h = raw.human;
+  if (!h || typeof h.text !== "string" || h.text.length > TEXT_MAX || !Array.isArray(h.images) || h.images.length > 16) return null;
+  if (!h.images.every((i: any) => int(i?.part) && typeof i?.sha256 === "string" && SHA256.test(i.sha256))) return null;
+  if (!Array.isArray(raw.reconcile) || raw.reconcile.length > 64 || !raw.reconcile.every((id: unknown) => str(id, 1024))) return null;
+  if (raw.previous !== undefined && !str(raw.previous, 1024)) return null;
+  if (raw.sentAtMs !== undefined && (typeof raw.sentAtMs !== "number" || !Number.isFinite(raw.sentAtMs))) return null;
+  return {
+    thread: raw.thread,
+    engineThread: raw.engineThread,
+    dispatch: raw.dispatch,
+    generation: raw.generation,
+    epoch: raw.epoch,
+    origin: { client: o.client, kind: o.kind, ...(rb ? { releasedBy: { enrolled: rb.enrolled, verifiedPhone: rb.verifiedPhone } } : {}) },
+    human: { text: h.text, images: h.images.map((i: any) => ({ part: i.part, sha256: i.sha256 })) },
+    reconcile: raw.reconcile,
+    ...(raw.previous !== undefined ? { previous: raw.previous } : {}),
+    ...(raw.sentAtMs !== undefined ? { sentAtMs: raw.sentAtMs } : {}),
+  };
+}
+
+/** `POST /native/v1/admit`: the typed answer (§3.4). Throws `AdmitAmbiguous` for a 500. */
+export async function admitRequest(raw: unknown): Promise<AdmitAnswer | AdmitRefusal> {
+  const body = admitBody(raw);
+  if (!body) return { outcome: "admission_refused", reason: "malformed" };
+  const images: Array<{ part: number; sha256: string; url: string }> = [];
+  for (const image of body.human.images) {
+    const path = join(imageDir(), image.sha256);
+    if (!existsSync(path)) return { outcome: "admission_refused", reason: "image_missing" };
+    const bytes = readFileSync(path);
+    const type = mediaType(bytes);
+    if (!type) return { outcome: "admission_refused", reason: "not_image" };
+    images.push({ ...image, url: `data:${type};base64,${bytes.toString("base64")}` });
+  }
+  return admitDecision({
+    thread: body.thread,
+    engineThread: body.engineThread,
+    dispatch: body.dispatch,
+    generation: body.generation,
+    epoch: body.epoch,
+    origin: body.origin,
+    text: body.human.text,
+    images,
+    reconcile: body.reconcile,
+    ...(body.previous !== undefined ? { previous: body.previous } : {}),
+    ...(body.sentAtMs !== undefined ? { sentAtMs: body.sentAtMs } : {}),
+  });
+}
+
+/** A permit request's body, checked; null when malformed (dhg3 §4.2). */
+function permitBody(body: any): PermitBody | null {
+  if (!body || (body.kind !== "release" && body.kind !== "lookup")) return null;
+  if (body.thread !== undefined && (typeof body.thread !== "string" || !body.thread || body.thread.length > 256)) return null;
+  const members = body.members ?? [];
+  const shas = body.shas ?? [];
+  if (!Array.isArray(members) || members.length > 64 || !Array.isArray(shas) || shas.length > 64) return null;
+  if (!members.every((m: any) => typeof m?.evalId === "string" && m.evalId.length > 0 && m.evalId.length <= 1024)) return null;
+  if (!shas.every((s: unknown) => typeof s === "string" && SHA256.test(s))) return null;
+  return {
+    kind: body.kind,
+    ...(body.thread ? { thread: body.thread } : {}),
+    ...(typeof body.epoch === "number" ? { epoch: body.epoch } : {}),
+    members: members.map((m: any) => ({ evalId: m.evalId, outageForward: m.outageForward === true })),
+    shas,
+  };
+}
+
+const PERMIT_PATHS = ["/native/v1/admit/permit", "/native/v1/admit/permit/commit", "/native/v1/admit/permit/abort", "/native/v1/admit/probe"];
+const IMAGE_PATH = /^\/native\/v1\/admit\/image\/([0-9a-f]{64})$/;
+const refusalStatus = (r: AdmitRefusal) => (r.reason === "malformed" ? 400 : r.reason === "too_large" ? 413 : 422);
+
+/** Every `/native/v1/admit*` route, or null for any other path. */
+export async function handleAdmitRoute(request: Request, url: URL, peer?: string): Promise<Response | null> {
+  const path = url.pathname;
+  if (path !== "/native/v1/admit" && !path.startsWith("/native/v1/admit/")) return null;
+  const reply = (body: unknown, status = 200) => Response.json(body, { status });
+  const image = IMAGE_PATH.exec(path);
+  // The image route carries raw bytes, so refuseNonlocal's JSON content-type rule is skipped
+  // there (checked as a read); its peer, Origin and Host checks are the same.
+  const checked = image && request.method === "PUT" ? new Request(request.url, { method: "GET", headers: request.headers }) : request;
+  const refusal = refuseNonlocal(checked, url, peer, "Admit");
+  if (refusal) return refusal;
+  if (!nativeAuthorized(request)) return reply({ error: "Native engine daemon authentication required" }, 401);
+  if (image) {
+    if (request.method !== "PUT") return reply({ error: "Method not allowed" }, 405);
+    const type = (request.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+    if (type !== "application/octet-stream") return reply({ error: "content-type must be application/octet-stream" }, 415);
+    const bytes = new Uint8Array(await request.arrayBuffer());
+    try {
+      const stored = admitImage(image[1], bytes);
+      return "ok" in stored ? reply(stored) : reply(stored, refusalStatus(stored));
+    } catch (error) {
+      console.error("native: admit image failed:", (error as Error).message);
+      return reply({ error: "Image store unavailable" }, 503);
+    }
+  }
+  if (request.method !== "POST") return reply({ error: "Method not allowed" }, 405);
+  const body = await request.json().catch(() => null);
+  if (path === "/native/v1/admit") {
+    try {
+      const answer = await admitRequest(body);
+      return answer.outcome === "admission_refused" ? reply(answer, refusalStatus(answer)) : reply(answer);
+    } catch (error) {
+      // §6.2: a throw inside the decision's save is ambiguous (500); anything else is untyped too.
+      console.error("native: admit failed:", (error as Error).message);
+      const ambiguous = error instanceof AdmitAmbiguous;
+      return reply({ error: ambiguous ? "Admission outcome unknown" : "Admission failed" }, ambiguous ? 500 : 503);
+    }
+  }
+  if (!PERMIT_PATHS.includes(path)) return reply({ error: "Not found" }, 404);
+  // Q3: a follower hops to the authority; the typed hop comes with M3 step 7.
+  if (remoteGate()) return reply({ error: "Not the gate authority" }, 409);
+  try {
+    if (path === "/native/v1/admit/probe") return reply(await permitProbe());
+    if (path === "/native/v1/admit/permit") {
+      const parsed = permitBody(body);
+      return parsed ? reply(await permitRequest(parsed)) : reply({ error: "Invalid permit request" }, 400);
+    }
+    if (typeof body?.permit !== "string" || !body.permit || body.permit.length > 256) return reply({ error: "Invalid permit id" }, 400);
+    return reply(await permitClose(body.permit));
+  } catch (error) {
+    console.error("native: permit route failed:", (error as Error).message);
+    return reply({ error: "Gate state unavailable" }, 503);
+  }
+}
