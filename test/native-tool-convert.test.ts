@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resetAccountState } from "../src/accounts";
 import { closeIdleWorkers, runClaude } from "../src/claude";
+import { serializeItem } from "../src/request";
 import { responseObject } from "../src/responses";
 import type { ResponseInputItem, ResponsesRequest } from "../src/types";
 
@@ -40,17 +41,24 @@ type InQuery =
   | "none" // no result at all
   | "refused-other-id" // a refusal whose tool_use_id names another call
   | "ok-with-refusal-text" // is_error false, text that looks like a refusal
-  | "refused-other-name"; // is_error, a refusal naming another tool
+  | "refused-other-name" // is_error, a refusal naming another tool
+  | "refused-blocks"; // is_error, the refusal as a text-block array with no tag around it
 type Native = { name: string; input?: unknown; result?: InQuery };
 type Step = {
   native?: Native[];
   // How the natives arrive: each in its own message with its result right after
   // (default), all in one assistant event, or one event each sharing a message id;
   // the last two send every result after every use.
-  batch?: "one-event" | "same-id" | "two-messages" | "same-id-result-between";
+  batch?: "one-event" | "same-id" | "two-messages" | "same-id-result-between" | "same-id-foreign-result-between";
   reverseResults?: boolean;
+  // Assistant events without a message id.
+  noIds?: boolean;
+  // Prose the model writes outside StructuredOutput, after the natives.
+  prose?: string;
+  // Answer as plain-text JSON in the result instead of a StructuredOutput call.
+  fallback?: boolean;
   text: string;
-  tool_calls?: Array<{ name: string; arguments: string }>;
+  tool_calls?: Array<{ name: string; arguments: string; native?: boolean }>;
 };
 
 const TOOLS: ResponsesRequest["tools"] = [
@@ -99,9 +107,15 @@ const TOOLS: ResponsesRequest["tools"] = [
           properties: {
             id: { type: "string" },
             target: { oneOf: [{ type: "object", properties: { pid: { type: "integer" } } }, { type: "object" }] },
+            argv: { type: "array" },
           },
           required: ["id", "target"],
         },
+      },
+      {
+        type: "function",
+        name: "needs_ctor",
+        parameters: { type: "object", properties: { constructor: { type: "string" } }, required: ["constructor"] },
       },
     ],
   },
@@ -161,6 +175,7 @@ function resultFor(native, id) {
     case "refused-other-id": return { type: "tool_result", tool_use_id: "toolu_other", is_error: true, content: refusal(native.name) };
     case "ok-with-refusal-text": return { type: "tool_result", tool_use_id: id, is_error: false, content: refusal(native.name) };
     case "refused-other-name": return { type: "tool_result", tool_use_id: id, is_error: true, content: refusal("SomeOtherTool") };
+    case "refused-blocks": return { type: "tool_result", tool_use_id: id, is_error: true, content: [{ type: "text", text: "${NO_SUCH_TOOL}: " + native.name }] };
     default: return undefined;
   }
 }
@@ -169,7 +184,8 @@ for await (const line of createInterface({ input: process.stdin })) {
   const content = JSON.parse(line).message.content;
   appendFileSync(${JSON.stringify(inbox)}, JSON.stringify(content.map((block) => block.text ?? "").join("")) + "\\n");
   const step = steps[Math.min(count++, steps.length - 1)];
-  const say = (role, blocks, id) => console.log(JSON.stringify({ type: role, message: { id, role, content: blocks } }));
+  const say = (role, blocks, id) =>
+    console.log(JSON.stringify({ type: role, message: { ...(step.noIds ? {} : { id }), role, content: blocks } }));
   const natives = step.native ?? [];
   const ids = natives.map((_, index) => "toolu_" + count + "_" + index);
   const use = (native, index) => ({ type: "tool_use", id: ids[index], name: native.name, input: native.input ?? {} });
@@ -192,6 +208,12 @@ for await (const line of createInterface({ input: process.stdin })) {
       const result = resultFor(native, ids[index]);
       if (result) say("user", [result]);
     });
+  } else if (step.batch === "same-id-foreign-result-between") {
+    natives.forEach((native, index) => {
+      say("assistant", [use(native, index)], "msg_" + count);
+      if (index === 0) say("user", [{ type: "tool_result", tool_use_id: "toolu_unknown", content: "ok" }]);
+    });
+    results();
   } else {
     natives.forEach((native, index) => {
       say("assistant", [use(native, index)], "msg_" + count + "_" + index);
@@ -200,6 +222,11 @@ for await (const line of createInterface({ input: process.stdin })) {
     });
   }
   const output = { text: step.text, tool_calls: step.tool_calls ?? [] };
+  if (step.prose) say("assistant", [{ type: "text", text: step.prose }], "msg_prose_" + count);
+  if (step.fallback) {
+    console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: JSON.stringify(output) }));
+    continue;
+  }
   say("assistant", [{ type: "tool_use", id: "toolu_so_" + count, name: "StructuredOutput", input: output }], "msg_so_" + count);
   console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false, structured_output: output }));
 }
@@ -244,11 +271,11 @@ const fixed = (...toolCalls: Array<{ name: string; arguments: string }>): Step =
 
 test("a refused native exec_command becomes one Codex tool_call with no nudge round", async () => {
   const { output, messages } = await play([
-    { native: [{ name: "exec_command", input: { cmd: `echo ${ARGS_SENTINEL}` } }], text: "Running it." },
+    { native: [{ name: "exec_command", input: { cmd: `echo ${ARGS_SENTINEL}` } }], text: "" },
     { text: "a nudge was sent" },
   ]);
   expect(calls(output)).toEqual([{ name: "exec_command", arguments: JSON.stringify({ cmd: `echo ${ARGS_SENTINEL}` }) }]);
-  expect(output.text).toBe("Running it.");
+  expect(output.text).toBe("");
   expect(messages).toHaveLength(1);
   expect(nudgeLines()).toEqual([]);
 });
@@ -671,21 +698,280 @@ test("the kill switch keeps d452958's two failure messages word for word", async
 });
 
 test("the hit log line carries tool, threadId, action and reason only, never arguments or text", async () => {
-  const { req } = await play([
-    { native: [{ name: "exec_command", input: { cmd: `echo ${ARGS_SENTINEL}` } }], text: `${MODEL_SENTINEL} running` },
-  ]);
+  const { req } = await play([{ native: [{ name: "exec_command", input: { cmd: `echo ${ARGS_SENTINEL}` } }], text: "" }]);
   expect(hitLines()).toEqual([{ tool: "exec_command", threadId: req.prompt_cache_key, action: "converted", reason: "refused-in-query" }]);
-  const raw = logs.filter((line) => line.includes("nativeToolHit")).join("\n");
+  let raw = logs.filter((line) => line.includes("nativeToolHit")).join("\n");
+  for (const leak of [ARGS_SENTINEL, MODEL_SENTINEL, NO_SUCH_TOOL, "echo"]) expect(raw).not.toContain(leak);
+  // The nudged path, with text, carries no text either.
+  await play([
+    { native: [{ name: "exec_command", input: { cmd: `echo ${ARGS_SENTINEL}` } }], text: `${MODEL_SENTINEL} running` },
+    fixed(),
+  ]);
+  expect(reasons()).toEqual(["exec_command:nudged:has-text"]);
+  raw = logs.filter((line) => line.includes("nativeToolHit")).join("\n");
   for (const leak of [ARGS_SENTINEL, MODEL_SENTINEL, NO_SUCH_TOOL, "echo"]) expect(raw).not.toContain(leak);
 });
 
-// Measurement (q proxy-native-tool-convert, condition 6): the model's text is not
-// rewritten, so a reply that calls the tool unavailable reaches Codex beside the call.
-test("measure: text that says the tool is unavailable goes out unchanged beside the converted call", async () => {
+// Bubble's H4 rule (03:22 PCT Dec 9): any final text nudges. Before it, a reply that
+// called the tool unavailable reached Codex beside the converted call (r1 measure).
+test("text that says the tool is unavailable now gets the nudge, not a converted call", async () => {
   const said = "The exec_command tool is unavailable here, so I could not run it.";
-  const { output, req } = await play([{ native: [{ name: "exec_command", input: { cmd: "ls" } }], text: said }]);
-  const items = outputItems(req, output) as Array<{ type: string; name?: string; content?: Array<{ text?: string }> }>;
-  expect(items.map((item) => item.type)).toEqual(["message", "function_call"]);
-  expect(items[0]!.content?.[0]?.text).toBe(said);
-  expect(items[1]!.name).toBe("exec_command");
+  const { output, messages } = await play([
+    { native: [{ name: "exec_command", input: { cmd: "ls" } }], text: said },
+    fixed({ name: "exec_command", arguments: '{"cmd":"ls"}' }),
+  ]);
+  expect(messages).toHaveLength(2);
+  expect(messages[1]).toBe(nudge("exec_command"));
+  expect(output.text).toBe("fixed");
+  expect(calls(output)).toEqual([{ name: "exec_command", arguments: '{"cmd":"ls"}' }]);
+  expect(reasons()).toEqual(["exec_command:nudged:has-text"]);
+});
+
+// ---- proxy-native-tool-convert-followup ----
+
+test("H4: any final text nudges, whatever the tool; whitespace-only text converts", async () => {
+  for (const [name, input] of [
+    ["exec_command", { cmd: "ls" }],
+    ["apply_patch", { input: PATCH }],
+    ["today.machine_write_file", { path: "/tmp/x", content: "y" }],
+  ] as const) {
+    const { output, messages } = await play([
+      { native: [{ name, input }], text: "Which file should I update? I'll wait." },
+      fixed(),
+    ]);
+    expect(output.toolCalls).toEqual([]);
+    expect(messages).toHaveLength(2);
+    expect(messages[1]).toBe(nudge(name));
+    expect(reasons()).toEqual([`${name}:nudged:has-text`]);
+  }
+  const { output, messages } = await play([{ native: [{ name: "exec_command", input: { cmd: "ls" } }], text: " \n\t " }]);
+  expect(calls(output)).toEqual([{ name: "exec_command", arguments: '{"cmd":"ls"}' }]);
+  expect(messages).toHaveLength(1);
+});
+
+test("H4: prose outside StructuredOutput becomes the answer's text, so it nudges", async () => {
+  const { output, messages } = await play([
+    { native: [{ name: "exec_command", input: { cmd: "ls" } }], prose: "I couldn't run it; which directory?", text: "" },
+    fixed(),
+  ]);
+  expect(output.toolCalls).toEqual([]);
+  expect(messages).toHaveLength(2);
+  expect(reasons()).toEqual(["exec_command:nudged:has-text"]);
+});
+
+test("H4: StructuredOutput with tool_calls and text: answer-has-calls wins, nothing converts", async () => {
+  const { output, messages } = await play([
+    {
+      native: [{ name: "exec_command", input: { cmd: "ls" } }],
+      text: "Patching it.",
+      tool_calls: [{ name: "apply_patch", arguments: PATCH }],
+    },
+    fixed({ name: "apply_patch", arguments: PATCH }),
+  ]);
+  expect(calls(output)).toEqual([{ name: "apply_patch", arguments: PATCH }]);
+  expect(messages).toHaveLength(2);
+  expect(reasons()).toEqual(["exec_command:nudged:answer-has-calls"]);
+});
+
+test("answer-level reasons apply in order: disabled, answer-has-calls, has-text, other-native, not-one-batch, duplicate", async () => {
+  const twoMessagesDuplicate: Native[] = [
+    { name: "exec_command", input: { cmd: "ls" } },
+    { name: "exec_command", input: { cmd: "ls" } },
+  ];
+  const withUnmatched: Native[] = [...twoMessagesDuplicate, { name: "WebFetch", input: {} }];
+  const call = { name: "apply_patch", arguments: PATCH };
+  // Each row satisfies its own reason and every reason after it, so only the order picks it.
+  const rows: Array<[string, Step, string | undefined]> = [
+    ["disabled", { native: withUnmatched, batch: "two-messages", text: "t", tool_calls: [call] }, "0"],
+    ["answer-has-calls", { native: withUnmatched, batch: "two-messages", text: "t", tool_calls: [call] }, undefined],
+    ["has-text", { native: withUnmatched, batch: "two-messages", text: "t" }, undefined],
+    ["other-native", { native: withUnmatched, batch: "two-messages", text: "" }, undefined],
+    ["not-one-batch", { native: twoMessagesDuplicate, batch: "two-messages", text: "" }, undefined],
+    ["duplicate", { native: twoMessagesDuplicate, batch: "one-event", text: "" }, undefined],
+  ];
+  for (const [reason, step, kill] of rows) {
+    if (kill) process.env.PROXY_NATIVE_CONVERT = kill;
+    else delete process.env.PROXY_NATIVE_CONVERT;
+    await play([step, fixed(call)]);
+    expect([reason, [...new Set(hitLines().map((hit) => hit.reason))]]).toEqual([reason, [reason]]);
+  }
+});
+
+test("H1: the duplicate check compares the converted calls, not the raw inputs", async () => {
+  const pairs: Native[][] = [
+    [
+      { name: "write_stdin", input: { session_id: 12, chars: "x" } },
+      { name: "write_stdin", input: { session_id: "12", chars: "x" } },
+    ],
+    [
+      { name: "apply_patch", input: { input: PATCH } },
+      { name: "apply_patch", input: { patch: PATCH } },
+    ],
+    // nested key order
+    [
+      { name: "today.machine_exec", input: { opts: { a: 1, b: [2, { c: 3, d: 4 }] } } },
+      { name: "today.machine_exec", input: { opts: { b: [2, { d: 4, c: 3 }], a: 1 } } },
+    ],
+  ];
+  for (const native of pairs) {
+    const { output, messages } = await play([{ native, batch: "one-event", text: "" }, fixed()]);
+    expect(output.toolCalls).toEqual([]);
+    expect(messages).toHaveLength(2);
+    expect(new Set(reasons())).toEqual(new Set([`${native[0]!.name}:nudged:duplicate`]));
+  }
+});
+
+test("H2: a decoded object or array must keep every number exactly, at any depth", async () => {
+  const bad: Array<Record<string, unknown>> = [
+    { id: "w", target: '{"pid":9007199254740993}' },
+    { id: "w", target: '{"pid":5,"nested":{"n":1.0}}' },
+    { id: "w", target: { pid: 5 }, argv: "[1, 2.50]" },
+    { id: "w", target: { pid: 5 }, argv: "[[1e3]]" },
+  ];
+  for (const input of bad) {
+    const { messages } = await play([{ native: [{ name: "today.wake_on_exit", input }], text: "" }, fixed()]);
+    expect(messages).toHaveLength(2);
+    expect(reasons()).toEqual(["today.wake_on_exit:nudged:invalid-args"]);
+  }
+  const { output } = await play([
+    { native: [{ name: "today.wake_on_exit", input: { id: "w", target: '{"pid":5,"n":{"x":-0.5}}', argv: '[1,"2.50"]' } }], text: "" },
+  ]);
+  expect(calls(output)).toEqual([
+    { name: "today.wake_on_exit", arguments: JSON.stringify({ id: "w", target: { pid: 5, n: { x: -0.5 } }, argv: [1, "2.50"] }) },
+  ]);
+});
+
+test("H2: with no number source text from the runtime, decoding a number fails closed", async () => {
+  const parse = JSON.parse;
+  // An older runtime: the reviver gets no context argument.
+  const spy = spyOn(JSON, "parse").mockImplementation(((text: string, reviver?: (this: unknown, key: string, value: unknown) => unknown) =>
+    reviver ? parse(text, function (this: unknown, key: string, value: unknown) { return reviver.call(this, key, value); }) : parse(text)) as typeof JSON.parse);
+  try {
+    for (const input of [{ id: "w", target: '{"pid":5}' }, { session_id: "12" }]) {
+      const name = "session_id" in input ? "write_stdin" : "today.wake_on_exit";
+      const { messages } = await play([{ native: [{ name, input }], text: "" }, fixed()]);
+      expect(messages).toHaveLength(2);
+      expect(reasons()).toEqual([`${name}:nudged:invalid-args`]);
+    }
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+test("H3: a model-supplied native field never marks a call converted, switch on or off", async () => {
+  for (const kill of [undefined, "0"]) {
+    if (kill) process.env.PROXY_NATIVE_CONVERT = kill;
+    else delete process.env.PROXY_NATIVE_CONVERT;
+    for (const fallback of [false, true]) {
+      closeIdleWorkers();
+      const fake = await fakeClaude([
+        { text: "", fallback, tool_calls: [{ name: "exec_command", arguments: '{"cmd":"ls"}', native: true }] },
+        { text: "done" },
+      ]);
+      const first = request();
+      const output = await runClaude(first);
+      const callId = output.toolCalls[0]!.callId;
+      expect(callId).toMatch(/^call_[0-9a-f]{32}$/);
+      await runClaude({
+        ...first,
+        input: [
+          { role: "user", content: "go" },
+          { type: "function_call", call_id: callId, name: "exec_command", arguments: '{"cmd":"ls"}' },
+          { type: "function_call_output", call_id: callId, output: "OUT" },
+        ],
+      });
+      const messages = await fake.messages();
+      expect(messages).toHaveLength(2);
+      expect(messages[1]).not.toContain("<assistant_tool_call");
+    }
+  }
+});
+
+test("M1: a converted namespaced call is echoed by its namespaced name, from the real response item", async () => {
+  closeIdleWorkers();
+  const tools: ResponsesRequest["tools"] = [
+    { type: "namespace", name: "today", tools: [{ type: "function", name: "create_thread", parameters: { type: "object" } }] },
+    { type: "namespace", name: "other", tools: [{ type: "function", name: "create_thread", parameters: { type: "object" } }] },
+  ];
+  const fake = await fakeClaude([{ native: [{ name: "today.create_thread", input: { title: "w" } }], text: "" }, { text: "done" }]);
+  const first = { ...request(), tools };
+  const output = await runClaude(first);
+  expect(calls(output)).toEqual([{ name: "today.create_thread", arguments: '{"title":"w"}' }]);
+  const item = outputItems(first, output).find((entry) => (entry as { type: string }).type === "function_call") as ResponseInputItem & {
+    call_id: string;
+  };
+  expect(item).toMatchObject({ name: "create_thread", namespace: "today" });
+  await runClaude({
+    ...first,
+    input: [{ role: "user", content: "go" }, item, { type: "function_call_output", call_id: item.call_id, output: "OUT" }],
+  });
+  const messages = await fake.messages();
+  expect(messages).toHaveLength(2);
+  expect(messages[1]).toContain(`<assistant_tool_call name="today.create_thread" call_id=${JSON.stringify(item.call_id)}>`);
+});
+
+test("M2: a custom-tool string that parses as a JSON object, array or string is invalid-args", async () => {
+  for (const input of [
+    { arguments: JSON.stringify({ input: PATCH }) },
+    { input: JSON.stringify(PATCH) },
+    { patch: JSON.stringify([PATCH]) },
+  ]) {
+    const { messages } = await play([{ native: [{ name: "apply_patch", input }], text: "" }, fixed()]);
+    expect(messages).toHaveLength(2);
+    expect(reasons()).toEqual(["apply_patch:nudged:invalid-args"]);
+  }
+});
+
+test("M1 scope: only a converted echo is qualified; every other echo keeps the d452958 form", () => {
+  const echo = (callId: string) =>
+    serializeItem({ type: "function_call", call_id: callId, name: "create_thread", namespace: "today", arguments: "{}" } as never);
+  expect(echo("call_0123456789abcdef0123456789abcdef")).toBe(
+    '<assistant_tool_call name="create_thread" call_id="call_0123456789abcdef0123456789abcdef">\n{}\n</assistant_tool_call>',
+  );
+  expect(echo("call_native_0123")).toBe('<assistant_tool_call name="today.create_thread" call_id="call_native_0123">\n{}\n</assistant_tool_call>');
+});
+
+test("Low: a refusal sent as a text-block array is read as text", async () => {
+  const { output, messages } = await play([
+    { native: [{ name: "exec_command", input: { cmd: "ls" }, result: "refused-blocks" }], text: "" },
+    fixed(),
+  ]);
+  expect(calls(output)).toEqual([{ name: "exec_command", arguments: '{"cmd":"ls"}' }]);
+  expect(messages).toHaveLength(1);
+});
+
+test("Low: a required key must be the input's own, not inherited", async () => {
+  const { messages } = await play([{ native: [{ name: "today.needs_ctor", input: {} }], text: "" }, fixed()]);
+  expect(messages).toHaveLength(2);
+  expect(reasons()).toEqual(["today.needs_ctor:nudged:invalid-args"]);
+});
+
+test("Low: events without a message id each count as their own message", async () => {
+  const batch: Native[] = [
+    { name: "exec_command", input: { cmd: "first" } },
+    { name: "today.machine_exec", input: { argv: ["second"] } },
+  ];
+  let run = await play([{ native: batch, batch: "two-messages", noIds: true, text: "" }, fixed()]);
+  expect(run.messages).toHaveLength(2);
+  expect(new Set(reasons())).toEqual(new Set(["exec_command:nudged:not-one-batch", "today.machine_exec:nudged:not-one-batch"]));
+  run = await play([{ native: batch, batch: "one-event", noIds: true, text: "" }, fixed()]);
+  expect(run.output.toolCalls).toHaveLength(2);
+  expect(run.messages).toHaveLength(1);
+});
+
+test("Low: a result for an unknown call still ends the batch", async () => {
+  const { output, messages } = await play([
+    {
+      native: [
+        { name: "exec_command", input: { cmd: "first" } },
+        { name: "today.machine_exec", input: { argv: ["second"] } },
+      ],
+      batch: "same-id-foreign-result-between",
+      text: "",
+    },
+    fixed(),
+  ]);
+  expect(output.toolCalls).toEqual([]);
+  expect(messages).toHaveLength(2);
+  expect(new Set(reasons())).toEqual(new Set(["exec_command:nudged:not-one-batch", "today.machine_exec:nudged:not-one-batch"]));
 });
