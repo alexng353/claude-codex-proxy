@@ -1091,6 +1091,10 @@ function errorCategory(error: unknown): string {
   return failureCategory(error instanceof ClaudeFailure ? error.status : undefined, String(error));
 }
 
+// Answers parsed from the result's plain-text JSON instead of a StructuredOutput call;
+// the native guard never converts one (review r1 F1).
+const viaFallback = new WeakSet<StructuredOutput>();
+
 function parseStructuredOutput(result: ClaudeResult): StructuredOutput {
   if (result.is_error)
     throw new ClaudeFailure(result);
@@ -1106,6 +1110,7 @@ function parseStructuredOutput(result: ClaudeResult): StructuredOutput {
     !Array.isArray(structured.tool_calls)
   )
     throw new Error("Claude CLI returned invalid structured output");
+  if (!result.structured_output) viaFallback.add(structured);
   return structured;
 }
 
@@ -1366,10 +1371,14 @@ async function runClaudeTurn(
   noteThirdPerson(structured.text, worker.sessionId);
 
   // Only the guard's own verdict marks a call converted; nothing the model wrote can.
-  const toolCalls = structured.tool_calls.map((call) => ({
-    ...call,
-    callId: `${isConvertedCall(call) ? CONVERTED_CALL_PREFIX : "call_"}${crypto.randomUUID().replaceAll("-", "")}`,
-  }));
+  // A `native` field the model wrote is dropped, as 147d952 did; it is never read.
+  const toolCalls = structured.tool_calls.map((call) => {
+    const { native: _dropped, ...rest } = call as typeof call & { native?: unknown };
+    return {
+      ...rest,
+      callId: `${isConvertedCall(call) ? CONVERTED_CALL_PREFIX : "call_"}${crypto.randomUUID().replaceAll("-", "")}`,
+    };
+  });
   // Normalize before parking so Codex's echo of this turn matches lastTurn.text.
   // rawAnswer (the transcript's own text, which prediction forks look up) is left as
   // the model wrote it.
@@ -1407,7 +1416,12 @@ async function corrected(
   try {
     let retries = 0;
     for (let attempt = 2; ; attempt++) {
-      const verdict = native?.check(worker.nativeToolUses, structured.tool_calls, structured.text);
+      const verdict = native?.check(
+        worker.nativeToolUses,
+        structured.tool_calls,
+        structured.text,
+        viaFallback.has(structured),
+      );
       // Decided: the native calls (and their arguments) are not needed again.
       worker.nativeToolUses = [];
       // Converted native calls run as if the model had returned them, in the order it

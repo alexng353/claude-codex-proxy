@@ -34,7 +34,10 @@ export type NativeToolUse = {
 
 /** Claude Code's in-query answer to a tool it does not have. */
 export const NO_SUCH_TOOL = "No such tool available";
-const REFUSED_NAME = /No such tool available: ([^\s<]+)/;
+// The whole result text must be the refusal, bare or in its <tool_use_error> tag, so a
+// result that only quotes one (a hook, a log line) is not taken for it.
+const REFUSED_NAME =
+  /^(?:<tool_use_error>(?:Error: )?No such tool available: ([^\s<]+)<\/tool_use_error>|(?:Error: )?No such tool available: ([^\s<]+))$/;
 
 /** A tool_result's text: the string itself, or its text blocks' text. */
 function resultText(content: unknown): string {
@@ -48,7 +51,8 @@ function resultText(content: unknown): string {
 /** Whether a tool_result is Claude Code refusing the tool `name` it answers. */
 export function refusesTool(name: string, isError: unknown, content: unknown): boolean {
   if (isError !== true) return false;
-  return REFUSED_NAME.exec(resultText(content))?.[1] === name;
+  const match = REFUSED_NAME.exec(resultText(content).trim());
+  return (match?.[1] ?? match?.[2]) === name;
 }
 
 /** Call ids of converted calls start with this, so the next turn can show them (claude.ts). */
@@ -191,6 +195,17 @@ function decodeExact(text: string): { value: unknown } | undefined {
   return exact ? { value } : undefined;
 }
 
+/**
+ * Whether a native input holds an integer past 2^53 anywhere. The stream's JSON.parse
+ * has already rounded it (9007199254740993 arrives as ...992), so it cannot be passed
+ * on as written; fail closed. Non-integers are left as decoded (review r1 F2 ruling).
+ */
+function hasUnsafeInteger(value: unknown): boolean {
+  if (typeof value === "number") return Number.isInteger(value) && !Number.isSafeInteger(value);
+  if (Array.isArray(value)) return value.some(hasUnsafeInteger);
+  return isRecord(value) && Object.values(value).some(hasUnsafeInteger);
+}
+
 /** The keys native apply_patch calls were seen to carry their patch under (Dec 9 transcripts). */
 const CUSTOM_INPUT_KEYS = new Set(["input", "patch", "arguments"]);
 
@@ -292,7 +307,12 @@ export class NativeToolGuard {
   }
 
   /** `text` is the answer's final text as Codex would get it: any non-blank text nudges. */
-  check(uses: readonly NativeToolUse[], toolCalls: readonly { name: string }[], text: string): NativeVerdict | undefined {
+  check(
+    uses: readonly NativeToolUse[],
+    toolCalls: readonly { name: string }[],
+    text: string,
+    viaFallback: boolean,
+  ): NativeVerdict | undefined {
     // A name the answer already calls properly needs no correction.
     const called = new Set(toolCalls.map((call) => call.name));
     const hits = uses
@@ -300,7 +320,7 @@ export class NativeToolGuard {
       .filter((hit): hit is { use: NativeToolUse; match: { name: string; exact: boolean } } =>
         hit.match !== undefined && !called.has(hit.match.name));
     if (hits.length === 0) return undefined;
-    const answer = this.answerReason(uses, toolCalls, text);
+    const answer = this.answerReason(uses, toolCalls, text, viaFallback);
     let verdicts = hits.map((hit) => ({
       ...hit,
       ...(answer ? { args: undefined, reason: answer } : this.convertible(hit.use, hit.match)),
@@ -347,9 +367,13 @@ export class NativeToolGuard {
     uses: readonly NativeToolUse[],
     toolCalls: readonly { name: string }[],
     text: string,
+    viaFallback: boolean,
   ): string | undefined {
     if (!this.convert) return "disabled";
     if (toolCalls.length > 0) return "answer-has-calls";
+    // A plain-text JSON answer's own text says nothing of the prose around it, so
+    // the proxy cannot tell that it was silent (review r1 F1).
+    if (viaFallback) return "fallback";
     // Bubble, 03:22 PCT Dec 9: with any text the proxy cannot tell "I couldn't run it"
     // from "I've decided not to", so only a silent answer converts.
     if (text.trim() !== "") return "has-text";
@@ -375,6 +399,7 @@ export class NativeToolGuard {
     const tool = this.tools.get(match.name)!;
     if (tool.type !== "function" && tool.type !== "custom" && tool.type !== "tool_search")
       return { reason: "unsupported-type" };
+    if (hasUnsafeInteger(use.input)) return { reason: "invalid-args" };
     const args = nativeArguments(tool, use.input);
     return args === undefined ? { reason: "invalid-args" } : { args };
   }
