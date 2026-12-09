@@ -56,10 +56,12 @@ import {
 import { markThreadInFlight } from "./in-flight";
 import { codexSpawnCorrection, noteAgentCodexStarts } from "./codex-cap";
 import {
+  CONVERTED_CALL_PREFIX,
+  nativeConvertEnabled,
   NativeToolGuard,
   newNudgeState,
   noteThirdPerson,
-  NO_SUCH_TOOL,
+  refusesTool,
   type NativeToolUse,
   type NudgeState,
 } from "./native-tools";
@@ -310,6 +312,12 @@ type PendingTurn = {
   prose: string[];
   // Native tool_uses other than StructuredOutput (see native-tools.ts).
   nativeTools: NativeToolUse[];
+  // The same, by tool_use id, so each in-query result finds its own call.
+  nativeById: Map<string, NativeToolUse>;
+  // Whether any tool_result has come yet: a native call after one is a retry.
+  sawResult: boolean;
+  // Assistant events so far, naming a message that came without an id.
+  events: number;
 };
 /** What the worker answered last, so the next request can be checked against it. */
 type LastTurn = { text: string; callIds: Set<string> };
@@ -523,6 +531,9 @@ class ClaudeWorker {
         },
         prose: [],
         nativeTools: [],
+        nativeById: new Map(),
+        sawResult: false,
+        events: 0,
       };
       const message = { type: "user", message: { role: "user", content } };
       this.subprocess.stdin.write(`${JSON.stringify(message)}\n`);
@@ -736,7 +747,7 @@ class ClaudeWorker {
     let event:
       | ClaudeResult
       | { type: "rate_limit_event"; rate_limit_info?: Record<string, unknown> }
-      | { type: "assistant"; message?: { content?: Array<{ type: string; text?: string; name?: string; id?: string; input?: unknown }> } }
+      | { type: "assistant"; message?: { id?: string; content?: Array<{ type: string; text?: string; name?: string; id?: string; input?: unknown }> } }
       | { type: "user"; message?: { content?: unknown } }
       | undefined;
     try {
@@ -749,23 +760,38 @@ class ClaudeWorker {
       return;
     }
     if (event?.type === "assistant") {
+      const pending = this.pending;
+      const messageId = typeof event.message?.id === "string" ? event.message.id : `event-${pending?.events ?? 0}`;
+      if (pending) pending.events++;
       for (const block of event.message?.content ?? []) {
-        if (block.type === "text" && block.text?.trim()) this.pending?.prose.push(block.text);
-        if (block.type === "tool_use" && typeof block.name === "string" && block.name !== "StructuredOutput")
-          this.pending?.nativeTools.push({ id: String(block.id ?? ""), name: block.name, input: block.input, refused: false });
+        if (block.type === "text" && block.text?.trim()) pending?.prose.push(block.text);
+        if (pending && block.type === "tool_use" && typeof block.name === "string" && block.name !== "StructuredOutput") {
+          const use: NativeToolUse = {
+            id: typeof block.id === "string" ? block.id : "",
+            name: block.name,
+            // Arguments are kept only when they may be converted.
+            input: nativeConvertEnabled() ? block.input : undefined,
+            messageId,
+            afterResult: pending.sawResult,
+            refused: false,
+          };
+          pending.nativeTools.push(use);
+          if (use.id) pending.nativeById.set(use.id, use);
+        }
       }
       return;
     }
     if (event?.type === "user") {
-      // Claude Code's in-query results for those calls. Only a "No such tool" error
-      // proves a call never ran, which is what lets the proxy convert it.
+      // Claude Code's in-query results for those calls. Only its "No such tool
+      // available: <name>" error on the call's own id proves the call never ran, which
+      // is what lets the proxy convert it.
       const content = Array.isArray(event.message?.content) ? event.message.content : [];
       for (const block of content as Array<{ type?: string; tool_use_id?: string; is_error?: boolean; content?: unknown }>) {
         if (block?.type !== "tool_result") continue;
-        const use = this.pending?.nativeTools.find((tool) => tool.id !== "" && tool.id === block.tool_use_id);
+        if (this.pending) this.pending.sawResult = true;
+        const use = typeof block.tool_use_id === "string" ? this.pending?.nativeById.get(block.tool_use_id) : undefined;
         if (!use) continue;
-        const text = typeof block.content === "string" ? block.content : JSON.stringify(block.content ?? "");
-        use.refused = block.is_error === true && text.includes(NO_SUCH_TOOL);
+        use.refused = refusesTool(use.name, block.is_error, block.content);
       }
       return;
     }
@@ -874,6 +900,10 @@ export function conversationDelta(
   for (const item of items) {
     if (item.type && MODEL_OUTPUT_TYPES.has(item.type)) {
       if (!item.call_id || !unmatchedCalls.delete(item.call_id)) return undefined;
+      // A call the proxy converted from a native tool_use is not in the worker's
+      // transcript as a call it made (it saw only a refusal), so its echo is shown
+      // to it, before the call's result.
+      if (item.call_id.startsWith(CONVERTED_CALL_PREFIX)) delta.push(item);
       continue;
     }
     if (item.role === "assistant") {
@@ -1334,9 +1364,9 @@ async function runClaudeTurn(
   // Measured only (a blocking check is a follow-up): the text goes out unchanged.
   noteThirdPerson(structured.text, worker.sessionId);
 
-  const toolCalls = structured.tool_calls.map((call) => ({
+  const toolCalls = structured.tool_calls.map(({ native, ...call }: { name: string; arguments: string; native?: true }) => ({
     ...call,
-    callId: `call_${crypto.randomUUID().replaceAll("-", "")}`,
+    callId: `${native ? CONVERTED_CALL_PREFIX : "call_"}${crypto.randomUUID().replaceAll("-", "")}`,
   }));
   // Normalize before parking so Codex's echo of this turn matches lastTurn.text.
   // rawAnswer (the transcript's own text, which prediction forks look up) is left as
@@ -1376,6 +1406,8 @@ async function corrected(
     let retries = 0;
     for (let attempt = 2; ; attempt++) {
       const verdict = native?.check(worker.nativeToolUses, structured.tool_calls);
+      // Decided: the native calls (and their arguments) are not needed again.
+      worker.nativeToolUses = [];
       // Converted native calls run as if the model had returned them, in the order it
       // made them (only an answer with no tool_calls of its own converts); the checks
       // below see them too.
