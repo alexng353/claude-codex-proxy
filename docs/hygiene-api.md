@@ -775,3 +775,16 @@ serves:
 
 The daemons see the capability lost and request nothing further. Before any
 daemon has ever turned the switch on, a plain revert is enough.
+
+What a rollback leaves on disk, and why v0 reads it unchanged:
+
+- Legacy held entries (`hygiene-held.json`) may carry `shadowed: true` (a hold
+  born under an older note's `@at` name, so an `@at` cover never matches it).
+  v0 keeps unknown fields when it rewrites the store and ignores this one, so
+  such a hold is decided by v0's own cover rule again.
+- `plate-activity.sqlite`'s `blocks` table keeps five added columns: `owner`,
+  `owner_until`, `renders`, `status` and `from_id`. v0 names its columns in
+  every query, so it never reads them, and its own inserts leave them NULL.
+  v0 treats an uncommitted `cm:` row like any other uncommitted block: its next
+  render for a newer message deletes it, and committed ones age out with the
+  rest of the table. No daemon renders plate once the switch is off.

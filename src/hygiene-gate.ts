@@ -1148,8 +1148,11 @@ export async function flushWakes(): Promise<void> {
     if (loadState().settingsLock?.notices?.some(n => !n.queuedAt))
       await serialized(async () => { queueLockNotices(structuredClone(loadState())); });
     // A flush with the gate open hints daemon holds too (H-1); coalesced, so cheap.
-    const state = loadState();
-    if (!withZones(state.zones, () => armed(state, deps.now()))) hintDaemonHolds();
+    // Contained: a throw here must never skip the legacy wake flush below (M3 r2, Lorentz L2).
+    contained("hinting daemon holds", () => {
+      const state = loadState();
+      if (!withZones(state.zones, () => armed(state, deps.now()))) hintDaemonHolds();
+    });
   }
   try {
     queueNotices(deps.now());

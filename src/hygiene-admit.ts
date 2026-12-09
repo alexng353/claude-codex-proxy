@@ -5,7 +5,7 @@
  *
  * - `PUT  /native/v1/admit/image/<sha256>`: one image, idempotent, kept 7 days.
  * - `POST /native/v1/admit`: the decision (A1-A8, hygiene-gate.ts `admitDecision`).
- * - `POST /native/v1/admit/notes/release|delivered`: the outbox ends a note owner (§10).
+ * - `POST /native/v1/admit/notes/release` and `POST /native/v1/admit/delivered`: the outbox ends a note owner (§10).
  * - `POST /native/v1/admit/plate/commit|release`: the outbox settles this machine's plate block (§11).
  * - `POST /native/v1/admit/permit|permit/commit|permit/abort|probe`: the permit (M2).
  * - `GET  /native/v1/capabilities`: the versions a daemon checks before enabling (§15.1).
