@@ -12,7 +12,7 @@ import { handleRequest } from "../src/app";
 import { setGymFetcher } from "../src/gym-sync";
 import { zonedTime } from "../src/hygiene";
 import { admitImage, admitRequest, daemonHeldPath, type AdmitBody } from "../src/hygiene-admit";
-import { CHECKING_TEXT, gateRequest, resetGateCache, setGateDeps } from "../src/hygiene-gate";
+import { CHECKING_TEXT, flushWakes, gateRequest, resetGateCache, setGateDeps } from "../src/hygiene-gate";
 import { registerAskDenial } from "../src/hygiene-ask-index";
 import { whileChecking } from "../src/hygiene-wake";
 import type { ResponsesRequest } from "../src/types";
@@ -541,5 +541,62 @@ describe("plate on the admit answer (§11): local, forward only", () => {
     const answer = (await admitRequest(structuredClone(body("d1", "hi")), { hopped: true, machine: "arch" })) as Record<string, unknown>;
     expect(answer.action).toBe("forward");
     expect("plate" in answer).toBe(false);
+  });
+});
+
+describe("H-1 the daemon held file (§9.1, F7)", () => {
+  const CODEX = "0c0ffee0-0000-7000-8000-0000000000c0";
+  const meta = { "x-codex-turn-metadata": JSON.stringify({ request_kind: "turn", thread_source: "user", turn_trigger: "composer" }) };
+  const user = (text: string) => ({ type: "message", role: "user", content: [{ type: "input_text", text }] });
+  const codexTurn = (text: string) =>
+    ({ model: "opus", prompt_cache_key: CODEX, client_metadata: meta, input: [user("<environment_context>\n  <cwd>/tmp</cwd>\n</environment_context>"), user(text)] }) as unknown as ResponsesRequest;
+  const legacyHeld = () => {
+    const path = join(process.env.PROXY_STATE_DIR!, "hygiene-held.json");
+    return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")).held as Array<{ thread: string }>) : [];
+  };
+  let hints: Array<{ thread: string; machine: string }> = [];
+  beforeEach(() => {
+    hints = [];
+    setGateDeps({
+      now: () => clock,
+      bypassWords: () => "maple river otter",
+      wake: async () => "sent",
+      hint: async (h) => void hints.push(h),
+      classify: async () => verdict as never,
+      dhash: async () => null,
+      captureTime: async () => null,
+    });
+  });
+
+  test("an agy hold outlives a Codex hold, its release and a wake flush, and its hint fires", async () => {
+    expect(await admit(body("d1", "hi"))).toMatchObject({ action: "respond", held: true });
+    expect(await gateRequest(codexTurn("hello"))).toMatchObject({ action: "respond" });
+    expect(legacyHeld().map((h) => h.thread)).toEqual([CODEX]);
+    expect(hints).toEqual([]); // armed: nothing is hinted
+    clock += 60_000;
+    expect(await gateRequest(codexTurn(PHRASE))).toBeDefined();
+    await flushWakes();
+    // Positive control: the Codex hold is released as today.
+    expect(legacyHeld()).toEqual([]);
+    // The agy hold is in its own file, untouched, and the unlock hinted its chat once.
+    expect(JSON.parse(readFileSync(daemonHeldPath(statePath()), "utf8")).held).toEqual([{ thread: T, machine: "forge", key: "cm:d1", since: iso(clock - 60_000) }]);
+    expect(hints).toEqual([{ thread: T, machine: "forge" }]);
+  });
+
+  test("hints are coalesced per chat: a second open decision soon after hints nothing new", async () => {
+    await admit(body("d1", "hi"));
+    clock += 60_000;
+    await gateRequest(codexTurn(PHRASE));
+    await gateRequest(codexTurn("and again"));
+    await flushWakes();
+    expect(hints).toEqual([{ thread: T, machine: "forge" }]);
+  });
+
+  test("no daemon hold: an unlock hints nothing", async () => {
+    await gateRequest(codexTurn("hello"));
+    clock += 60_000;
+    await gateRequest(codexTurn(PHRASE));
+    await flushWakes();
+    expect(hints).toEqual([]);
   });
 });

@@ -3,19 +3,25 @@
  * - P-8: a permit granted by copy A holds back an arming save in copy B;
  * - P-16: B waits for the state lock while A holds; A's marker stays until B's run ends;
  * - P-16b: B's whole queue (two runs) is covered: no grant in the gap between them, and one
- *   marker id throughout. The follower-hop variant (R through /hygiene/native-gate) and the
- *   chain P-14 come with M3, when the hop exists.
+ *   marker id throughout.
+ * dhg3 M3 (the follower hop exists):
+ * - P-16b R: B's queue is X, R (a follower's decision through B's `/hygiene/native-gate`), Y;
+ * - P-14: the chain in one copy: three agy permits whose commits are lost, a permit request every
+ *   100 ms, an arming save, then five queued Codex decisions, one a follower's.
  * This process is copy A; test/fixtures/hygiene-peer.ts `saves` is copy B.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { handleRequest } from "../src/app";
 import { setGymFetcher } from "../src/gym-sync";
 import { zonedTime, type GateState } from "../src/hygiene";
-import { loadState, permitClose, permitRequest, resetGateCache, setGateDeps, testOnlyRunInternals } from "../src/hygiene-gate";
+import { gateRequest, loadState, permitClose, permitRequest, resetGateCache, setGateDeps, testOnlyRunInternals } from "../src/hygiene-gate";
 import { PERMIT_MS, permitsPath, type Permit, type PermitFile } from "../src/hygiene-permits";
+import { remoteGateRequest } from "../src/hygiene-remote";
 import { monoMs, self } from "../src/hygiene-run";
+import type { ResponsesRequest } from "../src/types";
 
 const DAY = "2026-10-08";
 const at = (time: string) => {
@@ -42,6 +48,41 @@ const openPermit = (ttlMs: number): Permit => {
   return permit;
 };
 const lookup = () => permitRequest({ kind: "lookup", members: [], shas: [] });
+const KEY = "permit-peers-key";
+const meta = { "x-codex-turn-metadata": JSON.stringify({ request_kind: "turn", thread_source: "user", turn_trigger: "composer" }) };
+const envItem = { type: "message", role: "user", content: [{ type: "input_text", text: "<environment_context>\n  <cwd>/tmp</cwd>\n</environment_context>" }] };
+const codexTurn = (thread: string, part: unknown) =>
+  ({ model: "opus", prompt_cache_key: thread, client_metadata: meta, input: [envItem, { type: "message", role: "user", content: [part] }] }) as unknown as ResponsesRequest;
+const text = (t: string) => ({ type: "input_text", text: t });
+const photo = (name: string) => ({ type: "input_image", image_url: `data:image/jpeg;base64,${Buffer.from(`\xff\xd8\xff${name}`, "latin1").toString("base64")}`, detail: "auto" });
+const chat = (n: number) => `0c0ffee0-0000-7000-8000-${String(n).padStart(12, "0")}`;
+
+/**
+ * Watches the permit file every 100 ms with a lookup permit request, as agy chats would: counts
+ * grants and collects every marker id it saw. `stop` ends it.
+ */
+const watchers: Array<() => Promise<void>> = [];
+function watcher() {
+  let on = true;
+  const ids = new Set<string>();
+  /** Each grant: its time, and how many runs this copy had queued then. */
+  const grants: Array<{ at: number; queued: number }> = [];
+  const done = (async () => {
+    while (on) {
+      const hold = permitFile().hold;
+      if (hold) ids.add(hold.id);
+      const answer = await lookup();
+      if (answer.ok) {
+        grants.push({ at: Date.now(), queued: testOnlyRunInternals.queued() });
+        await permitClose(answer.permit!);
+      }
+      await Bun.sleep(100);
+    }
+  })();
+  const stop = async () => ((on = false), await done);
+  watchers.push(stop);
+  return { ids, grants, stop };
+}
 
 async function until(what: () => boolean, ms = 10_000, label = "condition"): Promise<void> {
   const end = Date.now() + ms;
@@ -65,13 +106,20 @@ function peer(extra: Record<string, string>) {
     paused: (k: number) => until(() => existsSync(`${ready}.${k}`), 10_000, `peer save ${k}`),
     resume: (k: number) => writeFileSync(`${resume}.${k}`, ""),
     done: () => until(() => existsSync(ready), 15_000, "peer done"),
+    drained: () => Number(readFileSync(`${ready}.drained`, "utf8")),
+    port: async () => {
+      await until(() => existsSync(`${ready}.port`), 10_000, "peer port");
+      return Number(readFileSync(`${ready}.port`, "utf8"));
+    },
   };
 }
 
 beforeAll(() => {
   directory = mkdtempSync(join(tmpdir(), "hygiene-permit-peers-"));
-  for (const key of ["HYGIENE_GATE_STATE", "HYGIENE_GATE_DISABLED_FILE", "PROXY_STATE_DIR", "HYGIENE_GATE_REMOTE"]) saved[key] = process.env[key];
+  for (const key of ["HYGIENE_GATE_STATE", "HYGIENE_GATE_DISABLED_FILE", "PROXY_STATE_DIR", "HYGIENE_GATE_REMOTE", "PROXY_API_KEY", "PROXY_NATIVE_ENGINE", "PORT"]) saved[key] = process.env[key];
   delete process.env.HYGIENE_GATE_REMOTE;
+  process.env.PROXY_API_KEY = KEY;
+  process.env.PROXY_NATIVE_ENGINE = "1";
 });
 afterAll(() => {
   setGateDeps({});
@@ -97,6 +145,7 @@ beforeEach(() => {
   resetGateCache();
 });
 afterEach(async () => {
+  for (const stop of watchers.splice(0)) await stop();
   for (const child of children.splice(0)) {
     child.kill("SIGKILL");
     await child.exited;
@@ -147,3 +196,102 @@ for (const saves of [1, 2])
     expect((await lookup()).ok).toBe(true);
     expect(disk().debts.map((d: { id: string }) => d.id)).toEqual(["a1", ...Array.from({ length: saves }, (_, i) => `b${i + 1}`)]);
   }, 30_000);
+
+test("P-16b R: B's queue X, R (a follower's /hygiene/native-gate decision), Y is one epoch: no grant until it empties; Y within E1 + G; R's hold within G + 0.5 s; one marker id", async () => {
+  openPermit(1_500);
+  // A: an arming save staged behind the open permit (epoch E1 starts).
+  const epochStart = Date.now();
+  const a = testOnlyRunInternals.serialized(async () => testOnlyRunInternals.saveState({ ...(loadState() as GateState), debts: [penance("a1") as never] }));
+  await until(() => permitFile().hold?.pid === process.pid, 5_000, "A's marker");
+  const markerId = permitFile().hold!.id;
+  const watch = watcher();
+  // B: X waits on the state lock (B registers); then R arrives through B's native-gate, then Y.
+  const b = peer({ PEER_SERVE: "1", PEER_PAUSE: "save" });
+  await until(() => permitFile().copies.some((c) => c.pid === b.child.pid), 5_000, "B registered");
+  const port = await b.port();
+  process.env.PORT = String(port);
+  const sent = Date.now();
+  let answeredAt = 0;
+  const r = remoteGateRequest(`http://127.0.0.1:${port}`, codexTurn(chat(9), text("hello")), true).then((decision) => ((answeredAt = Date.now()), decision));
+  await a;
+  await b.paused(1); // X holds B's state lock; R and Y wait behind it
+  expect(answeredAt).toBe(0);
+  expect(await lookup()).toMatchObject({ ok: false, reason: "busy" });
+  b.resume(1);
+  // Y: R's run has ended (its hold is on disk); its answer flushes once B's loop runs again,
+  // since the pause blocks it.
+  await b.paused(2);
+  const held = JSON.parse(readFileSync(join(dirname(statePath()), "hygiene-held.json"), "utf8")).held as Array<{ thread: string }>;
+  expect(held.map((h) => h.thread)).toEqual([chat(9)]);
+  expect(await lookup()).toMatchObject({ ok: false, reason: "busy" }); // the X→R→Y gaps are covered
+  b.resume(2);
+  await r;
+  await b.done();
+  expect(await b.child.exited).toBe(0);
+  const ended = b.drained();
+  await watch.stop();
+  expect(watch.grants.filter((g) => g.at < ended)).toEqual([]);
+  expect([...watch.ids]).toEqual([markerId]);
+  expect(ended - epochStart).toBeLessThan(PERMIT_MS);
+  expect(answeredAt - sent).toBeLessThan(PERMIT_MS + 500);
+  expect(await r).toMatchObject({ action: "respond" }); // armed by a1: R is held
+  expect(permitFile().hold).toBeNull();
+  expect(disk().debts.map((d: { id: string }) => d.id)).toEqual(["a1", "b1", "b2"]);
+}, 30_000);
+
+test("P-14: three lost agy permits, a request every 100 ms, an arming save and five queued Codex decisions (one a follower's): all answered within baseline + G + 2 s, no grant during the epoch", async () => {
+  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (request, s) => handleRequest(request, s.requestIP(request)?.address) });
+  process.env.PORT = String(server.port);
+  let classified = 0;
+  setGateDeps({
+    now: () => clock,
+    wake: async () => "sent",
+    bypassWords: () => "maple river otter",
+    // Each photo check takes 300 ms off the event loop: the queue stays busy after the commit.
+    classify: async () => (classified++, await Bun.sleep(300), { kind: "none", confidence: 0.9, reason: "no person" }) as never,
+    dhash: async () => null,
+    captureTime: async () => null,
+    stripGps: async (image) => image,
+    archive: () => "/dev/null",
+    archiveRejected: (() => "/dev/null") as never,
+  });
+  const fresh = () => {
+    writeFileSync(statePath(), JSON.stringify({ version: 1, startsAt: iso(at("05:00")), images: [], filled: {}, bypass: { count: 0, until: null, history: [] }, debts: [], notes: [], extraGatedTriggers: [] }));
+    rmSync(permitsPath(statePath()), { force: true });
+    rmSync(join(dirname(statePath()), "hygiene-held.json"), { force: true });
+    resetGateCache();
+  };
+  /** The arming save, then five decisions queued behind it; each answer's time from the start. */
+  const chain = async (round: number) => {
+    const start = Date.now();
+    const timed = <T>(p: Promise<T>) => p.then(() => Date.now() - start);
+    const save = timed(testOnlyRunInternals.serialized(async () => testOnlyRunInternals.saveState({ ...(loadState() as GateState), debts: [penance(`a${round}`) as never] })));
+    const decisions = [
+      ...[1, 2, 3, 4].map((n) => timed(gateRequest(codexTurn(chat(round * 10 + n), photo(`p${round}-${n}`))))),
+      timed(remoteGateRequest(`http://127.0.0.1:${server.port}`, codexTurn(chat(round * 10 + 5), text("hello")), true)),
+    ];
+    return [await save, ...(await Promise.all(decisions))];
+  };
+  try {
+    // Positive control (T-1): no permits.
+    fresh();
+    const baseline = Math.max(...(await chain(1)));
+    expect(classified).toBe(4);
+    fresh();
+    for (const n of [1, 2, 3]) expect((await permitRequest({ kind: "release", thread: chat(90 + n), members: [], shas: [] })).ok).toBe(true);
+    const running = chain(2);
+    await until(() => permitFile().hold !== null, 5_000, "the arming save's marker");
+    const watch = watcher();
+    const times = await running;
+    await watch.stop();
+    expect(classified).toBe(8);
+    for (const t of times) expect(t).toBeLessThanOrEqual(baseline + PERMIT_MS + 2_000);
+    // The save waited for the lost permits (G), and nothing was granted until the queue emptied.
+    expect(times[0]).toBeGreaterThan(PERMIT_MS - 2_000);
+    expect(watch.grants.filter((g) => g.queued > 0)).toEqual([]);
+    expect(watch.ids.size).toBe(1);
+    expect((await lookup()).ok).toBe(true);
+  } finally {
+    server.stop(true);
+  }
+}, 60_000);

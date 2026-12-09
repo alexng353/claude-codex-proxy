@@ -610,6 +610,8 @@ export const testOnlyRunInternals = {
   saveState: (state: GateState) => saveState(state),
   conflicting,
   serialized,
+  /** Runs queued or running on this copy's `serialized` queue (the P-16b peer orders X, R, Y by it). */
+  queued: () => queued,
   /** The gate's own `armed` (B-edge, B-oracle); evaluate under the state's zones. */
   armed: (state: GateState, now: number) => armed(state, now),
 };
