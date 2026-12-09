@@ -43,6 +43,11 @@ const PAGE = 100; // plate's /api/events returns at most this many, newest first
 const FETCH_TIMEOUT_MS = 1500;
 const RETAIN_DAYS = 60;
 const HYGIENE_LAG_MS = 5 * 60_000;
+/** dhg3 §11: an admission owns its block this long; then the row is `expired`, never deleted. */
+const ADMIT_OWNER_MS = 3_600_000;
+/** dhg3 §11: a range rendered this many times is committed as `expired_cap`. */
+const ADMIT_RENDERS = 3;
+const RELEASED_KEEP_DAYS = 7;
 
 /**
  * Gate outcomes in (since, until], or null when the gate's state isn't known
@@ -98,8 +103,14 @@ function open(): Database {
   if (!has("blocks", "hygiene_through"))
     db.exec("ALTER TABLE blocks ADD COLUMN hygiene_through INTEGER");
   if (!has("blocks", "hygiene_keys")) db.exec("ALTER TABLE blocks ADD COLUMN hygiene_keys TEXT");
+  // dhg3 §11: admit-path rows (`cm:<dispatch>` keys). Codex rows leave them null.
+  for (const [column, type] of [["owner", "TEXT"], ["owner_until", "INTEGER"], ["renders", "INTEGER"], ["status", "TEXT"], ["from_id", "INTEGER"]])
+    if (!has("blocks", column)) db.exec(`ALTER TABLE blocks ADD COLUMN ${column} ${type}`);
   db.query("DELETE FROM blocks WHERE committed = 1 AND created_at < ?").run(
     new Date(Date.now() - RETAIN_DAYS * 86_400_000).toISOString(),
+  );
+  db.query("DELETE FROM blocks WHERE status = 'released' AND created_at < ?").run(
+    new Date(Date.now() - RELEASED_KEEP_DAYS * 86_400_000).toISOString(),
   );
   return db;
 }
@@ -246,9 +257,10 @@ export async function preparePlateActivity(
       }
       const store = open();
       store.transaction(() => {
-        // An unanswered earlier message's events move to this newer one.
+        // An unanswered earlier message's events move to this newer one. Admit rows (`cm:`)
+        // are never deleted here: their receipts are kept (dhg3 §11).
         store
-          .query("DELETE FROM blocks WHERE thread_id = ? AND committed = 0 AND message_key != ?")
+          .query("DELETE FROM blocks WHERE thread_id = ? AND committed = 0 AND message_key != ? AND message_key NOT LIKE 'cm:%'")
           .run(threadId, target.key);
         store
           .query(
@@ -297,20 +309,183 @@ export function commitPlateActivity(threadId: string, key: string): void {
       store
         .query("UPDATE blocks SET committed = 1 WHERE thread_id = ? AND message_key = ?")
         .run(threadId, key);
-      if (row.through_id < 0) return;
-      store
-        .query(
-          `INSERT INTO cursors (thread_id, event_id, hygiene_at) VALUES (?, ?, ?)
-           ON CONFLICT (thread_id) DO UPDATE SET
-             event_id = max(event_id, excluded.event_id),
-             hygiene_at = coalesce(max(hygiene_at, excluded.hygiene_at), excluded.hygiene_at, hygiene_at)`,
-        )
-        .run(threadId, row.through_id, row.hygiene_through);
+      advanceCursor(store, threadId, row);
     })();
   } catch (error) {
     console.error("plate-activity: commit failed:", (error as Error).name);
   }
 }
+
+/** Moves the thread's cursors past a block's range; never backwards (a delayed commit uses `max`). */
+function advanceCursor(store: Database, threadId: string, row: Pick<BlockRow, "through_id" | "hygiene_through">): void {
+  if (row.through_id < 0) return;
+  store
+    .query(
+      `INSERT INTO cursors (thread_id, event_id, hygiene_at) VALUES (?, ?, ?)
+       ON CONFLICT (thread_id) DO UPDATE SET
+         event_id = max(event_id, excluded.event_id),
+         hygiene_at = coalesce(max(hygiene_at, excluded.hygiene_at), excluded.hygiene_at, hygiene_at)`,
+    )
+    .run(threadId, row.through_id, row.hygiene_through);
+}
+
+// ---- dhg3 §11: plate on the admit path ----
+//
+// One admission owns a `cm:<dispatch>` row (`reserved`, `owner_until` an hour on). While it
+// holds a block, other admissions in the thread pin null. Ownership that lapses becomes
+// `expired`; the row stays as evidence and the range may render again, at most once per
+// expired owner, and a range rendered 3 times is committed as `expired_cap` instead. The
+// daemon's outbox commits on Landed and releases on proved non-delivery. This is always the
+// chat machine's own store: plate never hops to the gate authority.
+
+type AdmitStatus = "reserved" | "landed" | "committed" | "released" | "expired" | "expired_cap";
+type AdmitRow = BlockRow & { owner: string | null; owner_until: number | null; renders: number | null; status: AdmitStatus | null; from_id: number | null };
+export type AdmitPlateTurn = { thread: string; dispatch: string; evalId: string; previous?: string };
+
+const admitKey = (dispatch: string) => `cm:${dispatch}`;
+const admitRow = (threadId: string, key: string) =>
+  open()
+    .query<AdmitRow, [string, string]>(
+      "SELECT block, through_id, hygiene_through, committed, owner, owner_until, renders, status, from_id FROM blocks WHERE thread_id = ? AND message_key = ?",
+    )
+    .get(threadId, key);
+/** The dispatch an evalId (`<thread>/<dispatch>/<generation>`) names in `thread`, or null. */
+export function admitDispatch(threadId: string, evalId: string): string | null {
+  if (!evalId.startsWith(`${threadId}/`)) return null;
+  const rest = evalId.slice(threadId.length + 1).split("/");
+  return rest.length === 2 && rest[0] && /^\d+$/.test(rest[1]) ? rest[0] : null;
+}
+
+/** Another admission of the thread holds an unexpired block. */
+const heldByOther = (store: Database, threadId: string, key: string, now: number) =>
+  !!store
+    .query(
+      "SELECT 1 FROM blocks WHERE thread_id = ? AND message_key LIKE 'cm:%' AND message_key != ? AND status = 'reserved' AND block IS NOT NULL AND owner_until > ? LIMIT 1",
+    )
+    .get(threadId, key, now);
+
+/**
+ * The plate block for an admitted (forwarded) message: a string, null for nothing to show, or
+ * undefined when the thread is out of plate's scope (the answer then has no `plate`). The same
+ * message always gets the same bytes. Never throws: plate or its store failing must not fail
+ * the admission.
+ */
+export async function renderAdmitPlate(
+  turn: AdmitPlateTurn,
+  config: PlateActivityConfig | null = loadConfig(),
+  hygiene: HygieneSource = gateSource,
+): Promise<string | null | undefined> {
+  if (!config || !config.threads.has(turn.thread)) return undefined;
+  const key = admitKey(turn.dispatch);
+  const { thread } = turn;
+  try {
+    const store = open();
+    const now = Date.now();
+    const pin = (block: string | null, fresh: Fresh | null, from: number | null, renders: number) =>
+      store
+        .query(
+          `INSERT OR IGNORE INTO blocks (thread_id, message_key, block, through_id, hygiene_through, hygiene_keys, created_at, owner, owner_until, renders, status, from_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', ?)`,
+        )
+        .run(thread, key, block, fresh?.through ?? -1, fresh?.hygieneThrough ?? null, fresh?.hygieneKeys.length ? JSON.stringify(fresh.hygieneKeys) : null, new Date(now).toISOString(), turn.evalId, now + ADMIT_OWNER_MS, renders, from);
+    // 1. This message already has a row: same bytes. A retry or the next generation takes
+    //    ownership (not a render); a released or lapsed row is reserved again.
+    const known = store.transaction((): { block: string | null } | null => {
+      store.query("UPDATE blocks SET status = 'expired' WHERE thread_id = ? AND status = 'reserved' AND owner_until <= ?").run(thread, now);
+      const row = admitRow(thread, key);
+      if (!row) return null;
+      if (row.status === "released" || row.status === "expired")
+        store.query("UPDATE blocks SET status = 'reserved', owner = ?, owner_until = ? WHERE thread_id = ? AND message_key = ?").run(turn.evalId, now + ADMIT_OWNER_MS, thread, key);
+      else if (row.status === "reserved" && row.owner !== turn.evalId)
+        store.query("UPDATE blocks SET owner = ? WHERE thread_id = ? AND message_key = ?").run(turn.evalId, thread, key);
+      return { block: row.block };
+    })();
+    if (known) return known.block;
+    // 2. Another admission holds a block: this one pins null.
+    // 3. The render cap: the range from the cursor rendered 3 times is committed as expired_cap.
+    const start = store.transaction((): { from: number | null; renders: number } | null => {
+      if (heldByOther(store, thread, key, now)) {
+        pin(null, null, null, 0);
+        return null;
+      }
+      const range = () => {
+        const from = getCursor(thread) ?? null;
+        const last =
+          from === null
+            ? undefined
+            : store
+                .query<{ message_key: string; renders: number; through_id: number; hygiene_through: number | null }, [string, number]>(
+                  "SELECT message_key, renders, through_id, hygiene_through FROM blocks WHERE thread_id = ? AND message_key LIKE 'cm:%' AND status = 'expired' AND block IS NOT NULL AND from_id = ? ORDER BY renders DESC LIMIT 1",
+                )
+                .get(thread, from) ?? undefined;
+        return { from, last };
+      };
+      let { from, last } = range();
+      if (last && last.renders >= ADMIT_RENDERS) {
+        store.query("UPDATE blocks SET status = 'expired_cap', committed = 1 WHERE thread_id = ? AND message_key = ?").run(thread, last.message_key);
+        advanceCursor(store, thread, last);
+        ({ from, last } = range());
+      }
+      return { from, renders: (last?.renders ?? 0) + 1 };
+    })();
+    if (!start) return null;
+    let fresh: Fresh;
+    try {
+      fresh = await freshBlock(config, thread, hygiene, now);
+    } catch (error) {
+      console.error("plate-activity: events unavailable:", (error as Error).name);
+      fresh = { block: null, through: -1, hygieneThrough: null, hygieneKeys: [] };
+    }
+    // A concurrent admission may have reserved while plate answered: then this one pins null.
+    return store.transaction(() => {
+      if (fresh.block !== null && heldByOther(store, thread, key, now)) pin(null, null, null, 0);
+      else pin(fresh.block, fresh, start.from, fresh.block === null ? 0 : start.renders);
+      return admitRow(thread, key)?.block ?? null;
+    })();
+  } catch (error) {
+    console.error("plate-activity: admit store unavailable:", (error as Error).name);
+    return null;
+  }
+}
+
+/**
+ * `plate_commit` from the daemon's outbox on Landed. A delayed commit on an expired row still
+ * advances the cursor (`max`). Throws on a storage error so the route answers 503 and the
+ * outbox retries; Codex's `commitPlateActivity` keeps its swallow-and-return.
+ */
+export function commitAdmitPlate(threadId: string, evalId: string): "committed" | "already" | "released" {
+  const dispatch = admitDispatch(threadId, evalId);
+  if (!dispatch) return "released";
+  const key = admitKey(dispatch);
+  const store = open();
+  return store.transaction(() => {
+    const row = admitRow(threadId, key);
+    if (!row || row.status === "released") return "released" as const;
+    if (row.status === "committed" || row.status === "expired_cap" || row.committed) return "already" as const;
+    store.query("UPDATE blocks SET status = 'committed', committed = 1 WHERE thread_id = ? AND message_key = ?").run(threadId, key);
+    advanceCursor(store, threadId, row);
+    return "committed" as const;
+  })();
+}
+
+/** `plate_release` on proved non-delivery: only the current owner's row, kept 7 days. Throws on a storage error. */
+export function releaseAdmitPlate(threadId: string, evalId: string): "released" | "already" | "committed" {
+  const dispatch = admitDispatch(threadId, evalId);
+  if (!dispatch) return "already";
+  const key = admitKey(dispatch);
+  const store = open();
+  return store.transaction(() => {
+    const row = admitRow(threadId, key);
+    if (!row) return "already" as const;
+    if (row.status === "committed" || row.status === "expired_cap" || row.committed) return "committed" as const;
+    if (row.owner !== evalId || (row.status !== "reserved" && row.status !== "expired")) return "already" as const;
+    store.query("UPDATE blocks SET status = 'released' WHERE thread_id = ? AND message_key = ?").run(threadId, key);
+    return "released" as const;
+  })();
+}
+
+/** For tests: the open store (fault injection with `PRAGMA query_only`). */
+export const plateDbForTests = () => open();
 
 /** For tests: drop the cached handle so a new PROXY_STATE_DIR takes effect. */
 export function closePlateActivityDb(): void {

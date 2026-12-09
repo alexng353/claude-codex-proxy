@@ -6,6 +6,7 @@
  * - `PUT  /native/v1/admit/image/<sha256>`: one image, idempotent, kept 7 days.
  * - `POST /native/v1/admit`: the decision (A1-A8, hygiene-gate.ts `admitDecision`).
  * - `POST /native/v1/admit/notes/release|delivered`: the outbox ends a note owner (§10).
+ * - `POST /native/v1/admit/plate/commit|release`: the outbox settles this machine's plate block (§11).
  * - `POST /native/v1/admit/permit|permit/commit|permit/abort|probe`: the permit (M2).
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
@@ -26,6 +27,7 @@ import {
 import { remoteGate } from "./hygiene-remote";
 import { nativeAuthorized } from "./native-route";
 import { refuseNonlocal } from "./pins";
+import { admitDispatch, commitAdmitPlate, releaseAdmitPlate, renderAdmitPlate } from "./plate-activity";
 
 export { daemonHeldPath } from "./hygiene-daemon-held";
 
@@ -138,7 +140,7 @@ export async function admitRequest(raw: unknown): Promise<AdmitAnswer | AdmitRef
     if (!type) return { outcome: "admission_refused", reason: "not_image" };
     images.push({ ...image, url: `data:${type};base64,${bytes.toString("base64")}` });
   }
-  return admitDecision({
+  const answer = await admitDecision({
     thread: body.thread,
     engineThread: body.engineThread,
     dispatch: body.dispatch,
@@ -151,6 +153,15 @@ export async function admitRequest(raw: unknown): Promise<AdmitAnswer | AdmitRef
     ...(body.previous !== undefined ? { previous: body.previous } : {}),
     ...(body.sentAtMs !== undefined ? { sentAtMs: body.sentAtMs } : {}),
   });
+  if (answer.outcome !== "decision" || answer.action !== "forward") return answer;
+  // §11: plate is this machine's own, rendered after the decision (which may hop), never hopped.
+  const plate = await renderAdmitPlate({
+    thread: body.thread,
+    dispatch: body.dispatch,
+    evalId: `${body.thread}/${body.dispatch}/${body.generation}`,
+    ...(body.previous !== undefined ? { previous: body.previous } : {}),
+  });
+  return plate === undefined ? answer : { ...answer, plate };
 }
 
 /** A permit request's body, checked; null when malformed (dhg3 §4.2). */
@@ -175,6 +186,10 @@ const PERMIT_PATHS = ["/native/v1/admit/permit", "/native/v1/admit/permit/commit
 const NOTES_PATHS: Record<string, "release" | "delivered"> = {
   "/native/v1/admit/notes/release": "release",
   "/native/v1/admit/delivered": "delivered",
+};
+const PLATE_PATHS: Record<string, "commit" | "release"> = {
+  "/native/v1/admit/plate/commit": "commit",
+  "/native/v1/admit/plate/release": "release",
 };
 const shortText = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 1024;
 const IMAGE_PATH = /^\/native\/v1\/admit\/image\/([0-9a-f]{64})$/;
@@ -219,6 +234,19 @@ export async function handleAdmitRoute(request: Request, url: URL, peer?: string
     }
   }
   const notesOp = Object.hasOwn(NOTES_PATHS, path) ? NOTES_PATHS[path] : undefined;
+  const plateOp = Object.hasOwn(PLATE_PATHS, path) ? PLATE_PATHS[path] : undefined;
+  if (plateOp) {
+    if (!shortText(body?.thread) || !shortText(body?.evalId) || !admitDispatch(body.thread, body.evalId))
+      return reply({ error: "Invalid plate request" }, 400);
+    // Local on every machine, a follower too: plate never hops (§11).
+    try {
+      return reply({ status: plateOp === "commit" ? commitAdmitPlate(body.thread, body.evalId) : releaseAdmitPlate(body.thread, body.evalId) });
+    } catch (error) {
+      // The outbox retries a 503 until the store answers.
+      console.error(`native: admit plate ${plateOp} failed:`, (error as Error).message);
+      return reply({ error: "Plate store unavailable" }, 503);
+    }
+  }
   if (notesOp) {
     if (!shortText(body?.thread) || !shortText(body?.evalId)) return reply({ error: "Invalid notes request" }, 400);
     // The notes live with the gate authority; the follower hop comes with M3 step 7.

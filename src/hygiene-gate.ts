@@ -2401,6 +2401,8 @@ export type AdmitDecisionAnswer = {
   parts: AdmitPart[];
   notes: Array<{ debtId: string; text: string }>;
   reconciled?: true;
+  /** §11: this machine's plate block for a forward (null: nothing to show); absent out of plate's scope. */
+  plate?: string | null;
 };
 export type AdmitAnswer =
   | AdmitDecisionAnswer
