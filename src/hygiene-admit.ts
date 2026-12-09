@@ -30,6 +30,7 @@ import {
 } from "./hygiene-gate";
 import { admitHop, HOP_HEADER, loopResponse, MACHINE_HEADER, remoteGate, type HopFailure, type HopReply } from "./hygiene-remote";
 import { relayThread } from "./hygiene";
+import { tryLock, unlock, withLock } from "./filelock";
 import { nativeAuthorized } from "./native-route";
 import { refuseNonlocal } from "./pins";
 import { admitDispatch, commitAdmitPlate, releaseAdmitPlate, renderAdmitPlate } from "./plate-activity";
@@ -60,6 +61,14 @@ let storeLimits = IMAGE_STORE;
 const TEXT_MAX = 200_000;
 
 export const imageDir = () => join(dirname(statePath()), "admit-images");
+/**
+ * The store's own lock (M4, R2-M2): scan, bound check and write/rename are one step across proxy
+ * copies (two serve during a handoff). Not the state or permit lock: an upload never waits on a
+ * decision. Beside the folder, so a scan never counts it.
+ */
+const storeLock = () => join(dirname(statePath()), "admit-images.lock");
+const STORE_LOCK_WAIT_MS = 2_000;
+const missing = (error: unknown) => (error as NodeJS.ErrnoException)?.code === "ENOENT";
 const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 
 /** The image's media type from its first bytes; null for anything that isn't a photo we check. */
@@ -86,48 +95,97 @@ export function setImageStoreTestHooks(hooks: ImageStoreHooks): void {
   storeHooks = hooks;
 }
 
-/** Drops stored images past 7 days; the survivors' count and bytes. Never throws. */
+/**
+ * Drops stored images past 7 days; the survivors' count and bytes. Run under the store lock.
+ * Throws when the store can't be read whole: an unknown total is never spare room (R2-M2). A
+ * file gone between the listing and its stat or unlink (another copy pruned it) is skipped; an
+ * expired file that can't be unlinked still counts.
+ */
 function pruneImages(now = Date.now()): { count: number; bytes: number } {
   const kept = { count: 0, bytes: 0 };
+  let names: string[];
   try {
-    const names = readdirSync(imageDir());
-    storeHooks.listed?.(names);
-    for (const name of names) {
-      const path = join(imageDir(), name);
-      const stat = statSync(path);
-      if (now - stat.mtimeMs >= IMAGE_KEEP_MS) unlinkSync(path);
-      else {
-        kept.count++;
-        kept.bytes += stat.size;
-      }
+    names = readdirSync(imageDir());
+  } catch (error) {
+    if (missing(error)) return kept;
+    throw error;
+  }
+  storeHooks.listed?.(names);
+  for (const name of names) {
+    const path = join(imageDir(), name);
+    let stat;
+    try {
+      stat = statSync(path);
+    } catch (error) {
+      if (missing(error)) continue;
+      throw error;
     }
-  } catch {}
+    if (now - stat.mtimeMs >= IMAGE_KEEP_MS)
+      try {
+        unlinkSync(path);
+        continue;
+      } catch (error) {
+        if (missing(error)) continue;
+        console.error("native: could not prune an expired admit image:", (error as Error).message);
+      }
+    kept.count++;
+    kept.bytes += stat.size;
+  }
   return kept;
 }
 
-/** Stores one image under its sha256 (§3.1); idempotent, and a resend restarts its 7 days. */
+/** Expiry without an upload: best effort, and skipped while another copy holds the store (it is pruning). Never throws. */
+function pruneIdle(): void {
+  try {
+    mkdirSync(dirname(storeLock()), { recursive: true, mode: 0o700 });
+    if (!tryLock(storeLock(), false).held) return;
+    try {
+      pruneImages();
+    } finally {
+      unlock(storeLock());
+    }
+  } catch (error) {
+    console.error("native: admit image prune failed:", (error as Error).message);
+  }
+}
+
+/**
+ * Stores one image under its sha256 (§3.1); idempotent, and a resend restarts its 7 days. Throws
+ * (the route's 503 "Image store unavailable") when the store lock stays busy or a scan fails.
+ */
 export function admitImage(sha: string, bytes: Uint8Array): { ok: true } | { full: true } | AdmitRefusal {
   if (!SHA256.test(sha)) return { outcome: "admission_refused", reason: "malformed" };
   if (bytes.length > IMAGE_MAX_BYTES) return { outcome: "admission_refused", reason: "too_large" };
   if (sha256(bytes) !== sha) return { outcome: "admission_refused", reason: "sha_mismatch" };
   if (!mediaType(bytes)) return { outcome: "admission_refused", reason: "not_image" };
   mkdirSync(imageDir(), { recursive: true, mode: 0o700 });
-  const path = join(imageDir(), sha);
-  if (existsSync(path)) {
-    const now = new Date();
-    utimesSync(path, now, now);
-  } else {
-    // Expired images first, then the bound, before anything is written.
-    const kept = pruneImages();
-    storeHooks.scanned?.();
-    if (kept.count + 1 > storeLimits.count || kept.bytes + bytes.length > storeLimits.bytes) return { full: true };
-    const temporary = `${path}.${process.pid}.tmp`;
-    writeFileSync(temporary, bytes, { mode: 0o600 });
-    renameSync(temporary, path);
-    return { ok: true };
-  }
-  pruneImages();
-  return { ok: true };
+  return withLock(
+    storeLock(),
+    () => {
+      const path = join(imageDir(), sha);
+      if (existsSync(path)) {
+        const now = new Date();
+        utimesSync(path, now, now);
+        try {
+          pruneImages();
+        } catch (error) {
+          // Stored already: a failed prune costs no capacity here.
+          console.error("native: admit image prune failed:", (error as Error).message);
+        }
+        return { ok: true as const };
+      }
+      // Expired images first, then the bound, before anything is written; all under the store lock.
+      const kept = pruneImages();
+      storeHooks.scanned?.();
+      if (kept.count + 1 > storeLimits.count || kept.bytes + bytes.length > storeLimits.bytes) return { full: true as const };
+      const temporary = `${path}.${process.pid}.tmp`;
+      writeFileSync(temporary, bytes, { mode: 0o600 });
+      renameSync(temporary, path);
+      return { ok: true as const };
+    },
+    STORE_LOCK_WAIT_MS,
+    false,
+  );
 }
 
 const str = (v: unknown, max = 256): v is string => typeof v === "string" && v.length > 0 && v.length <= max;
@@ -212,7 +270,7 @@ export async function admitRequest(raw: unknown, opts: { hopped?: boolean; machi
   if (!body) return { outcome: "admission_refused", reason: "malformed" };
   const remote = remoteGate();
   // Expiry without an upload (M3 r2): every admission on the authority prunes; at most 2000 entries, human rate.
-  if (!remote) pruneImages();
+  if (!remote) pruneIdle();
   const images: Array<{ part: number; sha256: string; url: string }> = [];
   // A follower stores no images: the authority reads its own store (A1-A2 need only the shas).
   if (remote) for (const image of body.human.images) images.push({ ...image, url: "" });
