@@ -572,6 +572,7 @@ export async function permitRequest(body: PermitBody): Promise<PermitAnswer> {
     }
     const permit = grantPermit(file, { kind: body.kind, ...(body.thread ? { thread: body.thread } : {}), shas: [...body.shas], members: body.members.map((m) => m.evalId) }, mono);
     writePermits(path, file);
+    runTestHooks.permitGranted?.();
     return { ok: true, permit: permit.id, withheld, gate };
   } finally {
     releasePermitLock(path);
@@ -980,6 +981,7 @@ async function queueEmptied(): Promise<void> {
       const file = readPermits(path);
       const mono = monoMs();
       let changed = prune(file, mono);
+      let clearedOwn = false;
       // E5: the holder's marker clears only when no other live copy is registered; else it
       // waits, idle, for the last of them to unregister and clear it.
       if (ownMarker(file.hold)) {
@@ -987,13 +989,16 @@ async function queueEmptied(): Promise<void> {
           file.hold!.holderIdle = true;
           file.hold!.heartbeatMono = mono;
           idleFlagged = true;
-        } else file.hold = null;
+        } else {
+          file.hold = null;
+          clearedOwn = true;
+        }
         changed = true;
       }
       if (copyRegistered && unregisterCopy(file, mono)) changed = true;
       copyRegistered = false;
       if (changed) writePermits(path, file);
-      if (changed && !file.hold) runTestHooks.markerCleared?.();
+      if (clearedOwn) runTestHooks.markerCleared?.();
       if (!ownMarker(file.hold)) stopHeartbeat();
     } finally {
       releasePermitLock(path);

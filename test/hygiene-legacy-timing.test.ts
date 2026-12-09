@@ -56,23 +56,83 @@ const say = (thread: string, text: string) => gateRequest({ model: "opus", promp
 const KEY = "timing-test-key";
 /**
  * This thread's run-queue wait so far (ms; /proc/thread-self/schedstat, field 2): time it was
- * ready to run but another task had the CPU. A latency row subtracts it over the same interval,
- * so the bound is on what the code does (computing or blocking), not on machine load (M4: T-1,
- * T-11 failed at ~40% CPU pressure with the code idle). 0 where it can't be read.
+ * ready to run but another task had the CPU; null when it can't be read or parsed. M4: T-1 and
+ * T-11 failed at ~40% CPU pressure with the code idle; every overshoot measured was this wait.
  */
-const runQueueMs = (() => {
+function runQueueMs(): number | null {
   try {
-    readFileSync("/proc/thread-self/schedstat", "utf8");
+    const ns = Number(readFileSync("/proc/thread-self/schedstat", "utf8").split(" ")[1]);
+    return Number.isFinite(ns) && ns >= 0 ? ns / 1e6 : null;
   } catch {
-    return () => 0;
+    return null;
   }
-  return () => Number(readFileSync("/proc/thread-self/schedstat", "utf8").split(" ")[1]) / 1e6;
-})();
-/** Every time the queue-empty step cleared this process's hold marker (Date.now()). */
-function watchMarkerClears(): number[] {
-  const clears: number[] = [];
-  setRunTestHooks({ markerCleared: () => void clears.push(Date.now()) });
-  return clears;
+}
+/** One measured interval: elapsed wall time, and this thread's run-queue wait in it (null: unreadable). */
+type Interval = { raw: number; wait: number | null };
+/** The interval net of run-queue wait; raw when the wait is unknown for it. */
+const adjusted = (i: Interval) => (i.wait === null ? i.raw : i.raw - i.wait);
+/** An interval no other task kept this thread off the CPU for: the raw deadline applies as is. */
+const UNCONTENDED_MS = 5;
+const uncontended = (i: Interval) => i.wait !== null && i.wait < UNCONTENDED_MS;
+/** Times `fn` with both run-queue reads inside the bracket. */
+function timed(fn: () => void): Interval {
+  const t = performance.now();
+  const q = runQueueMs();
+  fn();
+  const q2 = runQueueMs();
+  const raw = performance.now() - t;
+  return { raw, wait: q === null || q2 === null ? null : Math.max(0, q2 - q) };
+}
+const describe1 = (i: Interval | undefined) => (i ? `raw ${i.raw.toFixed(1)} ms, run-queue wait ${i.wait === null ? "unknown" : `${i.wait.toFixed(1)} ms`}` : "none");
+/**
+ * The order of permit grants and of this process's own marker clears, recorded by the code at
+ * their writes under the permit lock (exact, unlike timestamps taken after an answer returns).
+ * The test adds "seen" when it has seen the hold marker.
+ */
+function watchPermitOrder(): Array<"seen" | "grant" | "clear"> {
+  const order: Array<"seen" | "grant" | "clear"> = [];
+  setRunTestHooks({ markerCleared: () => void order.push("clear"), permitGranted: () => void order.push("grant") });
+  return order;
+}
+/** No grant between the marker being seen and the first clear, and exactly one clear (one epoch). */
+function expectOneEpoch(order: Array<"seen" | "grant" | "clear">): void {
+  const seen = order.indexOf("seen");
+  const clear = order.indexOf("clear");
+  expect(seen).toBeGreaterThanOrEqual(0);
+  expect(clear).toBeGreaterThan(seen);
+  expect(order.slice(seen, clear).filter((e) => e === "grant")).toEqual([]);
+  expect(order.filter((e) => e === "clear").length).toBe(1);
+}
+const sameMarker = (a: PermitFile["hold"], b: PermitFile["hold"]) => !!a && !!b && a.id === b.id;
+/**
+ * The chain's barrier (r2, Noether M3): a run queued after every run of the chain, held until
+ * `release`. While it is pending the queue is not empty, so the marker must stay and a permit
+ * must be refused, whatever the earlier runs did.
+ */
+async function chainBarrier(chainRuns: number) {
+  await until(() => testOnlyRunInternals.queued() >= chainRuns, 10_000, `${chainRuns} queued runs`);
+  let release!: () => void;
+  let started = false;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  const done = testOnlyRunInternals.serialized(async () => {
+    started = true;
+    await gate;
+  });
+  return {
+    /** Every earlier run has finished and the barrier is running. */
+    reached: () => until(() => started && testOnlyRunInternals.queued() === 1, 15_000, "the barrier run"),
+    release: async () => {
+      release();
+      await done;
+    },
+  };
+}
+async function until(what: () => boolean, ms: number, label: string): Promise<void> {
+  const end = Date.now() + ms;
+  while (!what()) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${label}`);
+    await Bun.sleep(5);
+  }
 }
 const AUTHORITY_ENV = ["PROXY_API_KEY", "PROXY_NATIVE_ENGINE", "PORT"];
 /** Serves this process (the authority) on a free port; `close` restores the environment. */
@@ -154,18 +214,24 @@ afterEach(() => {
 
 test("T-1: no permit: the permit-lock check a save adds is <= 5 ms at p99; a run that does not save never touches the permit file", async () => {
   const path = statePath();
-  const times: number[] = [];
+  const intervals: Interval[] = [];
   for (let i = 0; i < 200; i++) {
-    const queued = runQueueMs();
-    const t = performance.now();
-    expect(tryPermitLock(path)).toBe(true);
-    openPermits(readPermits(path));
-    releasePermitLock(path);
-    const took = performance.now() - t;
-    times.push(took - (runQueueMs() - queued));
+    let locked = false;
+    intervals.push(
+      timed(() => {
+        locked = tryPermitLock(path);
+        openPermits(readPermits(path));
+        releasePermitLock(path);
+      }),
+    );
+    expect(locked).toBe(true);
   }
-  times.sort((x, y) => x - y);
-  expect(times[Math.floor(times.length * 0.99)]!).toBeLessThanOrEqual(5);
+  const p99 = (xs: number[]) => [...xs].sort((x, y) => x - y)[Math.min(xs.length - 1, Math.floor(xs.length * 0.99))]!;
+  // Raw acceptance: the iterations no other task delayed meet 5 ms at p99 as measured.
+  const clean = intervals.filter(uncontended).map((i) => i.raw);
+  if (clean.length) expect(p99(clean)).toBeLessThanOrEqual(5);
+  // Every iteration, net of run-queue wait (raw where the wait is unknown): what the code itself takes.
+  expect(p99(intervals.map(adjusted))).toBeLessThanOrEqual(5);
   // A decision with nothing to save: no permit file appears.
   await say(A, "hi");
   expect(existsSync(join(process.env.PROXY_STATE_DIR!, "hygiene-permits.json"))).toBe(false);
@@ -222,16 +288,17 @@ test("T-5: a Codex decision and a BYPASS queued behind a hold are each answered 
 
 test("T-6: a chain: permit requests every 100 ms, an arming save, 5 queued decisions, a second arming save: no grant until the marker clears; each op <= ttl + 2 s", async () => {
   const ttl = 1_500;
-  const clears = watchMarkerClears();
+  const order = watchPermitOrder();
   const h = await hold(ttl);
-  const markerSeen = Date.now();
-  const grants: number[] = [];
+  const marker = permitFile().hold;
+  order.push("seen");
+  let grants = 0;
   let polling = true;
   const poll = (async () => {
     while (polling) {
       for (const thread of ["c1", "c2", "c3"]) {
         const answer = await permitRequest({ kind: "lookup", thread, members: [], shas: [] });
-        if (answer.ok) grants.push(Date.now());
+        if (answer.ok) grants++;
       }
       await Bun.sleep(100);
     }
@@ -239,19 +306,24 @@ test("T-6: a chain: permit requests every 100 ms, an arming save, 5 queued decis
   const t0 = Date.now();
   const decisions = Array.from({ length: 5 }, (_, i) => say(i % 2 ? A : B, `hello ${i}`).then(() => Date.now() - t0));
   const second = testOnlyRunInternals.serialized(async () => testOnlyRunInternals.saveState({ ...(loadState() as GateState), debts: [...loadState().debts, penance("p2") as never] } as GateState)).then(() => Date.now() - t0);
+  // The hold, 5 decisions and the second save are queued; the barrier goes after them.
+  const barrier = await chainBarrier(7);
+  await barrier.reached();
+  // Every run of the chain has finished, but the queue is not empty: the same marker, no grant.
+  expect(await permitRequest({ kind: "lookup", thread: "c9", members: [], shas: [] })).toMatchObject({ ok: false, reason: "busy" });
+  expect(sameMarker(permitFile().hold, marker)).toBe(true);
+  await barrier.release();
   const times = await Promise.all([...decisions, second]);
   await h.done;
   // The queue has emptied: the marker clears, then grants resume.
-  const cleared = Date.now();
+  await until(() => order.includes("clear"), 5_000, "the marker clear");
+  expect(await permitRequest({ kind: "lookup", thread: "c9", members: [], shas: [] })).toMatchObject({ ok: true });
   await Bun.sleep(300);
   polling = false;
   await poll;
-  // One epoch: the marker cleared once, when the queue emptied, and no grant was answered before
-  // that (each grant is stamped after its answer, so a later stamp never hides an earlier grant).
-  expect(clears.length).toBe(1);
-  expect(clears[0]).toBeLessThanOrEqual(cleared);
-  expect(grants.filter((t) => t >= markerSeen && t < clears[0])).toEqual([]);
-  expect(grants.length).toBeGreaterThan(0);
+  // One epoch: no grant written between the marker being seen and its one clear.
+  expectOneEpoch(order);
+  expect(grants).toBeGreaterThan(0);
   for (const t of times) expect(t).toBeLessThanOrEqual(ttl + 2_000);
   expect(disk().debts.map((d: { id: string }) => d.id)).toEqual(["p", "p2"]);
 }, 20_000);
@@ -272,21 +344,29 @@ test("T-9: the checking reply during a hold is answered with no added wait (it t
   await h.done;
 });
 
-test("T-11: during a hold the event loop never blocks (every 10 ms tick within 50 ms)", async () => {
+test("T-11: during a hold the event loop never blocks (every 10 ms tick within 50 ms, through the hold's end)", async () => {
   const h = await hold(1_500);
+  const intervals: Interval[] = [];
   let last = performance.now();
-  let lastQueued = runQueueMs();
-  let worst = 0;
-  const timer = setInterval(() => {
+  let lastWait = runQueueMs();
+  const sample = () => {
     const now = performance.now();
-    const queued = runQueueMs();
-    worst = Math.max(worst, now - last - (queued - lastQueued));
+    const wait = runQueueMs();
+    intervals.push({ raw: now - last, wait: wait === null || lastWait === null ? null : Math.max(0, wait - lastWait) });
     last = now;
-    lastQueued = queued;
-  }, 10);
+    lastWait = wait;
+  };
+  const timer = setInterval(sample, 10);
   await h.done;
+  // The interval the hold ended in (its final staged commit), which no tick may have closed.
+  sample();
   clearInterval(timer);
-  expect(worst).toBeLessThan(50);
+  const worstRaw = intervals.filter(uncontended).sort((a, b) => b.raw - a.raw)[0];
+  const worstNet = [...intervals].sort((a, b) => adjusted(b) - adjusted(a))[0];
+  // Raw acceptance: every interval no other task delayed is within 50 ms as measured.
+  expect(worstRaw ? worstRaw.raw : 0, `worst uncontended interval: ${describe1(worstRaw)}`).toBeLessThan(50);
+  // Every interval, net of run-queue wait (raw where unknown): the code never held the loop 50 ms.
+  expect(adjusted(worstNet!), `worst interval net of run-queue wait: ${describe1(worstNet)}`).toBeLessThan(50);
 });
 
 test("T-12: a status read during a hold shows the pre-hold state until the rename, then the new one", async () => {
@@ -302,16 +382,15 @@ test("T-7: T-6 with the Codex decisions sent by a follower through /hygiene/nati
   const auth = authority();
   try {
     const ttl = 1_500;
-    const clears = watchMarkerClears();
+    const order = watchPermitOrder();
     const h = await hold(ttl);
-    const markerSeen = Date.now();
-    const grants: number[] = [];
+    const marker = permitFile().hold;
+    order.push("seen");
     let polling = true;
     const poll = (async () => {
       while (polling) {
         for (const thread of ["c1", "c2", "c3"]) {
-          const answer = await permitRequest({ kind: "lookup", thread, members: [], shas: [] });
-          if (answer.ok) grants.push(Date.now());
+          await permitRequest({ kind: "lookup", thread, members: [], shas: [] });
         }
         await Bun.sleep(100);
       }
@@ -321,10 +400,17 @@ test("T-7: T-6 with the Codex decisions sent by a follower through /hygiene/nati
       remoteGateRequest(auth.base, { model: "opus", prompt_cache_key: thread, client_metadata: meta, input: [env, user(text)] } as ResponsesRequest, true);
     const decisions = Array.from({ length: 5 }, (_, i) => follow(i % 2 ? A : B, `hello ${i}`).then((d) => [d, Date.now() - t0] as const));
     const second = testOnlyRunInternals.serialized(async () => testOnlyRunInternals.saveState({ ...(loadState() as GateState), debts: [...loadState().debts, penance("p2") as never] } as GateState)).then(() => Date.now() - t0);
+    // The follower's decisions reach this authority over HTTP; the barrier goes after all of them.
+    const barrier = await chainBarrier(7);
+    await barrier.reached();
+    expect(await permitRequest({ kind: "lookup", thread: "c9", members: [], shas: [] })).toMatchObject({ ok: false, reason: "busy" });
+    expect(sameMarker(permitFile().hold, marker)).toBe(true);
+    await barrier.release();
     const answers = await Promise.all(decisions);
     const times = [...answers.map(([, t]) => t), await second];
     await h.done;
-    const cleared = Date.now();
+    await until(() => order.includes("clear"), 5_000, "the marker clear");
+    expect(await permitRequest({ kind: "lookup", thread: "c9", members: [], shas: [] })).toMatchObject({ ok: true });
     await Bun.sleep(300);
     polling = false;
     await poll;
@@ -334,9 +420,7 @@ test("T-7: T-6 with the Codex decisions sent by a follower through /hygiene/nati
       expect(decision).toMatchObject({ action: "respond" }); // armed by the held save: each is held
       expect((decision as { gateUnavailable?: boolean }).gateUnavailable).toBeUndefined();
     }
-    expect(clears.length).toBe(1);
-    expect(clears[0]).toBeLessThanOrEqual(cleared);
-    expect(grants.filter((t) => t >= markerSeen && t < clears[0])).toEqual([]);
+    expectOneEpoch(order);
     for (const t of times) expect(t).toBeLessThanOrEqual(ttl + 2_000);
     expect(disk().debts.map((d: { id: string }) => d.id)).toEqual(["p", "p2"]);
   } finally {

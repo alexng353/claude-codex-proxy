@@ -142,8 +142,10 @@ export type RunTestHooks = {
   afterRename?: () => void;
   /** Called right before the draining-marker write that follows a successful commit. */
   markerWrite?: () => void;
-  /** Called right after the queue-empty step wrote the permit file with this process's hold marker cleared. */
+  /** Called right after the queue-empty step wrote the permit file that removed this process's own hold marker. */
   markerCleared?: () => void;
+  /** Called right after a permit grant's write, under the permit lock (so grants and clears order exactly). */
+  permitGranted?: () => void;
   /** Called at DONE before anything else (a peer process can be killed there, after its rename). */
   beforeDone?: () => void;
 };
