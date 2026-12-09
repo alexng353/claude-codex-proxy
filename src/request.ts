@@ -8,6 +8,7 @@ import type {
   ResponsesRequest,
   ResponseTool,
 } from "./types";
+import { CONVERTED_CALL_PREFIX } from "./native-tools";
 
 export const COMPUTER_TOOL_NAME = "__codex_computer_use";
 export const TOOL_SEARCH_NAME = "__codex_tool_search";
@@ -404,7 +405,11 @@ export const serializeItem = (item: ResponseInputItem): string => {
     return `<tool_result call_id=${JSON.stringify(item.call_id)}>\n${JSON.stringify(item.tools ?? [])}\n</tool_result>`;
   }
   if (item.type === "function_call" || item.type === "custom_tool_call") {
-    return `<assistant_tool_call name=${JSON.stringify(item.name)} call_id=${JSON.stringify(item.call_id)}>\n${item.arguments ?? item.input ?? "{}"}\n</assistant_tool_call>`;
+    // A call the proxy converted is shown by the name the model called it (today.create_thread);
+    // every other echo keeps its d452958 form.
+    const name =
+      item.namespace && item.call_id?.startsWith(CONVERTED_CALL_PREFIX) ? `${item.namespace}.${item.name}` : item.name;
+    return `<assistant_tool_call name=${JSON.stringify(name)} call_id=${JSON.stringify(item.call_id)}>\n${item.arguments ?? item.input ?? "{}"}\n</assistant_tool_call>`;
   }
   if (
     item.type === "function_call_output" ||

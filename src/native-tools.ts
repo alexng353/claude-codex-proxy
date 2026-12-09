@@ -36,15 +36,37 @@ export type NativeToolUse = {
 export const NO_SUCH_TOOL = "No such tool available";
 const REFUSED_NAME = /No such tool available: ([^\s<]+)/;
 
+/** A tool_result's text: the string itself, or its text blocks' text. */
+function resultText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((block) => (isRecord(block) && block.type === "text" && typeof block.text === "string" ? block.text : ""))
+    .join("\n");
+}
+
 /** Whether a tool_result is Claude Code refusing the tool `name` it answers. */
 export function refusesTool(name: string, isError: unknown, content: unknown): boolean {
   if (isError !== true) return false;
-  const text = typeof content === "string" ? content : JSON.stringify(content ?? "");
-  return REFUSED_NAME.exec(text)?.[1] === name;
+  return REFUSED_NAME.exec(resultText(content))?.[1] === name;
 }
 
 /** Call ids of converted calls start with this, so the next turn can show them (claude.ts). */
 export const CONVERTED_CALL_PREFIX = "call_native_";
+
+// The guard's mark on a call it converted. A symbol, set non-enumerable, so no JSON the
+// model writes can carry it and no copy of the call spreads it.
+const CONVERTED = Symbol("native-tool-convert");
+
+/** Whether the guard itself converted this call (never a field the model wrote). */
+export function isConvertedCall(call: object): boolean {
+  return (call as { [CONVERTED]?: true })[CONVERTED] === true;
+}
+
+function markConverted<T extends object>(call: T): T {
+  Object.defineProperty(call, CONVERTED, { value: true, enumerable: false });
+  return call;
+}
 
 /**
  * The exact Codex tool name a native tool_use name means, taken from `allowed` (the
@@ -81,8 +103,9 @@ export function codexToolMatch(
   return matches.length === 1 ? { name: matches[0]!, exact: false } : undefined;
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 const own = (object: object, key: string): boolean => Object.hasOwn(object, key);
 
 /** The JSON types a property schema allows, or undefined when it does not say. */
@@ -117,9 +140,9 @@ function hasType(value: unknown, types: readonly string[]): boolean {
  * additionalProperties is false, or a value of an undeclared type. Native inputs often
  * carry a number or object as a JSON string (write_stdin session_id "12"); such a
  * string is decoded when the decoded value has a declared type (a number only when it
- * decodes exactly). A field declared a string is never decoded. Nested values are
- * left for the tool itself to check. Only own keys count, and the result keeps a
- * `__proto__` key as data.
+ * and every number in it, at any depth, decodes exactly: see decodeExact). A field
+ * declared a string is never decoded. Nested values are otherwise left for the tool
+ * itself to check. Only own keys count, and the result keeps a `__proto__` key as data.
  */
 function functionArguments(contract: unknown, input: unknown): string | undefined {
   if (!isRecord(input)) return undefined;
@@ -140,17 +163,32 @@ function functionArguments(contract: unknown, input: unknown): string | undefine
       continue;
     }
     if (typeof value !== "string") return undefined;
-    let decoded: unknown;
-    try {
-      decoded = JSON.parse(value);
-    } catch {
-      return undefined;
-    }
-    if (!hasType(decoded, types)) return undefined;
-    if (typeof decoded === "number" && JSON.stringify(decoded) !== value.trim()) return undefined;
-    out[key] = decoded;
+    const decoded = decodeExact(value);
+    if (!decoded || !hasType(decoded.value, types)) return undefined;
+    out[key] = decoded.value;
   }
   return JSON.stringify(out);
+}
+
+/**
+ * JSON text decoded only when every number in it, at any depth, re-encodes to its
+ * own source text ('9007199254740993', '1.0', '1e3' do not); otherwise undefined.
+ * The check reads each number's source from the reviver's context. A runtime that
+ * gives no context fails closed: a number it cannot check is not converted.
+ */
+function decodeExact(text: string): { value: unknown } | undefined {
+  let exact = true;
+  let value: unknown;
+  try {
+    value = JSON.parse(text, (_key: string, item: unknown, context?: { source?: unknown }) => {
+      if (typeof item === "number" && (typeof context?.source !== "string" || JSON.stringify(item) !== context.source))
+        exact = false;
+      return item;
+    });
+  } catch {
+    return undefined;
+  }
+  return exact ? { value } : undefined;
 }
 
 /** The keys native apply_patch calls were seen to carry their patch under (Dec 9 transcripts). */
@@ -160,8 +198,9 @@ const CUSTOM_INPUT_KEYS = new Set(["input", "patch", "arguments"]);
  * What Codex should receive as the arguments of a native call to `tool`, or undefined
  * when the input does not fit its contract. A custom tool (apply_patch) takes a raw
  * string: the native input must hold exactly one key, one of CUSTOM_INPUT_KEYS, with
- * a non-empty string. The computer tool is never converted: a guessed click is worse
- * than a round.
+ * a non-empty string that is not itself JSON of an object, array or string (a
+ * wrapper around the input, not the input; a real patch never parses as JSON). The
+ * computer tool is never converted: a guessed click is worse than a round.
  */
 export function nativeArguments(tool: ToolDescriptor, input: unknown): string | undefined {
   if (tool.type === "custom") {
@@ -169,10 +208,21 @@ export function nativeArguments(tool: ToolDescriptor, input: unknown): string | 
     const entries = Object.entries(input);
     if (entries.length !== 1) return undefined;
     const [key, value] = entries[0]!;
-    return CUSTOM_INPUT_KEYS.has(key) && typeof value === "string" && value !== "" ? value : undefined;
+    if (!CUSTOM_INPUT_KEYS.has(key) || typeof value !== "string" || value === "") return undefined;
+    return isJsonWrapper(value) ? undefined : value;
   }
   if (tool.type === "function" || tool.type === "tool_search") return functionArguments(tool.contract, input);
   return undefined;
+}
+
+/** Whether a string is JSON of an object, array or string. */
+function isJsonWrapper(text: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return typeof parsed === "string" || (typeof parsed === "object" && parsed !== null);
+  } catch {
+    return false;
+  }
 }
 
 /** JSON with object keys sorted, so two inputs that differ only in key order compare equal. */
@@ -202,8 +252,8 @@ const SWITCHED_OFF = new Set(["0", "false", "off", "no"]);
 export const nativeConvertEnabled = (): boolean =>
   !SWITCHED_OFF.has((process.env.PROXY_NATIVE_CONVERT ?? "").trim().toLowerCase());
 
-/** A converted call; `native` marks it for the call id (CONVERTED_CALL_PREFIX). */
-type Call = { name: string; arguments: string; native: true };
+/** A converted call, marked by the guard for its call id (isConvertedCall). */
+type Call = { name: string; arguments: string };
 
 /** What to do with an answer's native calls: append `converted`, or send `nudge`. */
 export type NativeVerdict = { converted: Call[]; nudge?: undefined } | { converted?: undefined; nudge: string };
@@ -241,7 +291,8 @@ export class NativeToolGuard {
     this.allowed = new Set(tools.keys());
   }
 
-  check(uses: readonly NativeToolUse[], toolCalls: readonly { name: string }[]): NativeVerdict | undefined {
+  /** `text` is the answer's final text as Codex would get it: any non-blank text nudges. */
+  check(uses: readonly NativeToolUse[], toolCalls: readonly { name: string }[], text: string): NativeVerdict | undefined {
     // A name the answer already calls properly needs no correction.
     const called = new Set(toolCalls.map((call) => call.name));
     const hits = uses
@@ -249,15 +300,22 @@ export class NativeToolGuard {
       .filter((hit): hit is { use: NativeToolUse; match: { name: string; exact: boolean } } =>
         hit.match !== undefined && !called.has(hit.match.name));
     if (hits.length === 0) return undefined;
-    const answer = this.answerReason(uses, toolCalls);
-    const verdicts = hits.map((hit) => ({
+    const answer = this.answerReason(uses, toolCalls, text);
+    let verdicts = hits.map((hit) => ({
       ...hit,
       ...(answer ? { args: undefined, reason: answer } : this.convertible(hit.use, hit.match)),
     }));
+    // Two natives that become the same Codex call (12 and "12", input and patch) are
+    // one call made twice: the whole answer nudges.
+    if (verdicts.every((verdict) => verdict.args !== undefined)) {
+      const calls = verdicts.map((verdict) => `${verdict.match.name}\u0000${this.callKey(verdict.match.name, verdict.args!)}`);
+      if (new Set(calls).size < calls.length)
+        verdicts = verdicts.map((verdict) => ({ ...verdict, args: undefined, reason: "duplicate" }));
+    }
     if (verdicts.every((verdict) => verdict.args !== undefined)) {
       for (const verdict of verdicts) this.log(verdict.match.name, "converted", "refused-in-query");
       return {
-        converted: verdicts.map((verdict) => ({ name: verdict.match.name, arguments: verdict.args!, native: true as const })),
+        converted: verdicts.map((verdict) => markConverted({ name: verdict.match.name, arguments: verdict.args! })),
       };
     }
     const pending = [...new Set(hits.map((hit) => hit.match.name))];
@@ -285,16 +343,26 @@ export class NativeToolGuard {
   }
 
   /** Why the answer as a whole keeps the nudge, or undefined when its natives may convert. */
-  private answerReason(uses: readonly NativeToolUse[], toolCalls: readonly { name: string }[]): string | undefined {
+  private answerReason(
+    uses: readonly NativeToolUse[],
+    toolCalls: readonly { name: string }[],
+    text: string,
+  ): string | undefined {
     if (!this.convert) return "disabled";
     if (toolCalls.length > 0) return "answer-has-calls";
+    // Bubble, 03:22 PCT Dec 9: with any text the proxy cannot tell "I couldn't run it"
+    // from "I've decided not to", so only a silent answer converts.
+    if (text.trim() !== "") return "has-text";
     const matches = uses.map((use) => codexToolMatch(use.name, this.allowed));
     if (matches.some((match) => match === undefined)) return "other-native";
     if (uses.some((use) => use.afterResult) || new Set(uses.map((use) => use.messageId)).size > 1)
       return "not-one-batch";
-    const calls = uses.map((use, index) => `${matches[index]!.name}\u0000${canonical(use.input)}`);
-    if (new Set(calls).size < calls.length) return "duplicate";
     return undefined;
+  }
+
+  /** A converted call's arguments in a form two equal calls share: key-sorted JSON, or a custom tool's raw string. */
+  private callKey(name: string, args: string): string {
+    return this.tools.get(name)!.type === "custom" ? args : canonical(JSON.parse(args));
   }
 
   /** The Codex arguments for one native call, or why it keeps the nudge. */

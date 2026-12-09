@@ -57,6 +57,7 @@ import { markThreadInFlight } from "./in-flight";
 import { codexSpawnCorrection, noteAgentCodexStarts } from "./codex-cap";
 import {
   CONVERTED_CALL_PREFIX,
+  isConvertedCall,
   nativeConvertEnabled,
   NativeToolGuard,
   newNudgeState,
@@ -1364,9 +1365,10 @@ async function runClaudeTurn(
   // Measured only (a blocking check is a follow-up): the text goes out unchanged.
   noteThirdPerson(structured.text, worker.sessionId);
 
-  const toolCalls = structured.tool_calls.map(({ native, ...call }: { name: string; arguments: string; native?: true }) => ({
+  // Only the guard's own verdict marks a call converted; nothing the model wrote can.
+  const toolCalls = structured.tool_calls.map((call) => ({
     ...call,
-    callId: `${native ? CONVERTED_CALL_PREFIX : "call_"}${crypto.randomUUID().replaceAll("-", "")}`,
+    callId: `${isConvertedCall(call) ? CONVERTED_CALL_PREFIX : "call_"}${crypto.randomUUID().replaceAll("-", "")}`,
   }));
   // Normalize before parking so Codex's echo of this turn matches lastTurn.text.
   // rawAnswer (the transcript's own text, which prediction forks look up) is left as
@@ -1405,7 +1407,7 @@ async function corrected(
   try {
     let retries = 0;
     for (let attempt = 2; ; attempt++) {
-      const verdict = native?.check(worker.nativeToolUses, structured.tool_calls);
+      const verdict = native?.check(worker.nativeToolUses, structured.tool_calls, structured.text);
       // Decided: the native calls (and their arguments) are not needed again.
       worker.nativeToolUses = [];
       // Converted native calls run as if the model had returned them, in the order it
