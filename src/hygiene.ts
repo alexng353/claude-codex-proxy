@@ -1781,7 +1781,7 @@ export function isSidePrompt(request: ResponsesRequest): boolean {
  * Plate's relay chat. dthread (~/code/alexng353/dthread) sends Alex's
  * terminal input from it, so the same variable configures both.
  */
-const relayThread = () => process.env.DTHREAD_RELAY_THREAD || "01a0fa23-38a5-7ae3-8afa-ff89f646b836";
+export const relayThread = () => process.env.DTHREAD_RELAY_THREAD || "01a0fa23-38a5-7ae3-8afa-ff89f646b836";
 
 // `[^<]*` in <input> requires Desktop's escaping: raw markup means someone
 // other than Desktop built the envelope.

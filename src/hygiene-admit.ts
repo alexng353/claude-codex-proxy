@@ -8,6 +8,10 @@
  * - `POST /native/v1/admit/notes/release|delivered`: the outbox ends a note owner (§10).
  * - `POST /native/v1/admit/plate/commit|release`: the outbox settles this machine's plate block (§11).
  * - `POST /native/v1/admit/permit|permit/commit|permit/abort|probe`: the permit (M2).
+ * - `GET  /native/v1/capabilities`: the versions a daemon checks before enabling (§15.1).
+ *
+ * On a follower (HYGIENE_GATE_REMOTE) every route but plate hops to the authority's same
+ * `/native/v1/...` route (§15.2) and keeps nothing; plate is this machine's own and never hops.
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -24,7 +28,8 @@ import {
   type AdmitOrigin,
   type PermitBody,
 } from "./hygiene-gate";
-import { remoteGate } from "./hygiene-remote";
+import { admitHop, HOP_HEADER, loopResponse, MACHINE_HEADER, remoteGate, type HopFailure, type HopReply } from "./hygiene-remote";
+import { relayThread } from "./hygiene";
 import { nativeAuthorized } from "./native-route";
 import { refuseNonlocal } from "./pins";
 import { admitDispatch, commitAdmitPlate, releaseAdmitPlate, renderAdmitPlate } from "./plate-activity";
@@ -127,12 +132,46 @@ function admitBody(raw: any): AdmitBody | null {
   };
 }
 
-/** `POST /native/v1/admit`: the typed answer (§3.4). Throws `AdmitAmbiguous` for a 500. */
-export async function admitRequest(raw: unknown): Promise<AdmitAnswer | AdmitRefusal> {
+/** The authority refused a hopped admission; the follower answers the same refusal. */
+class HopRefused extends Error {
+  constructor(readonly refusal: AdmitRefusal) {
+    super(`authority refused: ${refusal.reason}`);
+  }
+}
+const REFUSALS = new Set(["malformed", "image_missing", "not_image", "too_large", "sha_mismatch"]);
+const MACHINE = /^[A-Za-z0-9._-]{1,64}$/;
+
+const parsed = (hop: HopReply): any => {
+  try {
+    return JSON.parse(new TextDecoder().decode(hop.body));
+  } catch {
+    return undefined;
+  }
+};
+
+/** A3 on a follower: the normalized body to the authority; its answer, typed (§15.2). */
+async function followAdmit(remote: string, body: AdmitBody): Promise<AdmitAnswer> {
+  const hop = await admitHop(remote, "/native/v1/admit", { body: JSON.stringify(body), contentType: "application/json" });
+  if (typeof hop === "string") return { outcome: hop };
+  const answer = parsed(hop);
+  if (hop.status === 200) return typeof answer?.outcome === "string" ? (answer as AdmitAnswer) : { outcome: "authority_unknown" };
+  if (answer?.outcome === "admission_refused" && REFUSALS.has(answer.reason)) throw new HopRefused({ outcome: "admission_refused", reason: answer.reason });
+  if (hop.status === 500) throw new AdmitAmbiguous("authority: admission outcome unknown");
+  throw new Error(`authority answered ${hop.status}`);
+}
+
+/**
+ * `POST /native/v1/admit`: the typed answer (§3.4). Throws `AdmitAmbiguous` for a 500.
+ * `hopped`: a follower sent it; its plate is the follower's, so none is rendered here.
+ */
+export async function admitRequest(raw: unknown, opts: { hopped?: boolean; machine?: string } = {}): Promise<AdmitAnswer | AdmitRefusal> {
   const body = admitBody(raw);
   if (!body) return { outcome: "admission_refused", reason: "malformed" };
+  const remote = remoteGate();
   const images: Array<{ part: number; sha256: string; url: string }> = [];
-  for (const image of body.human.images) {
+  // A follower stores no images: the authority reads its own store (A1-A2 need only the shas).
+  if (remote) for (const image of body.human.images) images.push({ ...image, url: "" });
+  else for (const image of body.human.images) {
     const path = join(imageDir(), image.sha256);
     if (!existsSync(path)) return { outcome: "admission_refused", reason: "image_missing" };
     const bytes = readFileSync(path);
@@ -140,20 +179,30 @@ export async function admitRequest(raw: unknown): Promise<AdmitAnswer | AdmitRef
     if (!type) return { outcome: "admission_refused", reason: "not_image" };
     images.push({ ...image, url: `data:${type};base64,${bytes.toString("base64")}` });
   }
-  const answer = await admitDecision({
-    thread: body.thread,
-    engineThread: body.engineThread,
-    dispatch: body.dispatch,
-    generation: body.generation,
-    epoch: body.epoch,
-    origin: body.origin,
-    text: body.human.text,
-    images,
-    reconcile: body.reconcile,
-    ...(body.previous !== undefined ? { previous: body.previous } : {}),
-    ...(body.sentAtMs !== undefined ? { sentAtMs: body.sentAtMs } : {}),
-  });
-  if (answer.outcome !== "decision" || answer.action !== "forward") return answer;
+  let answer: AdmitAnswer;
+  try {
+    answer = await admitDecision(
+      {
+        thread: body.thread,
+        engineThread: body.engineThread,
+        dispatch: body.dispatch,
+        generation: body.generation,
+        epoch: body.epoch,
+        origin: body.origin,
+        text: body.human.text,
+        images,
+        reconcile: body.reconcile,
+        ...(body.previous !== undefined ? { previous: body.previous } : {}),
+        ...(body.sentAtMs !== undefined ? { sentAtMs: body.sentAtMs } : {}),
+        ...(opts.machine && MACHINE.test(opts.machine) ? { machine: opts.machine } : {}),
+      },
+      remote ? () => followAdmit(remote, body) : undefined,
+    );
+  } catch (error) {
+    if (error instanceof HopRefused) return error.refusal;
+    throw error;
+  }
+  if (answer.outcome !== "decision" || answer.action !== "forward" || opts.hopped) return answer;
   // §11: plate is this machine's own, rendered after the decision (which may hop), never hopped.
   const plate = await renderAdmitPlate({
     thread: body.thread,
@@ -195,10 +244,32 @@ const shortText = (v: unknown): v is string => typeof v === "string" && v.length
 const IMAGE_PATH = /^\/native\/v1\/admit\/image\/([0-9a-f]{64})$/;
 const refusalStatus = (r: AdmitRefusal) => (r.reason === "malformed" ? 400 : r.reason === "too_large" ? 413 : 422);
 
+/** §15.1: the gate's versions; `plate` is always this machine's own. */
+const GATE_VERSIONS = { admit: 4, permit: 3, probe: 1, journal: 3, notes: 4 } as const;
+const PLATE_VERSION = 3;
+const CAPABILITIES_TIMEOUT_MS = 10_000;
+
+async function capabilities(): Promise<Record<string, unknown>> {
+  const remote = remoteGate();
+  if (!remote) return { ...GATE_VERSIONS, plate: PLATE_VERSION, dthreadRelayThread: relayThread() };
+  // A follower takes the gate fields from the authority; without them a daemon cannot enable.
+  const hop = await admitHop(remote, "/native/v1/capabilities", { method: "GET" }, CAPABILITIES_TIMEOUT_MS);
+  const caps = typeof hop === "string" || hop.status !== 200 ? undefined : parsed(hop);
+  const out: Record<string, unknown> = {};
+  if (caps && typeof caps === "object")
+    for (const key of [...Object.keys(GATE_VERSIONS), "dthreadRelayThread"]) if (Object.hasOwn(caps, key)) out[key] = caps[key];
+  return { ...out, plate: PLATE_VERSION };
+}
+
+/** An authority answer, passed through unchanged (§15.2). */
+const passed = (hop: HopReply) => new Response(hop.body, { status: hop.status, headers: { "content-type": hop.contentType } });
+/** A route with no typed body of its own: the outbox retries a 503. */
+const unavailable = (reason: HopFailure) => Response.json({ error: "Gate authority unavailable", reason }, { status: 503 });
+
 /** Every `/native/v1/admit*` route, or null for any other path. */
 export async function handleAdmitRoute(request: Request, url: URL, peer?: string): Promise<Response | null> {
   const path = url.pathname;
-  if (path !== "/native/v1/admit" && !path.startsWith("/native/v1/admit/")) return null;
+  if (path !== "/native/v1/admit" && !path.startsWith("/native/v1/admit/") && path !== "/native/v1/capabilities") return null;
   const reply = (body: unknown, status = 200) => Response.json(body, { status });
   const image = IMAGE_PATH.exec(path);
   // The image route carries raw bytes, so refuseNonlocal's JSON content-type rule is skipped
@@ -207,11 +278,22 @@ export async function handleAdmitRoute(request: Request, url: URL, peer?: string
   const refusal = refuseNonlocal(checked, url, peer, "Admit");
   if (refusal) return refusal;
   if (!nativeAuthorized(request)) return reply({ error: "Native engine daemon authentication required" }, 401);
+  const remote = remoteGate();
+  // A follower that receives a hop is pointed at by another follower: fail, never loop.
+  if (remote && request.headers.has(HOP_HEADER)) return loopResponse();
+  if (path === "/native/v1/capabilities") {
+    if (request.method !== "GET") return reply({ error: "Method not allowed" }, 405);
+    return reply(await capabilities());
+  }
   if (image) {
     if (request.method !== "PUT") return reply({ error: "Method not allowed" }, 405);
     const type = (request.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
     if (type !== "application/octet-stream") return reply({ error: "content-type must be application/octet-stream" }, 415);
     const bytes = new Uint8Array(await request.arrayBuffer());
+    if (remote) {
+      const hop = await admitHop(remote, path, { method: "PUT", body: bytes, contentType: "application/octet-stream" });
+      return typeof hop === "string" ? unavailable(hop) : passed(hop);
+    }
     try {
       const stored = admitImage(image[1], bytes);
       return "ok" in stored ? reply(stored) : reply(stored, refusalStatus(stored));
@@ -224,7 +306,10 @@ export async function handleAdmitRoute(request: Request, url: URL, peer?: string
   const body = await request.json().catch(() => null);
   if (path === "/native/v1/admit") {
     try {
-      const answer = await admitRequest(body);
+      const answer = await admitRequest(body, {
+        hopped: request.headers.has(HOP_HEADER),
+        ...(request.headers.has(MACHINE_HEADER) ? { machine: request.headers.get(MACHINE_HEADER)! } : {}),
+      });
       return answer.outcome === "admission_refused" ? reply(answer, refusalStatus(answer)) : reply(answer);
     } catch (error) {
       // §6.2: a throw inside the decision's save is ambiguous (500); anything else is untyped too.
@@ -249,8 +334,11 @@ export async function handleAdmitRoute(request: Request, url: URL, peer?: string
   }
   if (notesOp) {
     if (!shortText(body?.thread) || !shortText(body?.evalId)) return reply({ error: "Invalid notes request" }, 400);
-    // The notes live with the gate authority; the follower hop comes with M3 step 7.
-    if (remoteGate()) return reply({ error: "Not the gate authority" }, 409);
+    // The notes live with the gate authority.
+    if (remote) {
+      const hop = await admitHop(remote, path, { body: JSON.stringify({ thread: body.thread, evalId: body.evalId }), contentType: "application/json" });
+      return typeof hop === "string" ? unavailable(hop) : passed(hop);
+    }
     try {
       return reply(await admitNotes(notesOp, body.thread, body.evalId));
     } catch (error) {
@@ -260,8 +348,13 @@ export async function handleAdmitRoute(request: Request, url: URL, peer?: string
     }
   }
   if (!PERMIT_PATHS.includes(path)) return reply({ error: "Not found" }, 404);
-  // Q3: a follower hops to the authority; the typed hop comes with M3 step 7.
-  if (remoteGate()) return reply({ error: "Not the gate authority" }, 409);
+  // Q3: a follower hops to the authority. Permit and probe answer a failure in their own
+  // typed shape; commit and abort are retried by the daemon on a 503.
+  if (remote) {
+    const hop = await admitHop(remote, path, { body: JSON.stringify(body), contentType: "application/json" });
+    if (typeof hop !== "string") return passed(hop);
+    return path === "/native/v1/admit/permit" || path === "/native/v1/admit/probe" ? reply({ ok: false, reason: hop }) : unavailable(hop);
+  }
   try {
     if (path === "/native/v1/admit/probe") return reply(await permitProbe());
     if (path === "/native/v1/admit/permit") {

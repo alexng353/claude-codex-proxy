@@ -65,6 +65,53 @@ function nativeAuthorityHost(base: string): string | undefined {
   return `${url.hostname}:${port}`;
 }
 
+/** dhg3 §15.2 (T-L5): why a hop got no answer. */
+export type HopFailure = "authority_unreachable" | "authority_unknown";
+export type HopReply = { status: number; contentType: string; body: Uint8Array<ArrayBuffer> };
+/** Errors raised before any request byte left: the authority is down, so the §4.8 outage rule applies. */
+const UNREACHABLE = new Set(["ConnectionRefused", "ECONNREFUSED", "FailedToOpenSocket", "ENOTFOUND", "EHOSTUNREACH", "ENETUNREACH", "EADDRNOTAVAIL"]);
+
+/** Connect refused (or no route) → unreachable; a timeout, a reset after sending or anything else → unknown. */
+export function hopFailure(error: unknown): HopFailure {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && UNREACHABLE.has(code) ? "authority_unreachable" : "authority_unknown";
+}
+
+/**
+ * dhg3 §15.2: one admit-family request to the authority's own `/native/v1/...` route, with the
+ * bearer, the hop mark and this machine's name. The answer comes back whole (status, type,
+ * bytes); a transport failure comes back typed. Keeps nothing.
+ */
+export async function admitHop(
+  base: string,
+  path: string,
+  init: { method?: string; body?: Uint8Array<ArrayBuffer> | string; contentType?: string } = {},
+  timeoutMs = DECISION_TIMEOUT_MS,
+): Promise<HopReply | HopFailure> {
+  const host = nativeAuthorityHost(base);
+  try {
+    const reply = await fetch(base + path, {
+      redirect: "error",
+      method: init.method ?? "POST",
+      headers: {
+        ...(init.contentType ? { "content-type": init.contentType } : {}),
+        [MACHINE_HEADER]: localMachine(),
+        ...authorityHeaders(),
+        ...(host ? { host } : {}),
+      },
+      body: init.body,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    // Read inside the try: a reset mid-body is unknown too.
+    const body = new Uint8Array(await reply.arrayBuffer());
+    return { status: reply.status, contentType: reply.headers.get("content-type") ?? "application/json", body };
+  } catch (error) {
+    const failure = hopFailure(error);
+    console.error(`hygiene-gate: admit hop ${path}: ${failure}:`, (error as { code?: string }).code ?? (error as Error).message);
+    return failure;
+  }
+}
+
 /**
  * The authority's decision for one Responses request, or null when it can't be
  * reached, including a timeout: an unknown decision must not block delivery.

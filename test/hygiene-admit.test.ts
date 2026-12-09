@@ -535,4 +535,11 @@ describe("plate on the admit answer (§11): local, forward only", () => {
     expect(answer.action).toBe("forward");
     expect("plate" in answer).toBe(false);
   });
+  test("a hopped admission renders no plate on the authority: the follower renders its own (§15.2)", async () => {
+    usePlate();
+    clock = at(4, 30);
+    const answer = (await admitRequest(structuredClone(body("d1", "hi")), { hopped: true, machine: "arch" })) as Record<string, unknown>;
+    expect(answer.action).toBe("forward");
+    expect("plate" in answer).toBe(false);
+  });
 });

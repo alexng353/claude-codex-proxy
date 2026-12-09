@@ -21,7 +21,7 @@ type Seen = { method: string; path: string; headers: Headers; body: Uint8Array }
 let seen: Seen[] = [];
 let answer: (seen: Seen) => Response = () => Response.json({ error: "unset" }, { status: 599 });
 let authority: ReturnType<typeof Bun.serve>;
-let resetter: ReturnType<typeof Bun.listen>;
+let resetter: Bun.TCPSocketListener<undefined>;
 let root = "";
 let run = 0;
 
