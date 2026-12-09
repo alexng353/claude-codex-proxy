@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { resetAccountState } from "../src/accounts";
 import * as claudeModule from "../src/claude";
 import { closeIdleWorkers, runClaude, runIsolatedClaude } from "../src/claude";
+import { preparePerpetual, setPerpetualDeps } from "../src/perpetual";
 import { serializeItem } from "../src/request";
 import { responseObject } from "../src/responses";
 import type { ResponseInputItem, ResponsesRequest } from "../src/types";
@@ -1136,17 +1137,154 @@ test("H1 control: whitespace-only text is silent, so a silent well-formed retry 
   expect(reasons()).toEqual(["apply_patch:nudged:invalid-args", "apply_patch:converted:refused-in-query"]);
 });
 
-test("H1: the veto is per request: text in one request does not stop a silent native in the next", async () => {
-  const one = await play([
+test("H1: the veto is per request: text in one request does not stop a silent native in the next, same thread and worker", async () => {
+  closeIdleWorkers();
+  logs = [];
+  // One fake process plays all four steps in order, so step 3 is only reached if the
+  // second request reuses the first request's worker (a new process restarts at step 1).
+  const fake = await fakeClaude([
     { native: [{ name: "exec_command", input: { cmd: "ls" } }], text: "Which directory? I'll wait." },
     fixed({ name: "exec_command", arguments: '{"cmd":"ls"}' }),
+    { native: [{ name: "exec_command", input: { cmd: "pwd" } }], text: "" },
+    { text: "a nudge was sent" },
   ]);
-  expect(calls(one.output)).toEqual([{ name: "exec_command", arguments: '{"cmd":"ls"}' }]);
+  const first = request();
+  const one = await runClaude(first);
+  expect(calls(one)).toEqual([{ name: "exec_command", arguments: '{"cmd":"ls"}' }]);
   expect(reasons()).toEqual(["exec_command:nudged:has-text"]);
-  const two = await play([{ native: [{ name: "exec_command", input: { cmd: "ls" } }], text: "" }, { text: "a nudge was sent" }]);
-  expect(calls(two.output)).toEqual([{ name: "exec_command", arguments: '{"cmd":"ls"}' }]);
-  expect(two.messages).toHaveLength(1);
+  logs = [];
+  const callId = one.toolCalls[0]!.callId;
+  const two = await runClaude({
+    ...first,
+    input: [
+      { role: "user", content: "go" },
+      { type: "message", role: "assistant", content: [{ type: "output_text", text: "fixed" }] },
+      { type: "function_call", call_id: callId, name: "exec_command", arguments: '{"cmd":"ls"}' },
+      { type: "function_call_output", call_id: callId, output: "OUTPUT-OF-LS" },
+    ],
+  });
+  expect(calls(two)).toEqual([{ name: "exec_command", arguments: '{"cmd":"pwd"}' }]);
   expect(reasons()).toEqual(["exec_command:converted:refused-in-query"]);
+  const messages = await fake.messages();
+  expect(messages).toHaveLength(3);
+  expect(messages[2]).toContain("OUTPUT-OF-LS");
+});
+
+/** Runs one Codex request through a real perpetual plan (lookup hops) on `steps`. */
+async function perpetualPlay(steps: Step[]) {
+  closeIdleWorkers();
+  logs = [];
+  const fake = await fakeClaude(steps);
+  const id = `${THREAD}-perpetual-${crypto.randomUUID()}`;
+  setPerpetualDeps({
+    config: () => ({ titlePrefix: "Today", threads: undefined, viewMin: 64_000, viewMax: 128_000, summaryModel: "haiku" }),
+    title: () => "Today",
+    runner: () => ({ async ask() { return "S"; }, close() {} }),
+    root: join(root, "perpetual"),
+  });
+  try {
+    const plan = preparePerpetual({
+      model: "sonnet",
+      tools: TOOLS,
+      prompt_cache_key: id,
+      input: [
+        { type: "message", role: "developer", content: [{ type: "input_text", text: "codex developer context" }] },
+        { type: "message", role: "user", content: [{ type: "input_text", text: "what day was that?" }] },
+      ],
+    });
+    expect(plan).toBeDefined();
+    const output = await plan!.run(runClaude);
+    return { output, messages: await fake.messages() };
+  } finally {
+    closeIdleWorkers();
+    setPerpetualDeps({});
+  }
+}
+
+test("Hypatia H1: text in a perpetual lookup hop vetoes a silent native in a later hop of the same request", async () => {
+  const spoke = await perpetualPlay([
+    { text: "Let me check the date first.", tool_calls: [{ name: "date", arguments: '{"id":0}' }] },
+    { native: [{ name: "exec_command", input: { cmd: "ls" } }], text: "" },
+    fixed({ name: "exec_command", arguments: '{"cmd":"ls"}' }),
+  ]);
+  expect(calls(spoke.output)).toEqual([{ name: "exec_command", arguments: '{"cmd":"ls"}' }]);
+  expect(spoke.output.text).toBe("fixed");
+  expect(spoke.messages).toHaveLength(3);
+  expect(reasons()).toEqual(["exec_command:nudged:text-earlier"]);
+  // Control, and a separate request right after: a silent lookup hop, then a silent
+  // well-formed native, converts.
+  const silent = await perpetualPlay([
+    { text: "", tool_calls: [{ name: "date", arguments: '{"id":0}' }] },
+    { native: [{ name: "exec_command", input: { cmd: "ls" } }], text: "" },
+    { text: "a nudge was sent" },
+  ]);
+  expect(calls(silent.output)).toEqual([{ name: "exec_command", arguments: '{"cmd":"ls"}' }]);
+  expect(silent.messages).toHaveLength(2);
+  expect(reasons()).toEqual(["exec_command:converted:refused-in-query"]);
+});
+
+/** Default account streams `prose` (or nothing) then fails 401; the spare plays a refused native. */
+async function failoverPlay(prose: string | undefined) {
+  closeIdleWorkers();
+  resetAccountState();
+  logs = [];
+  await mkdir(join(root, "state/accounts/spare"), { recursive: true });
+  await writeFile(join(root, "state/accounts/spare/.credentials.json"), "{}");
+  const inbox = join(root, `failover-inbox-${crypto.randomUUID()}`);
+  const fake = join(root, `failover-fake-${crypto.randomUUID()}.mjs`);
+  await writeFile(fake, `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const spare = process.env.CLAUDE_CONFIG_DIR.endsWith("/spare");
+const prose = ${JSON.stringify(prose ?? null)};
+let count = 0;
+const say = (event) => console.log(JSON.stringify(event));
+for await (const line of createInterface({ input: process.stdin })) {
+  count++;
+  appendFileSync(${JSON.stringify(inbox)}, JSON.stringify({ spare, count }) + "\\n");
+  if (!spare) {
+    if (prose) say({ type: "assistant", message: { id: "msg_p", role: "assistant", content: [{ type: "text", text: prose }] } });
+    say({ type: "result", subtype: "success", is_error: true, api_error_status: 401, result: "Unauthorized" });
+    continue;
+  }
+  if (count === 1) {
+    say({ type: "assistant", message: { id: "msg_1", role: "assistant", content: [{ type: "tool_use", id: "toolu_1", name: "exec_command", input: { cmd: "ls" } }] } });
+    say({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", is_error: true, content: "<tool_use_error>Error: ${NO_SUCH_TOOL}: exec_command</tool_use_error>" }] } });
+    say({ type: "result", subtype: "success", is_error: false, structured_output: { text: "", tool_calls: [] } });
+  } else {
+    say({ type: "result", subtype: "success", is_error: false, structured_output: { text: "fixed", tool_calls: [{ name: "exec_command", arguments: '{"cmd":"ls"}' }] } });
+  }
+}
+`);
+  await chmod(fake, 0o755);
+  process.env.CLAUDE_BIN = fake;
+  const output = await runClaude(request());
+  const messages = (await readFile(inbox, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  return { output, messages };
+}
+
+test("Hypatia H2: prose streamed before a retryable error vetoes conversion on the replay", async () => {
+  const spoke = await failoverPlay("Let me look at which file you mean first.");
+  expect(calls(spoke.output)).toEqual([{ name: "exec_command", arguments: '{"cmd":"ls"}' }]);
+  expect(spoke.output.text).toBe("fixed");
+  expect(spoke.messages).toEqual([{ spare: false, count: 1 }, { spare: true, count: 1 }, { spare: true, count: 2 }]);
+  expect(reasons()).toEqual(["exec_command:nudged:text-earlier"]);
+  // Control: a silent failed attempt leaves the replay free to convert.
+  const silent = await failoverPlay(undefined);
+  expect(calls(silent.output)).toEqual([{ name: "exec_command", arguments: '{"cmd":"ls"}' }]);
+  expect(silent.messages).toEqual([{ spare: false, count: 1 }, { spare: true, count: 1 }]);
+  expect(reasons()).toEqual(["exec_command:converted:refused-in-query"]);
+});
+
+test("Wegener L1: a direct -0 is invalid-args; 0 converts", async () => {
+  for (const raw of ['{"id":"w","target":{"pid":-0}}', '{"id":"w","target":{"pid":-0.0}}']) {
+    const { output, messages } = await play([{ native: [{ name: "today.wake_on_exit", rawInput: raw }], text: "" }, fixed()]);
+    expect([raw, output.toolCalls]).toEqual([raw, []]);
+    expect(messages).toHaveLength(2);
+    expect([raw, reasons()]).toEqual([raw, ["today.wake_on_exit:nudged:invalid-args"]]);
+  }
+  const { output } = await play([{ native: [{ name: "today.wake_on_exit", rawInput: '{"id":"w","target":{"pid":0}}' }], text: "" }]);
+  expect(calls(output)).toEqual([{ name: "today.wake_on_exit", arguments: '{"id":"w","target":{"pid":0}}' }]);
 });
 
 test("Banach H2 and M1: non-finite numbers and integers past 2^53 are invalid-args, written directly or JSON-encoded", async () => {
@@ -1208,4 +1346,16 @@ test("Bacon L3: an isolated run drops a model-supplied native field too", async 
   const output = await runIsolatedClaude(request(), new AbortController().signal);
   expect(output.toolCalls).toHaveLength(1);
   expect(Object.keys(output.toolCalls[0]!).sort()).toEqual(["arguments", "callId", "name"]);
+});
+
+test("Hypatia H3: an isolated fallback answer with a null tool_call keeps ed7256a's spread (switch off)", async () => {
+  process.env.PROXY_NATIVE_CONVERT = "0";
+  closeIdleWorkers();
+  const rule = { name: "hygiene_ask_rule", arguments: '{"rule":"x"}' };
+  await fakeClaude([{ fallback: true, text: "", tool_calls: [rule, null as never] }]);
+  const output = await runIsolatedClaude(request(), new AbortController().signal);
+  expect(output.toolCalls.map(({ callId, ...rest }) => [typeof callId, rest as object])).toEqual([
+    ["string", rule],
+    ["string", {}],
+  ]);
 });
