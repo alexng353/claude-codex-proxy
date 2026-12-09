@@ -2267,6 +2267,12 @@ export type HumanIO = {
    * let-through paths always save, so the row is never left out. Legacy leaves it unset.
    */
   record?: (state: GateState, decided: { what: "command" | "locked" | "through"; answer?: string }) => void;
+  /**
+   * What a run answers when an ASK save fails at its staged commit (§4.4.2 E2). The run ends
+   * above `decideHuman`, so the caller's shape is needed here (admit: a native respond, M3 r2
+   * Copernicus M1). Legacy leaves it unset and gets the refusal itself.
+   */
+  askRefusal?: (refusal: GateDecision) => unknown;
 };
 
 /**
@@ -2347,7 +2353,7 @@ async function decideHuman(
     const refusal: GateDecision = { action: "respond", text: "Item ask could not be confirmed. Use ASK STATUS before retrying. Still locked.", restrictedAsk: true };
     try {
       // A staged save that fails at its commit answers with the same refusal (§4.4.2, E2).
-      return withSavePolicy({ kind: "result", value: refusal }, (): GateDecision => {
+      return withSavePolicy({ kind: "result", value: io.askRefusal ? io.askRefusal(refusal) : refusal }, (): GateDecision => {
       // Checked holds precede both the admission reservation and its outbox entry.
       io.holdAskBatch(state, now);
       reconcileAsks(state, now);
@@ -2725,9 +2731,12 @@ async function admitHuman(
     if (ancestor) return respondRow(ctx, t, machine, { text: ancestor.answer!, command, reconciled: true });
   }
   const trusted = t.origin.kind !== "released" || t.origin.releasedBy?.enrolled === true || t.origin.releasedBy?.verifiedPhone === true;
-  if (!trusted && !turn.images.length) {
+  if (!trusted) {
+    // D10 whatever the attachment count. With a photo only ASK is a command (BYPASS, DELAY and
+    // MOVE are text-only by their own guards), so an ordinary caption keeps its photo handling.
     const own = turn.own;
-    if (COMMAND_SHAPE.test(own) || isBypassAttempt(own) || isDelayText(own) || parseMoveText(own) || parseAsk(own))
+    const asCommand = turn.images.length ? !!parseAsk(own) : COMMAND_SHAPE.test(own) || isBypassAttempt(own) || isDelayText(own) || !!parseMoveText(own) || !!parseAsk(own);
+    if (asCommand)
       return respondRow(ctx, t, machine, { text: RELEASE_REFUSAL });
   }
 
@@ -2766,6 +2775,17 @@ async function admitHuman(
     linkAsk: () => {},
     sentAt: sendTime(t.sentAtMs, now),
     image: (image, outcome) => outcomes.set(image.item, outcome),
+    // Nothing was saved: no row, the parts unchecked, the gate as it was.
+    askRefusal: (refusal) => ({
+      outcome: "decision",
+      action: "respond",
+      restricted: true,
+      held: false,
+      text: refusal.action === "respond" ? refusal.text : "",
+      gate: gateView(before, now),
+      parts: uncheckedParts(t),
+      notes: [],
+    } satisfies AdmitAnswer),
     record: (state, what) => {
       ctx.saving = true;
       decided = what;
