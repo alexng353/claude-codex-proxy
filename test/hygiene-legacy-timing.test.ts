@@ -20,6 +20,7 @@ import { remoteGateRequest } from "../src/hygiene-remote";
 import { issueTicket } from "../src/native-delivery";
 import { whileChecking } from "../src/hygiene-wake";
 import type { ResponseInputItem, ResponsesRequest } from "../src/types";
+import { acceptance, type Interval } from "./timing-acceptance";
 
 const DAY = "2026-10-08";
 const at = (time: string) => {
@@ -67,13 +68,6 @@ function runQueueMs(): number | null {
     return null;
   }
 }
-/** One measured interval: elapsed wall time, and this thread's run-queue wait in it (null: unreadable). */
-type Interval = { raw: number; wait: number | null };
-/** The interval net of run-queue wait; raw when the wait is unknown for it. */
-const adjusted = (i: Interval) => (i.wait === null ? i.raw : i.raw - i.wait);
-/** An interval no other task kept this thread off the CPU for: the raw deadline applies as is. */
-const UNCONTENDED_MS = 5;
-const uncontended = (i: Interval) => i.wait !== null && i.wait < UNCONTENDED_MS;
 /** Times `fn` with both run-queue reads inside the bracket. */
 function timed(fn: () => void): Interval {
   const t = performance.now();
@@ -83,7 +77,12 @@ function timed(fn: () => void): Interval {
   const raw = performance.now() - t;
   return { raw, wait: q === null || q2 === null ? null : Math.max(0, q2 - q) };
 }
-const describe1 = (i: Interval | undefined) => (i ? `raw ${i.raw.toFixed(1)} ms, run-queue wait ${i.wait === null ? "unknown" : `${i.wait.toFixed(1)} ms`}` : "none");
+/** Applies a latency row's acceptance; an unverified elapsed criterion is said, never passed silently. */
+function expectLatency(row: string, intervals: Interval[], meets: (times: number[]) => boolean): void {
+  const verdict = acceptance(intervals, meets);
+  if (verdict.elapsed === "unverified") console.warn(`${row}: ${verdict.note}`);
+  expect(verdict.ok, `${row}: ${verdict.note}`).toBe(true);
+}
 /**
  * The order of permit grants and of this process's own marker clears, recorded by the code at
  * their writes under the permit lock (exact, unlike timestamps taken after an answer returns).
@@ -111,6 +110,30 @@ const sameMarker = (a: PermitFile["hold"], b: PermitFile["hold"]) => !!a && !!b 
  */
 /** A barrier still held when its row fails: released after the row, so the queue never stays blocked. */
 let pendingBarrier: (() => void) | null = null;
+/** Permit requests the chain pollers made (r3: a row that ends early must leave none running). */
+let pollerRequests = 0;
+/** Lookup permit requests every 100 ms on three threads until `stop`; counts the grants. */
+function startPoller() {
+  let polling = true;
+  let grants = 0;
+  const run = (async () => {
+    while (polling) {
+      for (const thread of ["c1", "c2", "c3"]) {
+        const answer = await permitRequest({ kind: "lookup", thread, members: [], shas: [] });
+        pollerRequests++;
+        if (answer.ok) grants++;
+      }
+      await Bun.sleep(100);
+    }
+  })();
+  return {
+    grants: () => grants,
+    stop: async () => {
+      polling = false;
+      await run;
+    },
+  };
+}
 async function chainBarrier(chainRuns: number) {
   await until(() => testOnlyRunInternals.queued() >= chainRuns, 10_000, `${chainRuns} queued runs`);
   let release!: () => void;
@@ -233,11 +256,7 @@ test("T-1: no permit: the permit-lock check a save adds is <= 5 ms at p99; a run
     expect(locked).toBe(true);
   }
   const p99 = (xs: number[]) => [...xs].sort((x, y) => x - y)[Math.min(xs.length - 1, Math.floor(xs.length * 0.99))]!;
-  // Raw acceptance: the iterations no other task delayed meet 5 ms at p99 as measured.
-  const clean = intervals.filter(uncontended).map((i) => i.raw);
-  if (clean.length) expect(p99(clean)).toBeLessThanOrEqual(5);
-  // Every iteration, net of run-queue wait (raw where the wait is unknown): what the code itself takes.
-  expect(p99(intervals.map(adjusted))).toBeLessThanOrEqual(5);
+  expectLatency("T-1", intervals, (times) => p99(times) <= 5);
   // A decision with nothing to save: no permit file appears.
   await say(A, "hi");
   expect(existsSync(join(process.env.PROXY_STATE_DIR!, "hygiene-permits.json"))).toBe(false);
@@ -298,17 +317,7 @@ test("T-6: a chain: permit requests every 100 ms, an arming save, 5 queued decis
   const h = await hold(ttl);
   const marker = permitFile().hold;
   order.push("seen");
-  let grants = 0;
-  let polling = true;
-  const poll = (async () => {
-    while (polling) {
-      for (const thread of ["c1", "c2", "c3"]) {
-        const answer = await permitRequest({ kind: "lookup", thread, members: [], shas: [] });
-        if (answer.ok) grants++;
-      }
-      await Bun.sleep(100);
-    }
-  })();
+  const poller = startPoller();
   const t0 = Date.now();
   const decisions = Array.from({ length: 5 }, (_, i) => say(i % 2 ? A : B, `hello ${i}`).then(() => Date.now() - t0));
   const second = testOnlyRunInternals.serialized(async () => testOnlyRunInternals.saveState({ ...(loadState() as GateState), debts: [...loadState().debts, penance("p2") as never] } as GateState)).then(() => Date.now() - t0);
@@ -325,11 +334,10 @@ test("T-6: a chain: permit requests every 100 ms, an arming save, 5 queued decis
   await until(() => order.includes("clear"), 5_000, "the marker clear");
   expect(await permitRequest({ kind: "lookup", thread: "c9", members: [], shas: [] })).toMatchObject({ ok: true });
   await Bun.sleep(300);
-  polling = false;
-  await poll;
+  await poller.stop();
   // One epoch: no grant written between the marker being seen and its one clear.
   expectOneEpoch(order);
-  expect(grants).toBeGreaterThan(0);
+  expect(poller.grants()).toBeGreaterThan(0);
   for (const t of times) expect(t).toBeLessThanOrEqual(ttl + 2_000);
   expect(disk().debts.map((d: { id: string }) => d.id)).toEqual(["p", "p2"]);
 }, 20_000);
@@ -367,12 +375,7 @@ test("T-11: during a hold the event loop never blocks (every 10 ms tick within 5
   // The interval the hold ended in (its final staged commit), which no tick may have closed.
   sample();
   clearInterval(timer);
-  const worstRaw = intervals.filter(uncontended).sort((a, b) => b.raw - a.raw)[0];
-  const worstNet = [...intervals].sort((a, b) => adjusted(b) - adjusted(a))[0];
-  // Raw acceptance: every interval no other task delayed is within 50 ms as measured.
-  expect(worstRaw ? worstRaw.raw : 0, `worst uncontended interval: ${describe1(worstRaw)}`).toBeLessThan(50);
-  // Every interval, net of run-queue wait (raw where unknown): the code never held the loop 50 ms.
-  expect(adjusted(worstNet!), `worst interval net of run-queue wait: ${describe1(worstNet)}`).toBeLessThan(50);
+  expectLatency("T-11", intervals, (times) => times.every((t) => t < 50));
 });
 
 test("T-12: a status read during a hold shows the pre-hold state until the rename, then the new one", async () => {
@@ -392,15 +395,7 @@ test("T-7: T-6 with the Codex decisions sent by a follower through /hygiene/nati
     const h = await hold(ttl);
     const marker = permitFile().hold;
     order.push("seen");
-    let polling = true;
-    const poll = (async () => {
-      while (polling) {
-        for (const thread of ["c1", "c2", "c3"]) {
-          await permitRequest({ kind: "lookup", thread, members: [], shas: [] });
-        }
-        await Bun.sleep(100);
-      }
-    })();
+    const poller = startPoller();
     const t0 = Date.now();
     const follow = (thread: string, text: string) =>
       remoteGateRequest(auth.base, { model: "opus", prompt_cache_key: thread, client_metadata: meta, input: [env, user(text)] } as ResponsesRequest, true);
@@ -418,8 +413,7 @@ test("T-7: T-6 with the Codex decisions sent by a follower through /hygiene/nati
     await until(() => order.includes("clear"), 5_000, "the marker clear");
     expect(await permitRequest({ kind: "lookup", thread: "c9", members: [], shas: [] })).toMatchObject({ ok: true });
     await Bun.sleep(300);
-    polling = false;
-    await poll;
+    await poller.stop();
     // Every follower decision came from the authority: none was an outage forward (null here).
     for (const [decision] of answers) {
       expect(decision).not.toBeNull();
@@ -476,3 +470,22 @@ test("T-10: a follower's outage ticket during a hold is answered < 3 s and ackno
     auth.close();
   }
 }, 20_000);
+
+// r3 (Nietzsche N-M2, Carson L2): a T-6/T-7 row that ends early, as a failed assertion does, leaves
+// its poller and barrier behind; afterEach must stop and await both before the next row's state dir.
+let leftover: { requests: number } | null = null;
+test("cleanup A: a chain row that ends early (as a failed assertion does) without stopping its poller or barrier", async () => {
+  startPoller();
+  await hold(1_000);
+  await chainBarrier(1);
+  await Bun.sleep(150);
+  leftover = { requests: pollerRequests };
+  expect(leftover.requests).toBeGreaterThan(0);
+});
+test("cleanup B: the next row sees nothing the early-ended row started still running (no poller request, empty queue)", async () => {
+  expect(leftover).not.toBeNull();
+  const before = pollerRequests;
+  await Bun.sleep(350);
+  expect(pollerRequests).toBe(before);
+  expect(testOnlyRunInternals.queued()).toBe(0);
+});
