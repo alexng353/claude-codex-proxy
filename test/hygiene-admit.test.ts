@@ -32,7 +32,7 @@ let clock = at(5, 30);
 let verdict: unknown = { kind: "none", confidence: 0.9, reason: "no person" };
 let classified = 0;
 const saved: Record<string, string | undefined> = {};
-const ENV = ["HYGIENE_GATE_STATE", "HYGIENE_GATE_DISABLED_FILE", "PROXY_STATE_DIR", "PROXY_API_KEY", "PROXY_NATIVE_ENGINE", "HYGIENE_GATE_REMOTE", "HYGIENE_GATE_MACHINE", "DTHREAD_RELAY_THREAD", "HYGIENE_ASK_INTAKE"];
+const ENV = ["HYGIENE_GATE_STATE", "HYGIENE_GATE_DISABLED_FILE", "PROXY_STATE_DIR", "PROXY_API_KEY", "PROXY_NATIVE_ENGINE", "HYGIENE_GATE_REMOTE", "HYGIENE_GATE_MACHINE", "DTHREAD_RELAY_THREAD", "HYGIENE_ASK_INTAKE", "PLATE_ACTIVITY_CONFIG"];
 
 const statePath = () => process.env.HYGIENE_GATE_STATE!;
 const disk = () => JSON.parse(readFileSync(statePath(), "utf8"));
@@ -101,6 +101,8 @@ beforeEach(() => {
   const dir = join(root, `case-${run}`);
   mkdirSync(dir, { recursive: true });
   process.env.PROXY_STATE_DIR = dir;
+  // Hermetic: a machine's own plate config (Arch may have one) must not reach these rows.
+  process.env.PLATE_ACTIVITY_CONFIG = join(root, "no-plate-activity.json");
   process.env.HYGIENE_GATE_STATE = join(dir, "hygiene-gate.json");
   process.env.HYGIENE_GATE_DISABLED_FILE = join(dir, "disabled");
   clock = at(5, 30);
@@ -508,5 +510,29 @@ describe("N rows: note owners, release, delivered and the render cap (§10)", ()
     expect((await call("/native/v1/admit/notes/release", { thread: T, evalId: evalId("d1") }, false)).status).toBe(401);
     expect((await call("/native/v1/admit/notes/release", { thread: T })).status).toBe(400);
     expect((await call("/native/v1/admit/delivered", { evalId: evalId("d1") })).status).toBe(400);
+  });
+});
+
+describe("plate on the admit answer (§11): local, forward only", () => {
+  const usePlate = () => {
+    const file = join(process.env.PROXY_STATE_DIR!, "plate-activity.json");
+    // plate itself unreachable: the block pins null and the admission still succeeds.
+    writeFileSync(file, JSON.stringify({ threads: [T], plateUrl: "http://127.0.0.1:9" }));
+    process.env.PLATE_ACTIVITY_CONFIG = file;
+  };
+  test("a forward in a plate thread carries `plate`; a respond carries none", async () => {
+    usePlate();
+    clock = at(4, 30);
+    expect(await admit(body("d1", "hi"))).toMatchObject({ action: "forward", plate: null });
+    clock = at(5, 30);
+    const held = (await admit(body("d2", "two"))) as Record<string, unknown>;
+    expect(held.action).toBe("respond");
+    expect("plate" in held).toBe(false);
+  });
+  test("positive control: a thread out of plate's scope gets no `plate` field", async () => {
+    clock = at(4, 30);
+    const answer = (await admit(body("d1", "hi"))) as Record<string, unknown>;
+    expect(answer.action).toBe("forward");
+    expect("plate" in answer).toBe(false);
   });
 });
