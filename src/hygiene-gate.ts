@@ -2703,7 +2703,7 @@ export async function admitDecision(t: AdmitTurn, follow?: () => Promise<AdmitAn
     const now = deps.now();
     const current = loadState();
     if (checkingPredicate(turn, () => text, current)) {
-      holdDaemon(statePath(), { thread: t.thread, machine, key: messageKey(t), since: new Date(now).toISOString() }, now);
+      holdDaemon(statePath(), { thread: t.thread, machine, key: messageKey(t), since: new Date(now).toISOString(), generation: t.generation }, now);
       return { outcome: "decision", action: "respond", held: true, text: CHECKING_TEXT, gate: gateView(current, now), parts: [], notes: [] };
     }
   } catch (error) {
@@ -2773,7 +2773,7 @@ async function admitHuman(
     askTextFor: () => turn.own,
     // No batch on agy: one admission is one message.
     holdAskBatch: () => {},
-    hold: (held) => holdDaemon(statePath(), { thread: t.thread, machine, key: held.key, since: held.at }, now),
+    hold: (held) => holdDaemon(statePath(), { thread: t.thread, machine, key: held.key, since: held.at, generation: t.generation }, now),
     // The daemon keeps the message durably; there is no legacy fallback to link.
     linkAsk: () => {},
     sentAt: sendTime(t.sentAtMs, now),

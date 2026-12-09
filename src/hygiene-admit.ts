@@ -35,7 +35,7 @@ import { refuseNonlocal } from "./pins";
 import { admitDispatch, commitAdmitPlate, releaseAdmitPlate, renderAdmitPlate } from "./plate-activity";
 
 export { daemonHeldPath } from "./hygiene-daemon-held";
-import { dropDaemonHold } from "./hygiene-daemon-held";
+import { daemonHoldSeq, dropDaemonHold } from "./hygiene-daemon-held";
 
 export type AdmitBody = {
   thread: string;
@@ -214,6 +214,8 @@ export async function admitRequest(raw: unknown, opts: { hopped?: boolean; machi
     if (!type) return { outcome: "admission_refused", reason: "not_image" };
     images.push({ ...image, url: `data:${type};base64,${bytes.toString("base64")}` });
   }
+  // R2-M1: read before deciding, so a hold written while this admission ran outlives its answer.
+  const holdSeq = daemonHoldSeq(statePath());
   let answer: AdmitAnswer;
   try {
     answer = await admitDecision(
@@ -237,9 +239,10 @@ export async function admitRequest(raw: unknown, opts: { hopped?: boolean; machi
     if (error instanceof HopRefused) return error.refusal;
     throw error;
   }
-  // §9.2: the message was admitted and answered without a hold, so its release hint ends (M3 r2).
+  // §9.2: the message was admitted and answered without a hold, so its release hint ends (M3 r2),
+  // unless a newer generation, or a hold that raced this decision, holds it now (M4, R2-M1).
   if ((answer.outcome === "decision" && !answer.held) || answer.outcome === "superseded")
-    dropDaemonHold(statePath(), body.thread, `cm:${body.dispatch}`);
+    dropDaemonHold(statePath(), body.thread, `cm:${body.dispatch}`, { generation: body.generation, seq: holdSeq });
   if (answer.outcome !== "decision" || answer.action !== "forward" || opts.hopped) return answer;
   // §11: plate is this machine's own, rendered after the decision (which may hop), never hopped.
   const plate = await renderAdmitPlate({
