@@ -9,6 +9,7 @@ import {
   textFromContent,
 } from "../request";
 import { legacyRunning } from "../handoff";
+import { newTextLatch, type TextLatch } from "../native-tools";
 import { stampLabel } from "../zone";
 import { stateDir } from "../sessions";
 import type {
@@ -251,8 +252,11 @@ export type PerpetualPlan = {
    * Runs the turn, answering zoom and date itself; Codex sees only the rest.
    * `signal` is Codex's connection: once it is gone, the answer is not logged.
    */
-  run(runClaude: (request: ResponsesRequest) => Promise<ProxyOutput>, signal?: AbortSignal): Promise<ProxyOutput>;
+  run(runClaude: PerpetualRunner, signal?: AbortSignal): Promise<ProxyOutput>;
 };
+
+/** runClaude: one call per lookup hop, all sharing the Codex request's text latch. */
+export type PerpetualRunner = (request: ResponsesRequest, text: TextLatch) => Promise<ProxyOutput>;
 
 /**
  * The perpetual form of a request, or undefined to pass it through untouched:
@@ -515,7 +519,7 @@ class Turn {
   private async run(
     first: ResponsesRequest,
     anchor: string,
-    runClaude: (request: ResponsesRequest) => Promise<ProxyOutput>,
+    runClaude: PerpetualRunner,
     signal?: AbortSignal,
   ): Promise<ProxyOutput> {
     const output = await this.hops(first, anchor, runClaude);
@@ -534,11 +538,14 @@ class Turn {
   private async hops(
     first: ResponsesRequest,
     anchor: string,
-    runClaude: (request: ResponsesRequest) => Promise<ProxyOutput>,
+    runClaude: PerpetualRunner,
   ): Promise<ProxyOutput> {
     let request = first;
+    // One latch for the whole Codex request: a hop's text went to the store, not to
+    // Codex as the answer, so a later hop must not convert (Hypatia-pntcf2-r1 H1).
+    const text = newTextLatch();
     for (let hop = 1; ; hop++) {
-      const output = await runClaude(request);
+      const output = await runClaude(request, text);
       const local = output.toolCalls.filter((call) => call.name === ZOOM_TOOL || call.name === DATE_TOOL);
       if (local.length === 0) return output;
       if (hop > LOCAL_HOP_STOP) {

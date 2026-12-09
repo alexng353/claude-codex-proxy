@@ -65,6 +65,7 @@ import {
   refusesTool,
   type NativeToolUse,
   type NudgeState,
+  type TextLatch,
 } from "./native-tools";
 import { recordForkSource, retireForkSourcesOf } from "./prediction-fork";
 import { keepwarmHolds, noteKeepwarmPark, noteKeepwarmTurnStart } from "./keepwarm";
@@ -157,6 +158,8 @@ export type TurnContext = {
   account?: Account;
   /** Real tokens of every worker turn of this request, shared across its failovers. */
   tally?: UsageTally;
+  /** The request's text latch: prose streamed here counts even if the attempt fails. */
+  text?: TextLatch;
 };
 
 /** `runs` worker turns started, `counted` of them with a complete token count. */
@@ -311,6 +314,8 @@ type PendingTurn = {
   reject: (error: Error) => void;
   // Plain text the model wrote this turn outside StructuredOutput.
   prose: string[];
+  // The request's text latch (see TurnContext.text).
+  text?: TextLatch;
   // Native tool_uses other than StructuredOutput (see native-tools.ts).
   nativeTools: NativeToolUse[];
   // The same, by tool_use id, so each in-query result finds its own call.
@@ -531,6 +536,7 @@ class ClaudeWorker {
           reject(error);
         },
         prose: [],
+        text: turn.text,
         nativeTools: [],
         nativeById: new Map(),
         sawResult: false,
@@ -765,7 +771,11 @@ class ClaudeWorker {
       const messageId = typeof event.message?.id === "string" ? event.message.id : `event-${pending?.events ?? 0}`;
       if (pending) pending.events++;
       for (const block of event.message?.content ?? []) {
-        if (block.type === "text" && block.text?.trim()) pending?.prose.push(block.text);
+        if (block.type === "text" && block.text?.trim()) {
+          pending?.prose.push(block.text);
+          // Latched now: a failed attempt's prose is replayed away, never shown (Hypatia-pntcf2-r1 H2).
+          if (pending?.text) pending.text.sawText = true;
+        }
         if (pending && block.type === "tool_use" && typeof block.name === "string" && block.name !== "StructuredOutput") {
           const use: NativeToolUse = {
             id: typeof block.id === "string" ? block.id : "",
@@ -1142,8 +1152,9 @@ export async function runIsolatedClaude(request: ResponsesRequest, signal: Abort
     signal.throwIfAborted();
     const output = parseStructuredOutput(result);
     // Strip a model-supplied `native` marker, as the main path does (pntcf r2 Bacon L3).
+    // Spread first, as ed7256a did, so a null element stays harmless (Hypatia-pntcf2-r1 H3).
     return { text: "", toolCalls: output.tool_calls.map(call => {
-      const { native: _dropped, ...rest } = call as typeof call & { native?: unknown };
+      const { native: _dropped, ...rest } = { ...call } as typeof call & { native?: unknown };
       return { ...rest, callId: `call_${crypto.randomUUID().replaceAll("-", "")}` };
     }), usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 } };
   } finally {
@@ -1155,6 +1166,8 @@ export async function runIsolatedClaude(request: ResponsesRequest, signal: Abort
 
 export async function runClaude(
   request: ResponsesRequest,
+  // One per Codex HTTP request; perpetual passes the same one to every lookup hop.
+  text?: TextLatch,
 ): Promise<ProxyOutput> {
   // Resolved per call, so a name changed between turns applies on the next one.
   request = withAgentIdentity(request);
@@ -1162,7 +1175,7 @@ export async function runClaude(
     typeof request.prompt_cache_key === "string"
       ? request.prompt_cache_key
       : undefined;
-  if (!threadId) return runClaudeRequest(request, undefined);
+  if (!threadId) return runClaudeRequest(request, undefined, text);
   inFlight.set(threadId, (inFlight.get(threadId) ?? 0) + 1);
   // The shared mark lets the pin API in the other handoff slot see this turn.
   // A failed mark never fails the turn; this copy's own map still covers it.
@@ -1172,7 +1185,7 @@ export async function runClaude(
     console.error("Unable to mark the turn in flight for other proxy copies:", (cause as Error).message);
   }
   try {
-    return await runClaudeRequest(request, threadId);
+    return await runClaudeRequest(request, threadId, text);
   } finally {
     const left = (inFlight.get(threadId) ?? 1) - 1;
     if (left > 0) inFlight.set(threadId, left);
@@ -1189,15 +1202,16 @@ export async function runClaude(
 async function runClaudeRequest(
   request: ResponsesRequest,
   threadId: string | undefined,
+  text: TextLatch | undefined,
 ): Promise<ProxyOutput> {
   const requestId = crypto.randomUUID();
   const checkpoints = new Map<string, string | undefined>();
   // One Codex request's nudge caps, kept across failovers to other accounts.
-  const nudges = newNudgeState();
+  const nudges = newNudgeState(text);
   // Every worker turn of the request, failovers included, adds to one tally.
   const tally = newTally();
   for (;;) {
-    const turn: TurnContext = { requestId, threadId, tally };
+    const turn: TurnContext = { requestId, threadId, tally, text: nudges.text };
     let output: ProxyOutput;
     try {
       output = await runClaudeTurn(request, turn, checkpoints, nudges);
