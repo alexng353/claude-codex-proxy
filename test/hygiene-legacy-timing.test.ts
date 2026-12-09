@@ -109,11 +109,14 @@ const sameMarker = (a: PermitFile["hold"], b: PermitFile["hold"]) => !!a && !!b 
  * `release`. While it is pending the queue is not empty, so the marker must stay and a permit
  * must be refused, whatever the earlier runs did.
  */
+/** A barrier still held when its row fails: released after the row, so the queue never stays blocked. */
+let pendingBarrier: (() => void) | null = null;
 async function chainBarrier(chainRuns: number) {
   await until(() => testOnlyRunInternals.queued() >= chainRuns, 10_000, `${chainRuns} queued runs`);
   let release!: () => void;
   let started = false;
   const gate = new Promise<void>((resolve) => (release = resolve));
+  pendingBarrier = release;
   const done = testOnlyRunInternals.serialized(async () => {
     started = true;
     await gate;
@@ -123,6 +126,7 @@ async function chainBarrier(chainRuns: number) {
     reached: () => until(() => started && testOnlyRunInternals.queued() === 1, 15_000, "the barrier run"),
     release: async () => {
       release();
+      pendingBarrier = null;
       await done;
     },
   };
@@ -207,6 +211,8 @@ beforeEach(() => {
   put(baseState());
 });
 afterEach(() => {
+  pendingBarrier?.();
+  pendingBarrier = null;
   setRunTestHooks({});
   setGateDeps({});
   resetGateCache();
