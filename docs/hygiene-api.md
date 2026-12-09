@@ -685,3 +685,93 @@ now runs an older build that has no lock.
 Deploy order: proxy first. A proxy without this change rejects the new Cairn's
 Screen Time report (unknown key `settings_lock`, `400`) and answers `404` on the
 lock routes. Cairn then keeps its lock but cannot send requests or reports.
+
+## Native admission (Today daemon, dhg3)
+
+These routes are for the Today daemon, not Cairn. The daemon asks the gate about
+each Antigravity message before it writes the message to the agent. Nothing calls
+them until the daemon's switch is on (dhg3 M7); until then they change nothing.
+
+Every route is under `/native/v1/` on the proxy's own port. The checks are the
+same as for the other native routes: a loopback peer, `Host` set to
+`127.0.0.1:$PORT` or `localhost:$PORT`, no `Origin`, `Authorization: Bearer
+$PROXY_API_KEY` (`401` without it, or when no key is set) and a JSON body on
+writes. The routes answer even without `PROXY_NATIVE_ENGINE`.
+
+| Route | Body | Answer |
+|---|---|---|
+| `GET capabilities` | none | `{admit:4, permit:3, probe:1, journal:3, notes:4, plate:3, dthreadRelayThread}` |
+| `PUT admit/image/<sha256>` | the image bytes, `application/octet-stream` | `{ok:true}`; `400` malformed, `413` over 20 MB, `422` not an image or a sha mismatch. Kept 7 days; a repeat is a no-op |
+| `POST admit` | `{thread, engineThread, dispatch, generation, epoch, origin, human:{text, images:[{part, sha256}]}, sentAtMs?, reconcile:[], previous?}` | `200 {outcome:"decision", action, held, text?, gate, parts, notes, plate?}`, or `{outcome}` for `not_human`, `state_outage`, `superseded`, `authority_unreachable`, `authority_unknown`; `admission_refused` with `400/413/422`; `500` when the decision's save threw (the outcome is unknown) |
+| `POST admit/notes/release` | `{thread, evalId}` | `{ok:true, notes}`: deletes the notes this `evalId` owns that are not delivered |
+| `POST admit/delivered` | `{thread, evalId}` | `{ok:true, notes}`: marks them delivered |
+| `POST admit/plate/commit` | `{thread, evalId}` | `{status: committed \| already \| released}` |
+| `POST admit/plate/release` | `{thread, evalId}` | `{status: released \| already \| committed}` |
+| `POST admit/permit` | `{kind: release \| lookup, thread?, epoch?, members:[{evalId, outageForward?}], shas}` | `{ok:true, permit, withheld, gate}` or `{ok:false, reason: busy \| refresh \| armed \| boundary \| no_row, gate?, retryAtMs?}` |
+| `POST admit/permit/commit`, `admit/permit/abort` | `{permit}` | `{ok}`: closes the permit |
+| `POST admit/probe` | `{}` | `{busy, gate}` |
+
+`gate` is `{armed, clearUntilMs, authorityNowMs}`. A release permit refuses
+`no_row` for any member without a forward row in the gate's journal, and for any
+`outageForward` member. A permit stays open for at most 20 s (G) from its grant.
+
+Release and delivered are idempotent, and so are plate commit and release. A
+`503` means the store could not answer; the daemon's outbox retries it.
+
+### On a follower (Arch)
+
+A follower (`HYGIENE_GATE_REMOTE` set) keeps no gate state. It forwards admit,
+image, notes release, delivered, permit, commit, abort, probe and the gate fields
+of capabilities to the same `/native/v1/...` route on the authority. Each hop
+sends the bearer, `x-hygiene-gate-hop: 1`, `x-hygiene-gate-machine: <this
+machine>` and the authority's native `Host`. The authority's answer is passed
+through unchanged, including its status.
+
+Design-r5 §15.2 names `/hygiene/admit/*` as the hop target. The hop goes to the
+authority's own `/native/v1/...` routes instead: they are the same handlers with
+the same loopback and bearer checks, so the authority needs no second route.
+
+When the authority does not answer, the follower types the failure:
+
+- connect refused or no route: `authority_unreachable` (the outage rule);
+- a timeout, a reset after sending, or anything else: `authority_unknown`.
+
+Admit answers `200 {outcome}` with that value, permit and probe answer
+`200 {ok:false, reason}`, and the other routes answer `503 {error, reason}`.
+
+Plate is the chat machine's own: plate commit and release never hop. A
+follower's capabilities take `plate` locally. When the authority is down, a
+follower answers only `{plate:3}`, so a daemon there cannot enable. A hop that
+reaches another follower answers `508`.
+
+### Release hints
+
+An Antigravity message the gate holds is kept in `hygiene-daemon-held.json`,
+apart from the Codex holds in `hygiene-held.json`. Legacy releases and wake
+flushes never touch it. When the gate is open, the proxy hints each chat that has
+such holds, on that chat's machine:
+
+```
+today-daemon gate-release --socket /run/user/<uid>/today/daemon.sock -- <thread>
+```
+
+On another machine the same command runs over ssh. The hint carries no text. It
+only schedules the daemon's own re-admission, which releases nothing unless the
+gate admits the message. Hints are coalesced per chat: a chat is hinted again
+when its set of holds changes or after 5 minutes. A lost hint costs only time
+(the daemon also probes every 5 minutes). The daemon's `gate-release`
+subcommand (M7) must accept exactly this argument shape.
+
+### Rollback below proxy v1
+
+A proxy copy older than these routes (v0) ignores permits. Before any v0 copy
+serves:
+
+1. turn the daemon switch off on every daemon (the barrier settles agy chats);
+2. `touch ~/.local/state/proxy-handoff/hold-proxy`;
+3. wait until `hygiene-permits.json` has no open permit and no live marker (at
+   most G + 2 s after the last request);
+4. then roll back.
+
+The daemons see the capability lost and request nothing further. Before any
+daemon has ever turned the switch on, a plain revert is enough.
