@@ -171,10 +171,13 @@ type HitAction = "converted" | "nudged" | "failed";
  * with a visible error. The caps live in `state`, which a failover to another
  * account keeps.
  *
- * An answer's native calls convert only all together, and only when every one is a
- * spelling of a tool in this request's list, was refused inside the query (so it
- * never ran), is not already in the answer's tool_calls, and has input that fits the
- * tool's contract. Otherwise the answer gets today's nudge, unchanged.
+ * An answer's native calls convert only all together, only when the answer's own
+ * tool_calls are empty, and only when every one is a spelling of a tool in this
+ * request's list, was refused inside the query (so it never ran), and has input that
+ * fits the tool's contract. Otherwise the answer gets today's nudge, unchanged. An
+ * answer with tool_calls never converts: a native call beside them may be a draft of
+ * one of them under another tool (a placeholder machine_write_file before the real
+ * apply_patch), and running it after the real call would undo it.
  */
 export class NativeToolGuard {
   private readonly allowed: ReadonlySet<string>;
@@ -197,7 +200,8 @@ export class NativeToolGuard {
       .filter((hit): hit is { use: NativeToolUse; match: { name: string; exact: boolean } } =>
         hit.match !== undefined && !called.has(hit.match.name));
     if (hits.length === 0) return undefined;
-    const verdicts = hits.map((hit) => ({ ...hit, ...this.convertible(hit.use, hit.match) }));
+    const answered = toolCalls.length > 0;
+    const verdicts = hits.map((hit) => ({ ...hit, ...this.convertible(hit.use, hit.match, answered) }));
     if (verdicts.every((verdict) => verdict.args !== undefined)) {
       for (const verdict of verdicts) this.log(verdict.match.name, "converted", "refused-in-query");
       return { converted: verdicts.map((verdict) => ({ name: verdict.match.name, arguments: verdict.args! })) };
@@ -230,8 +234,10 @@ export class NativeToolGuard {
   private convertible(
     use: NativeToolUse,
     match: { name: string; exact: boolean },
+    answered: boolean,
   ): { args: string; reason?: undefined } | { args?: undefined; reason: string } {
     if (!this.convert) return { reason: "disabled" };
+    if (answered) return { reason: "answer-has-calls" };
     if (!match.exact) return { reason: "inexact-name" };
     if (!use.refused) return { reason: "not-refused" };
     const tool = this.tools.get(match.name)!;

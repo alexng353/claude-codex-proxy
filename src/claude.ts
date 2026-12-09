@@ -1376,8 +1376,9 @@ async function corrected(
     let retries = 0;
     for (let attempt = 2; ; attempt++) {
       const verdict = native?.check(worker.nativeToolUses, structured.tool_calls);
-      // Converted native calls run as if the model had returned them, after its own
-      // tool_calls and in the order it made them; the checks below see them too.
+      // Converted native calls run as if the model had returned them, in the order it
+      // made them (only an answer with no tool_calls of its own converts); the checks
+      // below see them too.
       if (verdict?.converted)
         structured = { ...structured, tool_calls: [...structured.tool_calls, ...verdict.converted] };
       const nudge = verdict?.nudge;

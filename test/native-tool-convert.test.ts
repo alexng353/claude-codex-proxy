@@ -55,6 +55,15 @@ const TOOLS: ResponsesRequest["tools"] = [
       { type: "function", name: "machine_exec", parameters: { type: "object" } },
       {
         type: "function",
+        name: "machine_write_file",
+        parameters: {
+          type: "object",
+          properties: { path: { type: "string" }, content: { type: "string" } },
+          required: ["path", "content"],
+        },
+      },
+      {
+        type: "function",
         name: "wake_on_exit",
         parameters: {
           type: "object",
@@ -300,8 +309,10 @@ test("a call the final StructuredOutput already makes is not converted again", a
   expect(hitLines()).toEqual([]);
 });
 
-test("converted calls keep the model's order, after the StructuredOutput tool_calls", async () => {
-  await fakeClaude([
+test("an answer whose StructuredOutput makes any tool call converts nothing: the natives are nudged", async () => {
+  // Two native calls beside one proper call: with a proper call present, a native
+  // call may be a draft of it, so nothing converts and today's nudge goes out.
+  const fake = await fakeClaude([
     {
       native: [
         { name: "exec_command", input: { cmd: "first" } },
@@ -310,14 +321,65 @@ test("converted calls keep the model's order, after the StructuredOutput tool_ca
       text: "",
       tool_calls: [{ name: "today.create_thread", arguments: "{}" }],
     },
+    { text: "", tool_calls: [{ name: "today.create_thread", arguments: "{}" }] },
+  ]);
+  const output = await runClaude(request());
+  expect(calls(output)).toEqual([{ name: "today.create_thread", arguments: "{}" }]);
+  const messages = await fake.messages();
+  expect(messages).toHaveLength(2);
+  expect(messages[1]).toBe(nudgeMessage(["exec_command", "today.machine_exec"]));
+  expect(hitLines()).toEqual([
+    { tool: "exec_command", threadId: expect.stringContaining(THREAD), action: "nudged", reason: "answer-has-calls" },
+    { tool: "today.machine_exec", threadId: expect.stringContaining(THREAD), action: "nudged", reason: "answer-has-calls" },
+  ]);
+});
+
+// Seen live (pnts worker, Dec 9): a native machine_write_file with placeholder content
+// was a draft of the apply_patch the same answer made properly. Converting it would
+// have run after the patch and overwritten the file with "placeholder".
+test("a native draft of a different tool the answer calls properly is nudged, never converted", async () => {
+  const fake = await fakeClaude([
+    {
+      native: [{ name: "today.machine_write_file", input: { path: "/tmp/x.txt", content: "placeholder" } }],
+      text: "",
+      tool_calls: [{ name: "apply_patch", arguments: PATCH }],
+    },
+    { text: "", tool_calls: [{ name: "apply_patch", arguments: PATCH }] },
+  ]);
+  const output = await runClaude(request());
+  expect(calls(output)).toEqual([{ name: "apply_patch", arguments: PATCH }]);
+  expect(output.toolCalls.some((call) => call.name === "today.machine_write_file")).toBe(false);
+  const messages = await fake.messages();
+  expect(messages).toHaveLength(2);
+  expect(messages[1]).toBe(nudgeMessage(["today.machine_write_file"]));
+  expect(hitLines().map((hit) => [hit.action, hit.reason])).toEqual([["nudged", "answer-has-calls"]]);
+});
+
+test("two refused natives in an answer with no tool_calls convert in the order the model made them", async () => {
+  await fakeClaude([
+    {
+      native: [
+        { name: "exec_command", input: { cmd: "first" } },
+        { name: "today.machine_exec", input: { argv: ["second"] } },
+      ],
+      text: "",
+    },
   ]);
   const output = await runClaude(request());
   expect(calls(output)).toEqual([
-    { name: "today.create_thread", arguments: "{}" },
     { name: "exec_command", arguments: '{"cmd":"first"}' },
     { name: "today.machine_exec", arguments: '{"argv":["second"]}' },
   ]);
-  expect(new Set(output.toolCalls.map((call) => call.callId)).size).toBe(3);
+  expect(new Set(output.toolCalls.map((call) => call.callId)).size).toBe(2);
+});
+
+test("a string-typed field holding JSON-looking text is passed through unchanged", async () => {
+  for (const cmd of ['{"a":1}', "123", "true", "[1]"]) {
+    closeIdleWorkers();
+    await fakeClaude([{ native: [{ name: "exec_command", input: { cmd } }], text: "" }]);
+    const output = await runClaude(request());
+    expect(calls(output)).toEqual([{ name: "exec_command", arguments: JSON.stringify({ cmd }) }]);
+  }
 });
 
 test("one unconvertible native call in an answer keeps today's nudge for all of them", async () => {
