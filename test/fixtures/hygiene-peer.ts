@@ -18,6 +18,9 @@
  *   B's queue is X, R, Y. Only X and Y pause; R's own save (a hold) does not.
  * - `ticket` (dhg3 M3, T-10): a follower (HYGIENE_GATE_REMOTE = PEER_BASE) sends one outage
  *   ticket PEER_TICKET for key PEER_KEY with `sendOutageTicket`; writes `{ok, ms}` to PEER_READY.
+ * - `image` (dhg3 M4, R2-M2): stores the JPEG-headed image named PEER_IMAGE with `admitImage` under
+ *   the bound PEER_LIMITS (`count,bytes`). After its scan and bound check, before its write, it
+ *   writes PEER_READY and sleeps PEER_HOLD_MS; then writes its answer to `${PEER_READY}.done`.
  */
 import { existsSync, writeFileSync } from "node:fs";
 import { flushWakes, gateRequest, loadState, setGateDeps, statePath, testOnlyRunInternals } from "../../src/hygiene-gate";
@@ -121,4 +124,23 @@ if (mode === "settle") {
   const start = Date.now();
   const ok = await sendOutageTicket(env("PEER_BASE"), env("PEER_TICKET"), [env("PEER_KEY")]);
   writeFileSync(env("PEER_READY"), JSON.stringify({ ok, ms: Date.now() - start }));
+} else if (mode === "image") {
+  const { createHash } = await import("node:crypto");
+  const { admitImage, setImageStoreLimitsForTests, setImageStoreTestHooks } = await import("../../src/hygiene-admit");
+  const [count, bytes] = env("PEER_LIMITS").split(",").map(Number);
+  setImageStoreLimitsForTests({ count, bytes });
+  setImageStoreTestHooks({
+    scanned: () => {
+      ready();
+      Bun.sleepSync(Number(env("PEER_HOLD_MS")));
+    },
+  });
+  const image = Buffer.from(`\xff\xd8\xff${env("PEER_IMAGE")}`, "latin1");
+  let answer: unknown;
+  try {
+    answer = admitImage(createHash("sha256").update(image).digest("hex"), image);
+  } catch (error) {
+    answer = { threw: (error as Error).message };
+  }
+  writeFileSync(`${env("PEER_READY")}.done`, JSON.stringify(answer));
 } else throw new Error(`peer: unknown mode ${mode}`);

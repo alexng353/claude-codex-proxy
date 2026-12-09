@@ -79,11 +79,20 @@ export function setImageStoreLimitsForTests(limits: { count: number; bytes: numb
   storeLimits = limits ?? IMAGE_STORE;
 }
 
+/** For tests: `listed` sees (and may change) the names a scan read; `scanned` runs after the bound check's scan, before the write. */
+type ImageStoreHooks = { listed?: (names: string[]) => void; scanned?: () => void };
+let storeHooks: ImageStoreHooks = {};
+export function setImageStoreTestHooks(hooks: ImageStoreHooks): void {
+  storeHooks = hooks;
+}
+
 /** Drops stored images past 7 days; the survivors' count and bytes. Never throws. */
 function pruneImages(now = Date.now()): { count: number; bytes: number } {
   const kept = { count: 0, bytes: 0 };
   try {
-    for (const name of readdirSync(imageDir())) {
+    const names = readdirSync(imageDir());
+    storeHooks.listed?.(names);
+    for (const name of names) {
       const path = join(imageDir(), name);
       const stat = statSync(path);
       if (now - stat.mtimeMs >= IMAGE_KEEP_MS) unlinkSync(path);
@@ -110,6 +119,7 @@ export function admitImage(sha: string, bytes: Uint8Array): { ok: true } | { ful
   } else {
     // Expired images first, then the bound, before anything is written.
     const kept = pruneImages();
+    storeHooks.scanned?.();
     if (kept.count + 1 > storeLimits.count || kept.bytes + bytes.length > storeLimits.bytes) return { full: true };
     const temporary = `${path}.${process.pid}.tmp`;
     writeFileSync(temporary, bytes, { mode: 0o600 });
