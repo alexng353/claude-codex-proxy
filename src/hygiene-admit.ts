@@ -30,7 +30,7 @@ import {
 } from "./hygiene-gate";
 import { admitHop, HOP_HEADER, loopResponse, MACHINE_HEADER, remoteGate, type HopFailure, type HopReply } from "./hygiene-remote";
 import { relayThread } from "./hygiene";
-import { tryLock, unlock, withLock } from "./filelock";
+import { tryLock, unlock } from "./filelock";
 import { nativeAuthorized } from "./native-route";
 import { refuseNonlocal } from "./pins";
 import { admitDispatch, commitAdmitPlate, releaseAdmitPlate, renderAdmitPlate } from "./plate-activity";
@@ -67,7 +67,6 @@ export const imageDir = () => join(dirname(statePath()), "admit-images");
  * decision. Beside the folder, so a scan never counts it.
  */
 const storeLock = () => join(dirname(statePath()), "admit-images.lock");
-const STORE_LOCK_WAIT_MS = 2_000;
 const missing = (error: unknown) => (error as NodeJS.ErrnoException)?.code === "ENOENT";
 const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 
@@ -151,41 +150,35 @@ function pruneIdle(): void {
 
 /**
  * Stores one image under its sha256 (§3.1); idempotent, and a resend restarts its 7 days. Throws
- * (the route's 503 "Image store unavailable") when the store lock stays busy or a scan fails.
+ * (the route's 503 "Image store unavailable") when a scan fails. Another copy holding the store
+ * is `busy` (the same 503) at once: the serving thread never waits for the lock (design-r5 P-19).
  */
-export function admitImage(sha: string, bytes: Uint8Array): { ok: true } | { full: true } | AdmitRefusal {
+export function admitImage(sha: string, bytes: Uint8Array): { ok: true } | { full: true } | { busy: true } | AdmitRefusal {
   if (!SHA256.test(sha)) return { outcome: "admission_refused", reason: "malformed" };
   if (bytes.length > IMAGE_MAX_BYTES) return { outcome: "admission_refused", reason: "too_large" };
   if (sha256(bytes) !== sha) return { outcome: "admission_refused", reason: "sha_mismatch" };
   if (!mediaType(bytes)) return { outcome: "admission_refused", reason: "not_image" };
   mkdirSync(imageDir(), { recursive: true, mode: 0o700 });
-  return withLock(
-    storeLock(),
-    () => {
-      const path = join(imageDir(), sha);
-      if (existsSync(path)) {
-        const now = new Date();
-        utimesSync(path, now, now);
-        try {
-          pruneImages();
-        } catch (error) {
-          // Stored already: a failed prune costs no capacity here.
-          console.error("native: admit image prune failed:", (error as Error).message);
-        }
-        return { ok: true as const };
-      }
-      // Expired images first, then the bound, before anything is written; all under the store lock.
-      const kept = pruneImages();
-      storeHooks.scanned?.();
-      if (kept.count + 1 > storeLimits.count || kept.bytes + bytes.length > storeLimits.bytes) return { full: true as const };
-      const temporary = `${path}.${process.pid}.tmp`;
-      writeFileSync(temporary, bytes, { mode: 0o600 });
-      renameSync(temporary, path);
-      return { ok: true as const };
-    },
-    STORE_LOCK_WAIT_MS,
-    false,
-  );
+  if (!tryLock(storeLock(), false).held) return { busy: true };
+  try {
+    const path = join(imageDir(), sha);
+    // The scan first, for a resend too: an unreadable store answers 503 and renews nothing.
+    const kept = pruneImages();
+    if (existsSync(path)) {
+      const now = new Date();
+      utimesSync(path, now, now);
+      return { ok: true };
+    }
+    // A new image (or one the scan just expired): the bound, before anything is written.
+    storeHooks.scanned?.();
+    if (kept.count + 1 > storeLimits.count || kept.bytes + bytes.length > storeLimits.bytes) return { full: true };
+    const temporary = `${path}.${process.pid}.tmp`;
+    writeFileSync(temporary, bytes, { mode: 0o600 });
+    renameSync(temporary, path);
+    return { ok: true };
+  } finally {
+    unlock(storeLock());
+  }
 }
 
 const str = (v: unknown, max = 256): v is string => typeof v === "string" && v.length > 0 && v.length <= max;
@@ -406,6 +399,7 @@ export async function handleAdmitRoute(request: Request, url: URL, peer?: string
     try {
       const stored = admitImage(image[1], bytes);
       if ("full" in stored) return reply({ error: "Image store full" }, 503);
+      if ("busy" in stored) return reply({ error: "Image store unavailable" }, 503);
       return "ok" in stored ? reply(stored) : reply(stored, refusalStatus(stored));
     } catch (error) {
       console.error("native: admit image failed:", (error as Error).message);
