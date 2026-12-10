@@ -52,6 +52,8 @@ export type WorkerLaunch = {
   model: string;
   /** Other workers of this chat running a turn right now (subagents, concurrent requests). */
   parallel: number;
+  /** false: a dropped-answer fork, whose session is never stored for a later resume. */
+  storable?: false;
 };
 
 export type WorkerClose = {
@@ -82,42 +84,54 @@ export type WorkerFailover = {
   to: string;
 };
 
-/** Why a dropped-answer request was replayed in full instead of forked (dropped-answer.ts). */
+/**
+ * Why a dropped-answer request was replayed in full instead of forked (dropped-answer.ts).
+ * The reasons up to and including "stale-park" before the read are static: decided before
+ * the park was reserved, they keep it (bytes is null). Every other one retires it.
+ */
 export type DroppedAnswerReason =
   | "not-steer-only" // the new items hold more than steer messages (an echo, a tool output)
   | "fork-session-worker" // the worker was itself launched with --fork-session
   | "first-turn" // the dropped answer was the worker's first: no answer before it
   | "thread" // the kept or the dropped answer's park belongs to another chat, or to none
+  | "stale-park" // the chat's newest park on any proxy copy is another session (before or after the read)
   | "source-closed" // the parked worker closed while its transcript was read
-  | "account" // the chat's account (read again after the transcript) is not the worker's
+  | "account" // the request's account or the chat's pin (before and after the read) is not the worker's
   | "model"
   | "effort"
   | "instructions"
   | "agent-identity"
   | "tools" // the base tool registry
+  | "reservation-failed" // retiring the park's stored session failed: no fork without it
+  | "fork-check-error" // the read or a check threw
   | "prev-prefix" // the history no longer extends the kept answer (a hash collision only)
   | "transcript-unreadable" // no transcript file, or reading it failed
   | "transcript-too-large" // over PROXY_DROPPED_ANSWER_MAX_BYTES: not read
+  | "transcript-changed" // the file's size, inode or mtime moved while it was read
   | "transcript-partial" // the last line is cut short
   | "transcript-malformed" // a line is not JSON, a uuid repeats, or a StructuredOutput call has no text
+  | "answer-ambiguous" // the kept answer's run showed two accepted StructuredOutput ids
   | "no-answer-id" // the stream showed no accepted StructuredOutput call for the kept answer
   | "no-raw-answer" // the kept answer was never recorded as the model wrote it
   | "checkpoint-missing" // the transcript has no checkpoint for the kept answer's id
   | "checkpoint-duplicate" // it has more than one
-  | "checkpoint-text" // that checkpoint's text is not the kept answer's
+  | "checkpoint-text" // that checkpoint's text is not exactly the kept answer's
   | "checkpoint-not-earlier" // that checkpoint is the latest one
-  | "checkpoint-ancestry" // that checkpoint's parent chain leaves the file before a root
+  | "checkpoint-ancestry" // its parent chain misses its own call entry, or leaves the file before an explicit null root
   | "fork-failed-failover" // the fork's account refused the turn: replayed in full on the next
   | "fork-failed-error" // the fork's run failed or its output was not structured: replayed in full once
-  | "fork-failed-too-long" // the fork's prompt was too long: replayed in full
-  | "fork-failed-late"; // the fork's turn failed after its run (a correction): the request is retried or fails
+  | "fork-failed-too-long"; // the fork's prompt was too long: replayed in full
+
+/** Where an abandoned fork failed: its own run, a later step of its turn (a correction) on
+ * a healthy account, or a later step that moved the request to another account. */
+export type ForkFailedStage = "run" | "correction" | "account";
 
 /**
  * A request extended a parked worker's history without its last answer: Codex dropped
  * the answer because a steer arrived while the request ran (q proxy-steer-fork-resume).
  * One line per request for the chat's newest park: the fork, or the fallback to a full
- * replay and why; either way that park is retired. A fork that later fails adds one
- * fork-failed line. Count by request id.
+ * replay and why; a fork or a fallback after the reservation retires that park. A fork
+ * that later fails adds one fork-failed line with its stage. Count by request id.
  */
 export type WorkerDroppedAnswer = {
   kind: "dropped-answer";
@@ -132,8 +146,11 @@ export type WorkerDroppedAnswer = {
   reason?: DroppedAnswerReason;
   /** The checkpoint forked at, or the one considered when a later check failed. */
   checkpoint?: string;
-  /** The parked session's transcript size when the request was checked (0: no file). */
-  bytes: number;
+  /** The parked session's transcript size when the request was checked (0: no file;
+   * null: decided before any read). */
+  bytes: number | null;
+  /** On a fork-failed line: where the fork failed. */
+  stage?: ForkFailedStage;
 };
 
 export type WorkerEvent = WorkerLaunch | WorkerClose | WorkerFailover | WorkerDroppedAnswer;

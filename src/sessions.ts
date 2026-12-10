@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, type Stats } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -528,19 +528,22 @@ export function retireStoredSession(sessionId: string): void {
 }
 
 /** A completed StructuredOutput answer: its checkpoint (the uuid of the entry holding
- * the call's successful tool_result), the call's tool_use id, and the answer's text. */
-export type TranscriptCheckpoint = { uuid: string; toolUseId: string; text: string };
+ * the call's successful tool_result), the call's tool_use id, the answer's text, and the
+ * uuid of the entry that made the call (undefined when that entry has none). */
+export type TranscriptCheckpoint = { uuid: string; toolUseId: string; text: string; callUuid: string | undefined };
 
 export type TranscriptFailure =
   | "transcript-unreadable"
   | "transcript-too-large"
+  | "transcript-changed"
   | "transcript-partial"
   | "transcript-malformed";
 
 /** What a whole transcript shows, or why it cannot be trusted; `bytes` is its size (0 when
- * there is no file). `parents` maps every entry's uuid to its parent's (null at a root). */
+ * there is no file). `parents` maps every entry's uuid to its parent's: null for an explicit
+ * null parentUuid (a root), undefined when the entry has no parentUuid key (never a root). */
 export type TranscriptEvidence =
-  | { ok: true; bytes: number; checkpoints: TranscriptCheckpoint[]; parents: Map<string, string | null> }
+  | { ok: true; bytes: number; checkpoints: TranscriptCheckpoint[]; parents: Map<string, string | null | undefined> }
   | { ok: false; bytes: number; reason: TranscriptFailure };
 
 /** Lines parsed between yields to the event loop. */
@@ -548,20 +551,27 @@ const YIELD_BYTES = 1 << 20;
 
 /**
  * Reads a session's whole transcript without blocking the event loop, at most `maxBytes`
- * of it, and fails closed: a missing file, one over the cap, a last line cut short, any
- * line that is not a JSON object, a repeated uuid, or a StructuredOutput call without
- * string `id` and `input.text` means the transcript cannot anchor a fork.
+ * of it, and fails closed: a missing file, one over the cap, one whose size, inode or
+ * mtime moved while it was read (or that read short), a last line cut short, any line
+ * that is not a JSON object, a repeated uuid, a parentUuid that is neither a string nor
+ * null, or a StructuredOutput call without string `id` and `input.text` means the
+ * transcript cannot anchor a fork. `duringRead` is a test seam: it runs between the read
+ * and the second stat.
  */
-export async function readTranscriptEvidence(sessionId: string, maxBytes: number): Promise<TranscriptEvidence> {
+export async function readTranscriptEvidence(
+  sessionId: string,
+  maxBytes: number,
+  duringRead?: () => void,
+): Promise<TranscriptEvidence> {
   const unreadable = { ok: false, bytes: 0, reason: "transcript-unreadable" } as const;
   if (!UUID.test(sessionId)) return unreadable;
   let path: string | undefined;
-  let bytes = 0;
+  let before: Stats | undefined;
   try {
     for (const project of await readdir(claudeProjectsDir())) {
       const candidate = join(claudeProjectsDir(), project, `${sessionId}.jsonl`);
       try {
-        bytes = (await stat(candidate)).size;
+        before = await stat(candidate);
       } catch {
         continue;
       }
@@ -571,23 +581,40 @@ export async function readTranscriptEvidence(sessionId: string, maxBytes: number
   } catch {
     return unreadable;
   }
-  if (!path) return unreadable;
+  if (!path || !before) return unreadable;
+  const bytes = before.size;
   if (bytes > maxBytes) return { ok: false, bytes, reason: "transcript-too-large" };
-  let data: string;
+  let raw: Uint8Array;
   try {
     // Exactly the bytes measured: a line appended since then is not read.
-    data = await Bun.file(path).slice(0, bytes).text();
+    raw = new Uint8Array(await Bun.file(path).slice(0, bytes).arrayBuffer());
   } catch {
     return { ...unreadable, bytes };
   }
-  if (data !== "" && !data.endsWith("\n")) return { ok: false, bytes, reason: "transcript-partial" };
+  duringRead?.();
+  // The file must be the one measured, unchanged: a write during the read (an append, a
+  // rewrite, a rename over it) means these bytes may not be what the fork would resume.
+  const changed = { ok: false, bytes, reason: "transcript-changed" } as const;
+  let after: Stats;
+  try {
+    after = await stat(path);
+  } catch {
+    return changed;
+  }
+  if (raw.byteLength !== bytes || after.size !== before.size || after.ino !== before.ino || after.mtimeMs !== before.mtimeMs)
+    return changed;
+  const data = new TextDecoder().decode(raw);
+  // The text after the last newline is split off before parsing, whatever the check below
+  // decides: an unterminated line is never parsed.
+  const lines = data.split("\n");
+  const tail = lines.pop();
+  if (tail !== "") return { ok: false, bytes, reason: "transcript-partial" };
   const malformed = { ok: false, bytes, reason: "transcript-malformed" } as const;
-  const outputs = new Map<string, string>();
-  const parents = new Map<string, string | null>();
+  const outputs = new Map<string, { text: string; callUuid: string | undefined }>();
+  const parents = new Map<string, string | null | undefined>();
   const checkpoints: TranscriptCheckpoint[] = [];
   let sinceYield = 0;
-  for (const line of data.slice(0, -1).split("\n")) {
-    if (data === "") break;
+  for (const line of lines) {
     sinceYield += line.length;
     if (sinceYield > YIELD_BYTES) {
       sinceYield = 0;
@@ -602,8 +629,9 @@ export async function readTranscriptEvidence(sessionId: string, maxBytes: number
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) return malformed;
     if (entry.uuid !== undefined) {
       if (typeof entry.uuid !== "string" || parents.has(entry.uuid)) return malformed;
-      const parent = entry.parentUuid ?? null;
-      if (parent !== null && typeof parent !== "string") return malformed;
+      // A missing key stays undefined, apart from an explicit null: only null is a root.
+      const parent = "parentUuid" in entry ? entry.parentUuid : undefined;
+      if (parent !== undefined && parent !== null && typeof parent !== "string") return malformed;
       parents.set(entry.uuid, parent);
     }
     const content = entry.message?.content;
@@ -612,12 +640,13 @@ export async function readTranscriptEvidence(sessionId: string, maxBytes: number
       for (const block of content) {
         if (block?.type !== "tool_use" || block.name !== "StructuredOutput") continue;
         if (typeof block.id !== "string" || typeof block.input?.text !== "string") return malformed;
-        outputs.set(block.id, block.input.text);
+        outputs.set(block.id, { text: block.input.text, callUuid: typeof entry.uuid === "string" ? entry.uuid : undefined });
       }
     } else if (entry.type === "user" && typeof entry.uuid === "string" && UUID.test(entry.uuid)) {
-      for (const block of content)
-        if (block?.type === "tool_result" && !block.is_error && outputs.has(block.tool_use_id))
-          checkpoints.push({ uuid: entry.uuid, toolUseId: block.tool_use_id, text: outputs.get(block.tool_use_id)! });
+      for (const block of content) {
+        const call = block?.type === "tool_result" && !block.is_error ? outputs.get(block.tool_use_id) : undefined;
+        if (call) checkpoints.push({ uuid: entry.uuid, toolUseId: block.tool_use_id, ...call });
+      }
     }
   }
   return { ok: true, bytes, checkpoints, parents };

@@ -52,6 +52,7 @@ import {
   retireStoredSession,
   saveSession,
   stateDir,
+  threadParkSession,
   readTranscriptEvidence,
   type SessionKey,
 } from "./sessions";
@@ -72,7 +73,7 @@ import {
 } from "./native-tools";
 import { recordForkSource, retireForkSourcesOf } from "./prediction-fork";
 import { keepwarmHolds, noteKeepwarmPark, noteKeepwarmTurnStart } from "./keepwarm";
-import { recordWorkerEvent, type CloseReason, type DroppedAnswerReason } from "./worker-events";
+import { recordWorkerEvent, type CloseReason, type DroppedAnswerReason, type ForkFailedStage } from "./worker-events";
 import {
   conversationRequest,
   deltaRequest,
@@ -163,10 +164,42 @@ export type TurnContext = {
   tally?: UsageTally;
   /** The request's text latch: prose streamed here counts even if the attempt fails. */
   text?: TextLatch;
-  /** Set while a dropped-answer fork serves this turn: logs its failure once if the turn
-   * throws after the fork's run (a correction), before the request retries or fails. */
-  forkFailedLate?: () => void;
+  /** The request's dropped-answer fork, shared by all its attempts (runClaudeRequest). */
+  drop?: DropState;
 };
+
+/**
+ * A request's dropped-answer fork: none yet, serving the request, or abandoned for the one
+ * full replay (one fork-failed line). Abandoned is final: the request never searches for
+ * a continuation again, so it never forks or continues a second time.
+ */
+type DropState = {
+  phase: "none" | "forked" | "abandoned";
+  /** While forked: what its fork-failed line names. */
+  fork?: { worker: string; thread: string; session: string; checkpoint: string; bytes: number };
+};
+
+/** The fork serving `turn`'s request failed: log it once and stop forking. Synchronous, so
+ * the line is written before any retry or failure of the request can await. */
+function abandonFork(turn: TurnContext, reason: DroppedAnswerReason, stage: ForkFailedStage): void {
+  const drop = turn.drop;
+  if (drop?.phase !== "forked" || !drop.fork) return;
+  drop.phase = "abandoned";
+  const fork = drop.fork;
+  recordWorkerEvent({
+    kind: "dropped-answer",
+    ts: Date.now(),
+    worker: fork.worker,
+    thread: fork.thread,
+    session: fork.session,
+    request: turn.requestId,
+    outcome: "fallback",
+    reason,
+    stage,
+    checkpoint: fork.checkpoint,
+    bytes: fork.bytes,
+  });
+}
 
 /** `runs` worker turns started, `counted` of them with a complete token count. */
 type UsageTally = RealUsage & { runs: number; counted: number };
@@ -335,10 +368,11 @@ type PendingTurn = {
   sawResult: boolean;
   // Assistant events so far, naming a message that came without an id.
   events: number;
-  // StructuredOutput tool_use ids this run streamed, and the last one Claude Code
-  // accepted (a tool_result that is not an error): the answer's transcript anchor.
+  // StructuredOutput tool_use ids this run streamed.
   structuredIds: Set<string>;
-  acceptedId?: string;
+  // Every one Claude Code accepted (a tool_result that is not an error): the answer's
+  // transcript anchor when there is exactly one.
+  acceptedIds: Set<string>;
 };
 /** What the worker answered last, so the next request can be checked against it. */
 type LastTurn = { text: string; callIds: Set<string> };
@@ -355,8 +389,8 @@ type PreviousPark = {
   lastTurn: LastTurn;
   /** That answer as the model wrote it: the text its transcript checkpoint holds. */
   rawAnswer: string | undefined;
-  /** The StructuredOutput tool_use id Claude Code accepted for that answer. */
-  answerId: string | undefined;
+  /** The StructuredOutput tool_use ids Claude Code accepted in that answer's run. */
+  answerIds: readonly string[];
 };
 
 /**
@@ -428,13 +462,16 @@ class ClaudeWorker {
    * what the transcript holds, so a prediction fork can find its entry. Unset when
    * the answer came without one (then the transcript has no entry for it). */
   private rawAnswer: string | undefined;
-  /** The accepted StructuredOutput tool_use id of the last successful run, from the
-   * stream only; unset when that run streamed no accepted call. */
-  private answerId: string | undefined;
+  /** The accepted StructuredOutput tool_use ids of the last successful run, from the
+   * stream only; none when that run streamed no accepted call. */
+  private answerIds: readonly string[] = [];
   /** The park before the current one; set when a request claims this worker. */
   previousPark: PreviousPark | undefined;
   /** The system prompt this process was launched with. */
   readonly launchPrompt: string;
+  /** False for a dropped-answer fork: its parks are never saved for a stored resume (its
+   * own next turns still continue it live). */
+  private readonly storable: boolean;
   /** Server-owned rulings (runIsolatedClaude): no session, no telemetry. */
   private readonly ephemeral: boolean;
   private readonly startedAt = Date.now();
@@ -475,6 +512,7 @@ class ClaudeWorker {
     for (const key of STRIPPED_ENV) delete env[key];
     this.bin = process.env.CLAUDE_BIN ?? "claude";
     this.launchPrompt = fork?.prompt ?? systemPrompt(request);
+    this.storable = !fork;
     // An output for a call of the dropped answer never reaches this session (carriesDroppedCall).
     if (fork && fork.droppedCallIds.size > 0) noteDroppedCalls(this.sessionId, fork.droppedCallIds);
     this.launchArgs = buildClaudeArgs(request, ephemeral ? undefined : {
@@ -533,6 +571,7 @@ class ClaudeWorker {
         thread: turn.threadId,
         session: this.sessionId,
         resumed_from: this.resumedFrom,
+        ...(this.storable ? {} : { storable: false as const }),
         account: this.account.name,
         model: this.model,
         parallel: turn.threadId
@@ -584,6 +623,7 @@ class ClaudeWorker {
         nativeById: new Map(),
         sawResult: false,
         structuredIds: new Set(),
+        acceptedIds: new Set(),
         events: 0,
       };
       const message = { type: "user", message: { role: "user", content } };
@@ -610,7 +650,7 @@ class ClaudeWorker {
       prefixHash: this.prefixHash,
       lastTurn: this.lastTurn,
       rawAnswer: this.rawAnswer,
-      answerId: this.answerId,
+      answerIds: this.answerIds,
     };
   }
 
@@ -622,18 +662,21 @@ class ClaudeWorker {
     this.seenCount = input.length;
     this.prefixHash = prefixHash(input, input.length);
     this.lastTurn = lastTurn;
-    try {
-      saveSession({
-        ...this.key,
-        sessionId: this.sessionId,
-        seenCount: this.seenCount,
-        prefixHash: this.prefixHash,
-        lastText: lastTurn.text,
-        lastCallIds: [...lastTurn.callIds],
-      });
-    } catch (error) {
-      console.error("Unable to save Claude session:", (error as Error).message);
-    }
+    // A fork's session was launched with its source's prompt and drops call ids only this
+    // process knows, so a stored resume could not rebuild it: it continues live only.
+    if (this.storable)
+      try {
+        saveSession({
+          ...this.key,
+          sessionId: this.sessionId,
+          seenCount: this.seenCount,
+          prefixHash: this.prefixHash,
+          lastText: lastTurn.text,
+          lastCallIds: [...lastTurn.callIds],
+        });
+      } catch (error) {
+        console.error("Unable to save Claude session:", (error as Error).message);
+      }
     if (this.turn.threadId) {
       try {
         recordThreadPark(this.turn.threadId, this.sessionId);
@@ -870,7 +913,7 @@ class ClaudeWorker {
         if (this.pending) this.pending.sawResult = true;
         // Only an accepted StructuredOutput call anchors the answer; a schema error never does.
         if (this.pending && !block.is_error && typeof block.tool_use_id === "string" && this.pending.structuredIds.has(block.tool_use_id))
-          this.pending.acceptedId = block.tool_use_id;
+          this.pending.acceptedIds.add(block.tool_use_id);
         const use = typeof block.tool_use_id === "string" ? this.pending?.nativeById.get(block.tool_use_id) : undefined;
         if (!use) continue;
         use.refused = refusesTool(use.name, block.is_error, block.content);
@@ -885,7 +928,7 @@ class ClaudeWorker {
     const output = event.structured_output;
     if (!event.is_error) {
       this.rawAnswer = output?.text;
-      this.answerId = this.pending.acceptedId;
+      this.answerIds = [...this.pending.acceptedIds];
     }
     if (!event.is_error && output && !output.text.trim() && this.pending.prose.length)
       event.structured_output = { ...output, text: this.pending.prose.join("\n\n") };
@@ -1018,6 +1061,9 @@ function claimWorker(
       worker.close(changedAuth ? "auth-changed" : "account-unavailable");
       continue;
     }
+    // A chat with a dropped answer being decided: none of its parks may be claimed until
+    // the decision, so no request continues a history the fork is about to replace.
+    if (worker.threadId !== undefined && pendingDrops.has(worker.threadId)) continue;
     if (
       (account && worker.account.name !== account.name) ||
       worker.model !== request.model ||
@@ -1052,8 +1098,39 @@ const steerOnly = (items: ResponseInputItem[]): boolean =>
       (item.role === "user" || item.role === "developer" || item.role === "system"),
   );
 
-/** Test seam: runs after the source's transcript is read, before the checks. */
-export const droppedAnswerTestHooks: { afterRead?: (source: { close(reason: CloseReason): void }) => void } = {};
+/**
+ * Chats whose dropped answer is being decided, to the source park's session: set
+ * synchronously before the first await and released in a finally on every path. While
+ * set, no other request of the chat decides a drop, and no park of the chat is claimed
+ * (claimWorker) or resumed from its stored row (findStoredSession, pendingSessions); the
+ * source's own row is also kept from other proxy copies by its seen_count 0.
+ */
+const pendingDrops = new Map<string, string>();
+
+/** The sessions of every park of a chat with a pending drop: the source and its older parks. */
+function pendingSessions(): Set<string> {
+  const sessions = new Set(pendingDrops.values());
+  if (pendingDrops.size === 0) return sessions;
+  for (const worker of liveWorkers)
+    if (worker.threadId !== undefined && pendingDrops.has(worker.threadId)) sessions.add(worker.sessionId);
+  return sessions;
+}
+
+/** Test seams: around the reservation and the source's transcript read. */
+export const droppedAnswerTestHooks: {
+  /** After the park is reserved, before its stored row is retired. */
+  beforeReserve?: () => void;
+  /** Between the transcript read and its second stat. */
+  duringRead?: () => void;
+  /** After the read, before the checks that run after it; awaited when it returns a
+   * promise, so a test can run another request while the drop is pending. */
+  afterRead?: (source: { close(reason: CloseReason): void }) => void | Promise<void>;
+  readonly pending: ReadonlyMap<string, string>;
+} = { pending: pendingDrops };
+
+/** The dark switch: forks only with PROXY_DROPPED_ANSWER_FORK=1 (or true, on). Off is
+ * today's behaviour: a dropped answer replays in full, with no read, event or close. */
+const droppedAnswerForkOn = () => ["1", "true", "on"].includes(process.env.PROXY_DROPPED_ANSWER_FORK ?? "");
 
 /**
  * The call ids each dropped-answer fork's session never made (its source's dropped
@@ -1092,12 +1169,17 @@ function chatAccountNow(threadId: string): Account | undefined {
   return pinned && !isUnavailable(pinned) ? pinned : availableAccount();
 }
 
-/** Why `source` cannot fork for this request (dropped-answer.ts), checked after every await. */
+/**
+ * Why `source` cannot fork for this request, from what is known before its transcript is
+ * read (dropped-answer.ts). A reason here takes no reservation: the park stays live and
+ * its stored session resumable, and the fallback line has no bytes.
+ */
 function forkBlock(
   source: ClaudeWorker,
   request: ResponsesRequest,
   threadId: string,
   after: ResponseInputItem[],
+  account: Account,
 ): DroppedAnswerReason | undefined {
   const previous = source.previousPark;
   if (!steerOnly(after)) return "not-steer-only";
@@ -1106,14 +1188,23 @@ function forkBlock(
   // Missing is never a match: a park with no chat came from a request without one.
   if (source.threadId === undefined || source.threadId !== threadId || previous.threadId === undefined || previous.threadId !== threadId)
     return "thread";
-  if (source.isClosed()) return "source-closed";
-  // Read again now, not when the request started: the chat may have moved during the read.
-  if (chatAccountNow(threadId)?.name !== source.account.name) return "account";
+  // Another proxy copy (or this one) parked the chat's latest turn elsewhere.
+  if (threadParkSession(threadId) !== source.sessionId) return "stale-park";
+  // The request's account and the chat's pin now: a fork never crosses accounts.
+  if (account.name !== source.account.name || chatAccountNow(threadId)?.name !== source.account.name) return "account";
   if (source.model !== request.model) return "model";
   if (source.effort !== resolveEffort(request)) return "effort";
   if (source.instructions !== request.instructions) return "instructions";
   if (source.agentIdentity !== request.agentIdentity) return "agent-identity";
   if (source.toolSignature !== toolSignature(request)) return "tools";
+  return undefined;
+}
+
+/** What can change while the transcript is read: checked again after the await. */
+function movedBlock(source: ClaudeWorker, threadId: string): DroppedAnswerReason | undefined {
+  if (source.isClosed()) return "source-closed";
+  if (threadParkSession(threadId) !== source.sessionId) return "stale-park";
+  if (chatAccountNow(threadId)?.name !== source.account.name) return "account";
   return undefined;
 }
 
@@ -1123,63 +1214,94 @@ type DroppedFork = { source: ClaudeWorker; delta: ResponseInputItem[]; checkpoin
  * The chat's newest park, when this request extends its history without its last answer:
  * Codex dropped that answer because a steer arrived while the request ran. The fork
  * resumes the park's session at the kept answer (dropped-answer.ts) and sends what came
- * after it. The park is reserved before the transcript read and retired once decided,
- * fork or fallback: closed as dropped-answer and its stored session never resumed again.
- * A fallback is logged once and left to the full replay (`stop`).
+ * after it. One line per decision. A static reason (forkBlock) keeps the park. Past it,
+ * the chat's drop is reserved before the first await (pendingDrops, the park out of
+ * idleWorkers, its stored row's seen_count 0 written synchronously; a failed write
+ * replays in full), released in the finally, and the park is retired whatever is decided:
+ * closed as dropped-answer. A fallback is left to the full replay (`stop`).
  */
 async function claimDroppedAnswer(
   request: ResponsesRequest,
   turn: TurnContext & { threadId: string },
+  account: Account,
 ): Promise<DroppedFork | "stop" | undefined> {
+  const threadId = turn.threadId;
+  // Another request of the chat is deciding: this one replays in full, with no line.
+  if (pendingDrops.has(threadId)) return undefined;
   const input = inputItems(request);
   // Only the newest park can hold the answer just dropped; an older one never decides.
-  const source = [...idleWorkers].reverse().find((worker) => worker.threadId === turn.threadId);
+  const source = [...idleWorkers].reverse().find((worker) => worker.threadId === threadId);
   if (!source) return undefined;
   if (input.length <= source.seenCount || prefixHash(input, source.seenCount) !== source.prefixHash) return undefined;
   const after = input.slice(source.seenCount);
   // A history that does echo the answer is a normal continuation, not a dropped one.
   if (conversationDelta(after, source.lastTurn)) return undefined;
-  // Reserved before the first await: no other request can claim or fork this park now.
-  idleWorkers.delete(source);
-  const evidence = await readTranscriptEvidence(source.sessionId, droppedAnswerMaxBytes());
-  droppedAnswerTestHooks.afterRead?.(source);
+  let reserved = false;
+  let decided = false;
+  // The transcript's size once read; null for a decision made before that.
+  let bytes: number | null = null;
   const decide = (outcome: "fork" | "fallback", detail: { reason?: DroppedAnswerReason; checkpoint?: string }) => {
+    decided = true;
     recordWorkerEvent({
       kind: "dropped-answer",
       ts: Date.now(),
       worker: source.workerId,
-      thread: turn.threadId,
+      thread: threadId,
       session: source.sessionId,
       request: turn.requestId,
       outcome,
       ...detail,
-      bytes: evidence.bytes,
+      bytes,
     });
-    source.close("dropped-answer");
-    try {
-      retireStoredSession(source.sessionId);
-    } catch (error) {
-      console.error("Unable to retire the dropped answer's session:", (error as Error).message);
-    }
+    if (reserved) source.close("dropped-answer");
   };
   const fallback = (reason: DroppedAnswerReason, checkpoint?: string): "stop" => {
     decide("fallback", { reason, checkpoint });
     return "stop";
   };
-  const blocked = forkBlock(source, request, turn.threadId, after);
-  if (blocked) return fallback(blocked);
-  const previous = source.previousPark!;
-  // Implied by the current park's prefix (a hash collision aside); kept so any doubt replays in full.
-  const delta =
-    prefixHash(input, previous.seenCount) === previous.prefixHash
-      ? conversationDelta(input.slice(previous.seenCount), previous.lastTurn)
-      : undefined;
-  if (!delta) return fallback("prev-prefix");
-  if (!evidence.ok) return fallback(evidence.reason);
-  const point = forkPoint(evidence.checkpoints, previous.answerId, previous.rawAnswer, evidence.parents);
-  if ("reason" in point) return fallback(point.reason, point.checkpoint);
-  decide("fork", { checkpoint: point.checkpoint });
-  return { source, delta, checkpoint: point.checkpoint, bytes: evidence.bytes };
+  try {
+    const blocked = forkBlock(source, request, threadId, after, account);
+    if (blocked) return fallback(blocked);
+    // The reservation, all before the first await.
+    pendingDrops.set(threadId, source.sessionId);
+    reserved = true;
+    idleWorkers.delete(source);
+    try {
+      droppedAnswerTestHooks.beforeReserve?.();
+      // Every proxy copy shares the sessions database: this write is what stops another
+      // copy resuming the source's stored session during the read.
+      retireStoredSession(source.sessionId);
+    } catch (error) {
+      console.error("Unable to retire the dropped answer's session:", (error as Error).message);
+      return fallback("reservation-failed");
+    }
+    const evidence = await readTranscriptEvidence(source.sessionId, droppedAnswerMaxBytes(), droppedAnswerTestHooks.duringRead);
+    bytes = evidence.bytes;
+    const hook = droppedAnswerTestHooks.afterRead?.(source);
+    if (hook) await hook;
+    const moved = movedBlock(source, threadId);
+    if (moved) return fallback(moved);
+    const previous = source.previousPark!;
+    // Implied by the current park's prefix (a hash collision aside); kept so any doubt replays in full.
+    const delta =
+      prefixHash(input, previous.seenCount) === previous.prefixHash
+        ? conversationDelta(input.slice(previous.seenCount), previous.lastTurn)
+        : undefined;
+    if (!delta) return fallback("prev-prefix");
+    if (!evidence.ok) return fallback(evidence.reason);
+    // Two accepted calls in one run: which one the transcript's answer is cannot be told.
+    if (previous.answerIds.length > 1) return fallback("answer-ambiguous");
+    const point = forkPoint(evidence.checkpoints, previous.answerIds[0], previous.rawAnswer, evidence.parents);
+    if ("reason" in point) return fallback(point.reason, point.checkpoint);
+    decide("fork", { checkpoint: point.checkpoint });
+    return { source, delta, checkpoint: point.checkpoint, bytes: evidence.bytes };
+  } catch (error) {
+    console.error("Dropped-answer fork check failed:", (error as Error).message);
+    if (!decided) return fallback("fork-check-error");
+    return "stop";
+  } finally {
+    if (reserved) pendingDrops.delete(threadId);
+  }
 }
 
 /** A string input is shorthand for one user message; later turns send arrays. */
@@ -1223,6 +1345,7 @@ function findStoredSession(
     candidates.map((session) => session.seenCount),
   );
   for (const session of candidates) {
+    if (pendingSessions().has(session.sessionId)) continue;
     if (hashes.get(session.seenCount) !== session.prefixHash) continue;
     const delta = conversationDelta(input.slice(session.seenCount), {
       text: session.lastText,
@@ -1245,7 +1368,8 @@ type Continuation = {
 
 /**
  * Tries each form of the request in order; live workers win over stored sessions, and
- * both over a fork after a dropped answer (one chat, one account only).
+ * both over a fork after a dropped answer (one chat, one account only, and only with the
+ * switch on: off, a dropped answer replays in full exactly as before).
  */
 async function findContinuation(
   requests: Iterable<ResponsesRequest>,
@@ -1261,9 +1385,9 @@ async function findContinuation(
     if (stored) return { request, ...stored };
   }
   const threadId = turn.threadId;
-  if (!account || !threadId) return undefined;
+  if (!account || !threadId || !droppedAnswerForkOn()) return undefined;
   for (const request of forms) {
-    const dropped = await claimDroppedAnswer(request, { ...turn, threadId });
+    const dropped = await claimDroppedAnswer(request, { ...turn, threadId }, account);
     if (dropped === "stop") return undefined;
     if (dropped) return { request, delta: dropped.delta, resumeFrom: dropped.source.sessionId, fork: dropped };
   }
@@ -1439,16 +1563,22 @@ async function runClaudeRequest(
   const nudges = newNudgeState(text);
   // Every worker turn of the request, failovers included, adds to one tally.
   const tally = newTally();
+  // The request's one dropped-answer fork, across its account retries.
+  const drop: DropState = { phase: "none" };
   for (;;) {
-    const turn: TurnContext = { requestId, threadId, tally, text: nudges.text };
+    const turn: TurnContext = { requestId, threadId, tally, text: nudges.text, drop };
     let output: ProxyOutput;
     try {
       output = await runClaudeTurn(request, turn, checkpoints, nudges);
     } catch (error) {
-      turn.forkFailedLate?.();
       // Corrections can also fail authentication or hit quota; replay before any tool calls are returned.
-      if (failoverAccount(requestId, turn.account, errorCategory(error)))
-        continue;
+      const next = failoverAccount(requestId, turn.account, errorCategory(error));
+      if (drop.phase === "forked") {
+        // The fork's turn failed after its run (a correction): one line, then the one full
+        // replay, on the next account or (healthy) this one, never a second search.
+        abandonFork(turn, next ? "fork-failed-failover" : "fork-failed-error", next ? "account" : "correction");
+        if (next || !(turn.account && isUnavailable(turn.account))) continue;
+      } else if (next) continue;
       recordFailure({ event: "request_failed", requestId, account: turn.account?.name,
         category: errorCategory(error) });
       throw error;
@@ -1485,12 +1615,16 @@ async function runClaudeTurn(
   const account = pinned && !isUnavailable(pinned) ? pinned : availableAccount();
 
   const normalized = normalizeContext(original);
+  const drop = turn.drop ?? (turn.drop = { phase: "none" });
   // Existing sessions must keep the exact prefix they were originally sent.
-  const found = await findContinuation(
-    new Set([normalized, original]),
-    turn.threadId ? account : undefined,
-    turn,
-  );
+  // After an abandoned fork, the request's one full replay: no continuation at all.
+  const found = drop.phase === "abandoned"
+    ? undefined
+    : await findContinuation(
+        new Set([normalized, original]),
+        turn.threadId ? account : undefined,
+        turn,
+      );
   const request = found?.request ?? normalized;
   let delta = found?.delta;
   let resumeFrom = found?.resumeFrom;
@@ -1518,26 +1652,15 @@ async function runClaudeTurn(
           droppedCallIds: fork.source.lastTurn.callIds,
         })
       : new ClaudeWorker(request, account, resumeFrom, resumeAt));
+  if (fork && forkAt && turn.threadId) {
+    drop.phase = "forked";
+    drop.fork = { worker: worker.workerId, thread: turn.threadId, session: fork.source.sessionId, checkpoint: forkAt, bytes: fork.bytes };
+  }
   /** The fork still serves this turn: no full replay has replaced it. */
-  const forking = () => fork !== undefined && resumeFrom !== undefined;
-  /** The fork is abandoned: one fork-failed line with the source's bytes, so forks are not
-   * overcounted. Every caller then stops forking, so a second line cannot follow. */
-  const forkFailed = (reason: DroppedAnswerReason) => {
-    if (!fork || !forking() || !turn.threadId) return;
-    recordWorkerEvent({
-      kind: "dropped-answer",
-      ts: Date.now(),
-      worker: worker.workerId,
-      thread: turn.threadId,
-      session: fork.source.sessionId,
-      request: turn.requestId,
-      outcome: "fallback",
-      reason,
-      checkpoint: forkAt,
-      bytes: fork.bytes,
-    });
-  };
-  turn.forkFailedLate = () => forkFailed("fork-failed-late");
+  const forking = () => drop.phase === "forked";
+  /** The fork's run failed: one fork-failed line with the source's bytes (abandonFork), so
+   * forks are not overcounted. The phase is then final, so a second line cannot follow. */
+  const forkFailed = (reason: DroppedAnswerReason) => abandonFork(turn, reason, "run");
   // Estimated tokens of the last full-history prompt, to rescale after a rejection.
   let replaySent = 0;
   /** The whole conversation for a fresh worker, shortened to fit Claude's window. */
@@ -1607,7 +1730,11 @@ async function runClaudeTurn(
           worker = await replayWorker(next);
           continue;
         }
-        if (isUnavailable(worker.account) || !delta) throw error;
+        if (isUnavailable(worker.account) || !delta) {
+          // No account left: the fork's own run failed, so its line names the run stage.
+          forkFailed("fork-failed-error");
+          throw error;
+        }
         // Missing or unusable transcripts get one full-history fallback.
         forkFailed("fork-failed-error");
         await prepared.cleanup();
