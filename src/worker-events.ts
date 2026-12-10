@@ -81,7 +81,45 @@ export type WorkerFailover = {
   to: string;
 };
 
-export type WorkerEvent = WorkerLaunch | WorkerClose | WorkerFailover;
+/** Why a dropped-answer request was replayed in full instead of forked (dropped-answer.ts). */
+export type DroppedAnswerReason =
+  | "not-steer-only" // the new items hold more than steer messages (an echo, a tool output)
+  | "fork-session-worker" // the worker was itself launched with --fork-session: unchanged in v1
+  | "first-turn" // the dropped answer was the worker's first: no answer before it
+  | "account" // the chat's account now differs from the worker's
+  | "model"
+  | "effort"
+  | "key" // instructions, agent identity or tool registry differ
+  | "prev-prefix" // the history no longer extends the answer before the dropped one
+  | "transcript-unreadable"
+  | "no-raw-answer" // the answer before was never recorded as the model wrote it
+  | "checkpoint-none"
+  | "checkpoint-not-in-turn" // no checkpoint was written during the answer before's request
+  | "checkpoint-not-earlier" // that checkpoint is the latest one (the dropped answer wrote none)
+  | "checkpoint-text" // no earlier checkpoint holds the answer before's text
+  | "checkpoint-ambiguous"; // more than one earlier checkpoint holds it
+
+/**
+ * A request extended a parked worker's history without its last answer: Codex dropped
+ * the answer because a steer arrived while the request ran (q proxy-steer-fork-resume).
+ * One line per worker it matched: the fork, or each fallback to a full replay and why.
+ */
+export type WorkerDroppedAnswer = {
+  kind: "dropped-answer";
+  ts: number;
+  worker: string;
+  thread?: string;
+  session: string;
+  request: string;
+  outcome: "fork" | "fallback";
+  reason?: DroppedAnswerReason;
+  /** The checkpoint forked at, or the one considered when a later check failed. */
+  checkpoint?: string;
+  /** Transcript bytes when the dropped request started: the fork point lies before. */
+  bytes?: number;
+};
+
+export type WorkerEvent = WorkerLaunch | WorkerClose | WorkerFailover | WorkerDroppedAnswer;
 
 const numberEnv = (name: string, fallback: number) => {
   const value = Number(process.env[name]);

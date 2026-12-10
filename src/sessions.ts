@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -518,6 +518,75 @@ export function deleteTranscript(sessionId: string): void {
     rmSync(join(projects, project, `${sessionId}.jsonl`), { force: true });
     rmSync(join(projects, project, sessionId), { recursive: true, force: true });
   }
+}
+
+/** A completed StructuredOutput answer: its checkpoint, its text, and the byte offset
+ * just past the checkpoint's line in the transcript. */
+export type TranscriptCheckpoint = { uuid: string; text: string; end: number };
+
+/** Claude Code's transcript file of a session, if it has written one. */
+export function transcriptPath(sessionId: string): string | undefined {
+  if (!UUID.test(sessionId)) return undefined;
+  try {
+    const projects = claudeProjectsDir();
+    if (!existsSync(projects)) return undefined;
+    for (const project of readdirSync(projects)) {
+      const path = join(projects, project, `${sessionId}.jsonl`);
+      if (existsSync(path)) return path;
+    }
+  } catch {}
+  return undefined;
+}
+
+/** The transcript's size now: 0 when it is missing or unreadable. */
+export function transcriptBytes(path: string | undefined): number {
+  if (!path) return 0;
+  try {
+    return statSync(path).size;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Every completed StructuredOutput in the transcript, oldest first, counted the way
+ * resumeCheckpoint counts them. Undefined when the file is missing or unreadable.
+ */
+export function transcriptCheckpoints(sessionId: string): TranscriptCheckpoint[] | undefined {
+  const path = transcriptPath(sessionId);
+  if (!path) return undefined;
+  let data: Buffer;
+  try {
+    data = readFileSync(path);
+  } catch {
+    return undefined;
+  }
+  const outputs = new Map<string, string>();
+  const found: TranscriptCheckpoint[] = [];
+  let offset = 0;
+  while (offset < data.length) {
+    const newline = data.indexOf(10, offset);
+    const end = newline === -1 ? data.length : newline + 1;
+    const line = data.subarray(offset, newline === -1 ? data.length : newline).toString("utf8");
+    offset = end;
+    try {
+      const entry = JSON.parse(line);
+      const content = entry?.message?.content;
+      if (!Array.isArray(content)) continue;
+      if (entry.type === "assistant" && !entry.isApiErrorMessage) {
+        for (const block of content)
+          if (block?.type === "tool_use" && block.name === "StructuredOutput")
+            outputs.set(block.id, typeof block.input?.text === "string" ? block.input.text : "");
+      } else if (entry.type === "user" && typeof entry.uuid === "string" && UUID.test(entry.uuid)) {
+        const answer = content.find(
+          (block: { type?: string; is_error?: boolean; tool_use_id?: string }) =>
+            block?.type === "tool_result" && !block.is_error && outputs.has(block.tool_use_id ?? ""),
+        );
+        if (answer) found.push({ uuid: entry.uuid, text: outputs.get(answer.tool_use_id)!, end });
+      }
+    } catch {}
+  }
+  return found;
 }
 
 /**

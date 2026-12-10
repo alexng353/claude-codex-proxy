@@ -51,8 +51,12 @@ import {
   resumeCheckpoint,
   saveSession,
   stateDir,
+  transcriptBytes,
+  transcriptCheckpoints,
+  transcriptPath,
   type SessionKey,
 } from "./sessions";
+import { forkPoint } from "./dropped-answer";
 import { markThreadInFlight } from "./in-flight";
 import { codexSpawnCorrection, noteAgentCodexStarts } from "./codex-cap";
 import {
@@ -69,7 +73,7 @@ import {
 } from "./native-tools";
 import { recordForkSource, retireForkSourcesOf } from "./prediction-fork";
 import { keepwarmHolds, noteKeepwarmPark, noteKeepwarmTurnStart } from "./keepwarm";
-import { recordWorkerEvent, type CloseReason } from "./worker-events";
+import { recordWorkerEvent, type CloseReason, type DroppedAnswerReason } from "./worker-events";
 import {
   conversationRequest,
   deltaRequest,
@@ -329,6 +333,21 @@ type PendingTurn = {
 type LastTurn = { text: string; callIds: Set<string> };
 
 /**
+ * A worker's park before its current one, kept so that a request which drops the
+ * current park's answer can fork at this one (dropped-answer.ts).
+ */
+type PreviousPark = {
+  seenCount: number;
+  prefixHash: string;
+  lastTurn: LastTurn;
+  /** That answer as the model wrote it: the text its transcript checkpoint holds. */
+  rawAnswer: string | undefined;
+  /** Transcript bytes when that answer's request started, and when the next one did. */
+  startBytes: number;
+  endBytes: number;
+};
+
+/**
  * Idle workers, least recently used first. Claude Code caches a conversation
  * only at the end of its own message history, so a new process that receives
  * the conversation re-flattened into one message misses the cache entirely.
@@ -373,7 +392,7 @@ class ClaudeWorker {
   nativeToolUses: NativeToolUse[] = [];
   private readonly subprocess: Bun.Subprocess<"pipe", "pipe", "pipe">;
   private pending?: PendingTurn;
-  private readonly workerId = crypto.randomUUID();
+  readonly workerId = crypto.randomUUID();
   private workerTurn = 0;
   private turn: TurnContext = { requestId: "" };
   private attempt = 1;
@@ -397,6 +416,13 @@ class ClaudeWorker {
    * what the transcript holds, so a prediction fork can find its entry. Unset when
    * the answer came without one (then the transcript has no entry for it). */
   private rawAnswer: string | undefined;
+  /** Transcript bytes when this worker's current or latest request started. */
+  private requestStartBytes = 0;
+  /** requestStartBytes of the request that made the current park. */
+  private parkStartBytes = 0;
+  /** The park before the current one; set when a request claims this worker. */
+  previousPark: PreviousPark | undefined;
+  private transcript: string | undefined;
   /** Server-owned rulings (runIsolatedClaude): no session, no telemetry. */
   private readonly ephemeral: boolean;
   private readonly startedAt = Date.now();
@@ -548,9 +574,35 @@ class ClaudeWorker {
     });
   }
 
+  /** Started with --resume --fork-session (a stored session or a dropped-answer fork). */
+  get forked(): boolean {
+    return this.resumedFrom !== undefined;
+  }
+
+  /** The chat of this worker's latest turn. */
+  get threadId(): string | undefined {
+    return this.turn.threadId;
+  }
+
+  /** A request claimed this parked worker: keep the park it extends (dropped-answer.ts). */
+  beginRequest(): void {
+    this.transcript ??= transcriptPath(this.sessionId);
+    const bytes = transcriptBytes(this.transcript);
+    this.previousPark = {
+      seenCount: this.seenCount,
+      prefixHash: this.prefixHash,
+      lastTurn: this.lastTurn,
+      rawAnswer: this.rawAnswer,
+      startBytes: this.parkStartBytes,
+      endBytes: bytes,
+    };
+    this.requestStartBytes = bytes;
+  }
+
   /** Park the worker until the conversation's next request, or evict it. */
   park(input: ResponseInputItem[], lastTurn: LastTurn): void {
     if (this.closed) return;
+    this.parkStartBytes = this.requestStartBytes;
     this.busy = false;
     this.parkedAt = Date.now();
     this.seenCount = input.length;
@@ -962,7 +1014,81 @@ function claimWorker(
     if (!delta) continue;
     // Claim it so a concurrent fork of the same history gets its own worker.
     idleWorkers.delete(worker);
+    worker.beginRequest();
     return { worker, delta };
+  }
+  return undefined;
+}
+
+/** The items after a worker's park are only messages: no echo of its answer, no tool output. */
+const steerOnly = (items: ResponseInputItem[]): boolean =>
+  items.every(
+    (item) =>
+      (item.type === undefined || item.type === "message") &&
+      (item.role === "user" || item.role === "developer" || item.role === "system"),
+  );
+
+/**
+ * A parked worker whose history this request extends without its last answer: Codex
+ * dropped that answer because a steer arrived while the request ran. The fork resumes
+ * the worker's session at the answer before (dropped-answer.ts) and sends what came
+ * after it; every other case is logged and left to the full replay.
+ */
+function claimDroppedAnswer(
+  request: ResponsesRequest,
+  account: Account,
+  turn: TurnContext,
+): { worker: ClaudeWorker; delta: ResponseInputItem[]; checkpoint: string } | undefined {
+  const input = inputItems(request);
+  const effort = resolveEffort(request);
+  for (const worker of [...idleWorkers].reverse()) {
+    if (worker.isClosed() || worker.threadId !== turn.threadId) continue;
+    if (input.length <= worker.seenCount || prefixHash(input, worker.seenCount) !== worker.prefixHash) continue;
+    const after = input.slice(worker.seenCount);
+    // A history that does echo the answer is a normal continuation, not a dropped one.
+    if (conversationDelta(after, worker.lastTurn)) continue;
+    const note = (outcome: "fork" | "fallback", detail: { reason?: DroppedAnswerReason; checkpoint?: string }) =>
+      recordWorkerEvent({
+        kind: "dropped-answer",
+        ts: Date.now(),
+        worker: worker.workerId,
+        thread: turn.threadId,
+        session: worker.sessionId,
+        request: turn.requestId,
+        outcome,
+        ...detail,
+        bytes: worker.previousPark?.endBytes,
+      });
+    const fallback = (reason: DroppedAnswerReason, checkpoint?: string) => {
+      note("fallback", { reason, checkpoint });
+      return undefined;
+    };
+    const previous = worker.previousPark;
+    let reason: DroppedAnswerReason | undefined;
+    if (!steerOnly(after)) reason = "not-steer-only";
+    else if (worker.forked) reason = "fork-session-worker";
+    else if (!previous) reason = "first-turn";
+    else if (worker.account.name !== account.name) reason = "account";
+    else if (worker.model !== request.model) reason = "model";
+    else if (worker.effort !== effort) reason = "effort";
+    else if (
+      worker.instructions !== request.instructions ||
+      worker.agentIdentity !== request.agentIdentity ||
+      worker.toolSignature !== toolSignature(request)
+    )
+      reason = "key";
+    if (reason) return fallback(reason);
+    const delta =
+      prefixHash(input, previous!.seenCount) === previous!.prefixHash
+        ? conversationDelta(input.slice(previous!.seenCount), previous!.lastTurn)
+        : undefined;
+    if (!delta) return fallback("prev-prefix");
+    const checkpoints = transcriptCheckpoints(worker.sessionId);
+    if (!checkpoints) return fallback("transcript-unreadable");
+    const point = forkPoint(checkpoints, previous!.rawAnswer, previous!.startBytes, previous!.endBytes);
+    if ("reason" in point) return fallback(point.reason, point.checkpoint);
+    note("fork", { checkpoint: point.checkpoint });
+    return { worker, delta, checkpoint: point.checkpoint };
   }
   return undefined;
 }
@@ -1024,19 +1150,32 @@ type Continuation = {
   delta: ResponseInputItem[];
   resumeFrom: string;
   worker?: ClaudeWorker;
+  /** A dropped-answer fork's checkpoint: resume there, never at the latest one. */
+  resumeAt?: string;
 };
 
-/** Tries each form of the request in order; live workers win over stored sessions. */
+/**
+ * Tries each form of the request in order; live workers win over stored sessions, and
+ * both over a fork after a dropped answer (one chat, one account only).
+ */
 function findContinuation(
   requests: Iterable<ResponsesRequest>,
   account?: Account,
+  turn?: TurnContext,
 ): Continuation | undefined {
-  for (const request of requests) {
+  const forms = [...requests];
+  for (const request of forms) {
     const live = claimWorker(request, account);
     if (live)
       return { request, ...live, resumeFrom: live.worker.sessionId };
     const stored = findStoredSession(request);
     if (stored) return { request, ...stored };
+  }
+  if (!account || !turn?.threadId) return undefined;
+  for (const request of forms) {
+    const dropped = claimDroppedAnswer(request, account, turn);
+    if (dropped)
+      return { request, delta: dropped.delta, resumeFrom: dropped.worker.sessionId, resumeAt: dropped.checkpoint };
   }
   return undefined;
 }
@@ -1259,11 +1398,16 @@ async function runClaudeTurn(
   const found = findContinuation(
     new Set([normalized, original]),
     turn.threadId ? account : undefined,
+    turn,
   );
   const request = found?.request ?? normalized;
   let delta = found?.delta;
   let resumeFrom = found?.resumeFrom;
+  // A dropped-answer fork never moves to another account: a failover replays in full.
+  const droppedFork = found?.resumeAt !== undefined;
   const replaying = resumeFrom !== undefined && checkpoints.has(resumeFrom);
+  // Its checkpoint is the answer before the dropped one, never the latest checkpoint.
+  if (droppedFork && resumeFrom) checkpoints.set(resumeFrom, found.resumeAt);
   // Capture before this turn can append a rejected answer to the transcript.
   if (resumeFrom && !checkpoints.has(resumeFrom))
     checkpoints.set(resumeFrom, resumeCheckpoint(resumeFrom));
@@ -1295,7 +1439,7 @@ async function runClaudeTurn(
   let shrunk = false;
   const replayWorker = async (next: Account): Promise<ClaudeWorker> => {
     // Without a checkpoint, resuming could include the rejected answer.
-    if (resumeFrom && !resumeAt) {
+    if (resumeFrom && (!resumeAt || droppedFork)) {
       await prepared.cleanup();
       prepared = await replayPrompt();
       delta = undefined;
