@@ -28,7 +28,7 @@ const codex = (used: number, patch: Partial<UsageAccount> = {}): UsageAccount =>
   provider: "codex",
   key: "91a4",
   name: "Main · pro",
-  windows: [{ label: "week", used_percent: used, resets_at_ms: NOW + 15 * H + 12 * M }],
+  windows: [{ label: "week", used_percent: used, resets_at_ms: NOW + 63 * H + 12 * M }],
   observed_at_ms: NOW - M,
   ...patch,
 });
@@ -65,7 +65,7 @@ test("the refusal names the %, the cap, the reset and the Claude accounts with h
     reason: "over_cap",
     percent: 88,
     text:
-      "spawn_agent refused for model gpt-6.1-sol: Codex weekly is 88% (cap 80%), resets in 15h12m; " +
+      "spawn_agent refused for model gpt-6.1-sol: Codex weekly is 88% (cap 80%), resets in 2d15h; " +
       "name a claude-* model (claude-work 32%, claude-default 49% used) or omit model.",
   });
   expect(spawnRefusal("gpt-6.1-sol", dec1(80), NOW)?.reason).toBe("over_cap");
@@ -103,6 +103,59 @@ test("stale or unreadable Codex usage counts as over the cap (fail closed), with
     expect(refusal?.text).toContain(`spawn_agent refused for model gpt-6.1-sol: ${text}`);
     expect(refusal?.text).toContain("which counts as over the 80% cap;");
     expect(refusal?.text).toEndWith("or omit model.");
+  }
+});
+
+/**
+ * The cap's rise over the last 24 h before the weekly reset (Alex, Dec 9). Today's daemon
+ * decides on the same formula: keep this table the same as CAP_TABLE in its
+ * crates/today-daemon/src/model_policy.rs. [ms to the reset (null: not reported), % used,
+ * the cap a refusal names (null: the start is allowed)].
+ */
+const CAP_TABLE: Array<[number | null, number, string | null]> = [
+  [48 * H, 79.9, null],
+  [48 * H, 80, "80"],
+  [24 * H, 79.9, null],
+  [24 * H, 80, "80"],
+  [12 * H, 87.4, null],
+  [12 * H, 87.5, "87.5"],
+  [4 * H, 92.4, null],
+  [4 * H, 92.5, "92.5"],
+  [4 * H, 92.6, "92.5"],
+  [1 * H, 94.37, null],
+  [1 * H, 94.375, "94.4"],
+  [1 * M, 94.9, null],
+  [1 * M, 95, "95"],
+  [null, 79.9, null],
+  [null, 80, "80"],
+];
+const weekAt = (used: number, left: number | null): Partial<UsageAccount> => ({
+  windows: [{ label: "week", used_percent: used, resets_at_ms: left === null ? null : NOW + left }],
+});
+
+for (const [left, used, cap] of CAP_TABLE) {
+  const when = left === null ? "no reset reported" : left < H ? `${left / M} min left` : `${left / H} h left`;
+  test(`${when}: ${used}% is ${cap === null ? "allowed" : `refused at the ${cap}% cap`}`, () => {
+    const refusal = spawnRefusal("gpt-6.1-sol", dec1(used, weekAt(used, left)), NOW);
+    if (cap === null) expect(refusal).toBeUndefined();
+    else {
+      expect(refusal?.reason).toBe("over_cap");
+      expect(refusal?.text).toContain(`(cap ${cap}%), reset`);
+    }
+  });
+}
+
+test("a reset that is now or past, or a stale report near the reset, never gets the raised cap", () => {
+  const cases: Partial<UsageAccount>[] = [
+    weekAt(10, 0),
+    weekAt(10, -H),
+    { ...weekAt(10, H), observed_at_ms: NOW - 31 * M },
+    { ...weekAt(10, H), observed_at_ms: NOW + 1 },
+  ];
+  for (const patch of cases) {
+    const refusal = spawnRefusal("gpt-6.1-sol", dec1(10, patch), NOW);
+    expect(refusal?.reason).toBe("stale");
+    expect(refusal?.text).toContain("which counts as over the 80% cap;");
   }
 });
 
@@ -145,22 +198,31 @@ test("each refusal logs one structured line; the heartbeat reports %, starts and
     reason: "over_cap",
     codexWeeklyPercent: 88,
     capPercent: 80,
-    resetsAt: new Date(NOW + 15 * H + 12 * M).toISOString(),
+    resetsAt: new Date(NOW + 63 * H + 12 * M).toISOString(),
   });
 
   // A start is a gpt/codex spawn that went out; a claude or no-model spawn is not one.
   noteAgentCodexStarts(TOOLS, [call("gpt-5"), call("claude-opus-5-5"), call(), { name: "exec_command", arguments: '{"model":"gpt-5"}' }]);
   logs = [];
   const beat = await codexCapHeartbeat();
-  expect(beat).toEqual({ codexWeeklyPercent: 88, codexUsage: "ok", agentCodexStarts: 1, refusals: 1, sinceMs: 0 });
+  expect(beat).toEqual({ codexWeeklyPercent: 88, capPercent: 80, codexUsage: "ok", agentCodexStarts: 1, refusals: 1, sinceMs: 0 });
   expect(logs).toEqual([JSON.stringify({ codexCapHeartbeat: beat })]);
   const next = await codexCapHeartbeat();
   expect(next).toMatchObject({ agentCodexStarts: 0, refusals: 0 });
+});
+
+test("the refusal line and the heartbeat log the cap in force", async () => {
+  __test.setReader(async () => dec1(93, weekAt(93, 4 * H)).accounts!);
+  __test.setClock(() => NOW);
+  await codexSpawnCorrection(TOOLS, [call("gpt-6.1-sol")]);
+  const refused = logs.filter((line) => line.includes("codexSpawnRefused"));
+  expect(JSON.parse(refused[0]).codexSpawnRefused).toMatchObject({ codexWeeklyPercent: 93, capPercent: 92.5 });
+  expect(await codexCapHeartbeat()).toMatchObject({ codexWeeklyPercent: 93, capPercent: 92.5 });
 });
 
 test("the heartbeat says why when Codex usage is not usable", async () => {
   __test.setReader(async () => {
     throw new Error("socket refused");
   });
-  expect(await codexCapHeartbeat()).toMatchObject({ codexWeeklyPercent: null, codexUsage: "unreadable: socket refused" });
+  expect(await codexCapHeartbeat()).toMatchObject({ codexWeeklyPercent: null, capPercent: 80, codexUsage: "unreadable: socket refused" });
 });
