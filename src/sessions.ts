@@ -520,9 +520,9 @@ export function deleteTranscript(sessionId: string): void {
   }
 }
 
-/** A completed StructuredOutput answer: its checkpoint, its text, and the byte offset
- * just past the checkpoint's line in the transcript. */
-export type TranscriptCheckpoint = { uuid: string; text: string; end: number };
+/** A completed StructuredOutput answer: its checkpoint (the uuid of the entry holding
+ * the call's successful tool_result), the call's tool_use id, and the answer's text. */
+export type TranscriptCheckpoint = { uuid: string; toolUseId: string; text: string };
 
 /** Claude Code's transcript file of a session, if it has written one. */
 export function transcriptPath(sessionId: string): string | undefined {
@@ -549,40 +549,36 @@ export function transcriptBytes(path: string | undefined): number {
 }
 
 /**
- * Every completed StructuredOutput in the transcript, oldest first, counted the way
- * resumeCheckpoint counts them. Undefined when the file is missing or unreadable.
+ * Every completed StructuredOutput in the transcript, oldest first: one entry per
+ * successful tool_result of a StructuredOutput call. Undefined when the file is missing
+ * or unreadable.
  */
 export function transcriptCheckpoints(sessionId: string): TranscriptCheckpoint[] | undefined {
   const path = transcriptPath(sessionId);
   if (!path) return undefined;
-  let data: Buffer;
+  let data: string;
   try {
-    data = readFileSync(path);
+    data = readFileSync(path, "utf8");
   } catch {
     return undefined;
   }
   const outputs = new Map<string, string>();
   const found: TranscriptCheckpoint[] = [];
-  let offset = 0;
-  while (offset < data.length) {
-    const newline = data.indexOf(10, offset);
-    const end = newline === -1 ? data.length : newline + 1;
-    const line = data.subarray(offset, newline === -1 ? data.length : newline).toString("utf8");
-    offset = end;
+  for (const line of data.split("\n")) {
+    // Most lines are neither; skip them before parsing a long transcript.
+    if (!line.includes("StructuredOutput") && !line.includes("tool_result")) continue;
     try {
       const entry = JSON.parse(line);
       const content = entry?.message?.content;
       if (!Array.isArray(content)) continue;
       if (entry.type === "assistant" && !entry.isApiErrorMessage) {
         for (const block of content)
-          if (block?.type === "tool_use" && block.name === "StructuredOutput")
+          if (block?.type === "tool_use" && block.name === "StructuredOutput" && typeof block.id === "string")
             outputs.set(block.id, typeof block.input?.text === "string" ? block.input.text : "");
       } else if (entry.type === "user" && typeof entry.uuid === "string" && UUID.test(entry.uuid)) {
-        const answer = content.find(
-          (block: { type?: string; is_error?: boolean; tool_use_id?: string }) =>
-            block?.type === "tool_result" && !block.is_error && outputs.has(block.tool_use_id ?? ""),
-        );
-        if (answer) found.push({ uuid: entry.uuid, text: outputs.get(answer.tool_use_id)!, end });
+        for (const block of content)
+          if (block?.type === "tool_result" && !block.is_error && outputs.has(block.tool_use_id))
+            found.push({ uuid: entry.uuid, toolUseId: block.tool_use_id, text: outputs.get(block.tool_use_id)! });
       }
     } catch {}
   }

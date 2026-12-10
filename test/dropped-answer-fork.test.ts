@@ -1,31 +1,36 @@
-// q proxy-steer-fork-resume. A Codex steer that lands while a request runs makes
-// Codex drop the answer the proxy returned and ask again with the steer appended.
-// The worker already parked that answer, so before this change nothing matched and
-// the proxy replayed the whole chat into a fresh worker (a full cache rewrite).
-// Now it forks the worker's session at the checkpoint of the answer before the
-// dropped one and sends only the new items; any doubt still falls back to a replay.
+// q proxy-steer-fork-resume: a steer that Codex lands while a request runs drops the
+// answer the proxy returned. The proxy forks the parked worker's session at the kept
+// answer's checkpoint (found by its accepted StructuredOutput id) and sends only what
+// came after; anything doubtful replays in full and logs why.
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { closeIdleWorkers, runClaude } from "../src/claude";
 import { resetAccountState } from "../src/accounts";
 import { pinThreadAccount } from "../src/sessions";
-import { forkPoint } from "../src/dropped-answer";
 import { flushWorkerEvents } from "../src/worker-events";
 import type { ResponseInputItem } from "../src/types";
 
 import { afterEach, beforeEach, expect, test } from "bun:test";
 
-/** What the fake CLI answers next: one entry per answer, in order. */
+/** What the fake CLI answers next, one entry per answer (corrections included). */
 type Step = {
   text: string;
   tool_calls?: Array<{ name: string; arguments: string }>;
-  /** Write no checkpoint for this answer (a transcript that missed it). */
+  /** The transcript writes no checkpoint for this answer. */
   noCheckpoint?: boolean;
+  /** The checkpoint line reaches the transcript only when the next input arrives. */
+  lateCheckpoint?: boolean;
+  /** The transcript holds this answer's checkpoint twice. */
+  dupCheckpoint?: boolean;
+  /** The stream shows no StructuredOutput call or result for this answer. */
+  noStreamId?: boolean;
+  /** Claude Code first rejects a StructuredOutput call (an error tool_result), then accepts. */
+  cliRetry?: boolean;
   /** The text the transcript records, when it differs from the answer. */
   transcriptText?: string;
-  /** Fail this answer with an expired token (forces an account failover). */
+  /** Fail with an expired token on the first account (forces a failover). */
   expire?: boolean;
 };
 
@@ -50,6 +55,8 @@ beforeEach(async () => {
   await mkdir(join(state, "accounts", "spare"), { recursive: true });
   await writeFile(join(state, "accounts", "spare", ".credentials.json"), "{}");
   const fake = join(root, "fake.mjs");
+  // Stream and transcript carry the same tool_use ids, as Claude Code 2.1.340 does
+  // (probe ~/.cache/agent-tmp/psfr/tools/probe.sh, Dec 9).
   await writeFile(fake, `#!${process.execPath}
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -58,29 +65,54 @@ const root = ${JSON.stringify(root)};
 const argv = process.argv.slice(2);
 const id = argv[argv.indexOf("--session-id") + 1];
 const spare = (process.env.CLAUDE_CONFIG_DIR ?? "").endsWith("/spare");
-// Transcripts live in the base dir, as the shared projects link makes them in production.
 const file = join(root, "base", "projects", "probe", id + ".jsonl");
+const entry = (value) => appendFileSync(file, JSON.stringify({ uuid: crypto.randomUUID(), ...value }) + "\\n");
+const say = (value) => console.log(JSON.stringify(value));
 appendFileSync(join(root, "launches.jsonl"), JSON.stringify({ spare, session: id, argv }) + "\\n");
+let late = [];
 for await (const line of createInterface({ input: process.stdin })) {
+  for (const write of late) write();
+  late = [];
   const steps = JSON.parse(readFileSync(join(root, "script.json"), "utf8"));
   const cursor = Number(readFileSync(join(root, "cursor"), "utf8"));
   writeFileSync(join(root, "cursor"), String(cursor + 1));
   const step = steps[cursor] ?? { text: "extra" };
   appendFileSync(join(root, "inputs.jsonl"), JSON.stringify({ spare, session: id, line }) + "\\n");
   if (step.expire && !spare) {
-    console.log(JSON.stringify({ type: "result", is_error: true, api_error_status: 401, result: "OAuth access token has expired" }));
+    say({ type: "result", is_error: true, api_error_status: 401, result: "OAuth access token has expired" });
     continue;
   }
+  entry({ type: "user", message: { content: [{ type: "text", text: line }] } });
   const output = { text: step.text, tool_calls: step.tool_calls ?? [] };
-  const use = "use" + crypto.randomUUID();
-  appendFileSync(file, JSON.stringify({ type: "user", uuid: crypto.randomUUID(), message: { content: [{ type: "text", text: line }] } }) + "\\n");
-  appendFileSync(file, JSON.stringify({ type: "assistant", uuid: crypto.randomUUID(), message: { content: [{ type: "tool_use", name: "StructuredOutput", id: use, input: { ...output, text: step.transcriptText ?? step.text } }] } }) + "\\n");
-  if (!step.noCheckpoint) {
-    const uuid = crypto.randomUUID();
-    appendFileSync(file, JSON.stringify({ type: "user", uuid, message: { content: [{ type: "tool_result", tool_use_id: use }] } }) + "\\n");
-    appendFileSync(join(root, "checkpoints.jsonl"), JSON.stringify({ session: id, uuid, text: step.text }) + "\\n");
+  if (step.cliRetry) {
+    const bad = "toolu_bad_" + cursor;
+    const use = { type: "tool_use", name: "StructuredOutput", id: bad, input: { text: step.text } };
+    const result = { type: "tool_result", tool_use_id: bad, is_error: true, content: "schema" };
+    entry({ type: "assistant", message: { content: [use] } });
+    entry({ type: "user", message: { content: [result] } });
+    say({ type: "assistant", message: { id: "m" + cursor + "b", content: [use] } });
+    say({ type: "user", message: { content: [result] } });
   }
-  console.log(JSON.stringify({ type: "result", is_error: false, structured_output: output }));
+  const useId = "toolu_" + crypto.randomUUID().replaceAll("-", "");
+  const use = { type: "tool_use", name: "StructuredOutput", id: useId, input: { ...output, text: step.transcriptText ?? step.text } };
+  const result = { type: "tool_result", tool_use_id: useId, content: "ok" };
+  entry({ type: "assistant", message: { content: [use] } });
+  if (!step.noCheckpoint) {
+    const write = () => {
+      for (let copy = 0; copy < (step.dupCheckpoint ? 2 : 1); copy++) {
+        const uuid = crypto.randomUUID();
+        appendFileSync(file, JSON.stringify({ type: "user", uuid, message: { content: [result] } }) + "\\n");
+        appendFileSync(join(root, "checkpoints.jsonl"), JSON.stringify({ session: id, uuid, step: cursor, id: useId }) + "\\n");
+      }
+    };
+    if (step.lateCheckpoint) late.push(write);
+    else write();
+  }
+  if (!step.noStreamId) {
+    say({ type: "assistant", message: { id: "m" + cursor, content: [use] } });
+    say({ type: "user", message: { content: [result] } });
+  }
+  say({ type: "result", is_error: false, structured_output: output });
 }
 `);
   await chmod(fake, 0o755);
@@ -92,6 +124,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 
 afterEach(async () => {
   closeIdleWorkers();
+  await flushWorkerEvents();
   resetAccountState();
   for (const [k, v] of Object.entries(saved)) {
     if (v === undefined) delete process.env[k];
@@ -101,157 +134,163 @@ afterEach(async () => {
 });
 
 const tools = [{ type: "function", name: "valid", parameters: { type: "object", properties: {} } }];
+const valid = [{ name: "valid", arguments: "{}" }];
 const user = (content: string): ResponseInputItem => ({ role: "user", content }) as ResponseInputItem;
 const assistant = (content: string): ResponseInputItem => ({ role: "assistant", content }) as ResponseInputItem;
+type Answer = { text: string; toolCalls: Array<{ name: string; arguments: string; callId: string }> };
 
-/** Two answered turns on one worker; the third answer is the one Codex drops. */
-async function twoTurnsThenDropped(dropped: Step, opts: { first?: Step; second?: Step } = {}) {
+/** How Codex records an answer: its text, its calls, and (for calls) their outputs. */
+function echo(answer: Answer, next: string): ResponseInputItem[] {
+  if (answer.toolCalls.length === 0) return [assistant(answer.text), user(next)];
+  return [
+    ...(answer.text ? [assistant(answer.text)] : []),
+    ...answer.toolCalls.map((c) => ({ type: "function_call", call_id: c.callId, name: c.name, arguments: c.arguments }) as ResponseInputItem),
+    ...answer.toolCalls.map((c) => ({ type: "function_call_output", call_id: c.callId, output: "ok " + next }) as ResponseInputItem),
+  ];
+}
+
+/** Runs `requests` requests on one chat; the last answer is the one Codex drops. */
+async function chat(steps: Step[], requests = 3) {
   const key = crypto.randomUUID();
-  const first = opts.first ?? { text: "one" };
-  const second = opts.second ?? { text: "two" };
-  await script([first, second, dropped, { text: "after steer" }]);
+  await script(steps);
   const send = (input: ResponseInputItem[], extra: Record<string, unknown> = {}) =>
-    runClaude({ model: "sonnet", input, prompt_cache_key: key, tools, ...extra } as never);
-  const history = [user("first")];
-  const a1 = await send(history);
-  history.push(assistant(a1.text), user("second"));
-  const a2 = await send(history);
-  history.push(assistant(a2.text), user("third"));
-  const a3 = await send(history);
-  return { key, send, history, a3 };
+    runClaude({ model: "sonnet", input, prompt_cache_key: key, tools, ...extra } as never) as Promise<Answer>;
+  const history: ResponseInputItem[] = [user("u1")];
+  let last: Answer | undefined;
+  for (let i = 1; i <= requests; i++) {
+    last = await send(history);
+    if (i < requests) history.push(...echo(last, `u${i + 1}`));
+  }
+  return { key, send, history, dropped: last! };
 }
 
 const lastLaunch = async () => (await read("launches.jsonl")).at(-1);
-const checkpointOf = async (text: string) => (await read("checkpoints.jsonl")).filter((c) => c.text === text);
+const checkpointOf = async (step: number) => (await read("checkpoints.jsonl")).filter((c) => c.step === step);
 const resumedAt = (launch: { argv: string[] }) =>
   launch.argv.includes("--resume-session-at") ? launch.argv[launch.argv.indexOf("--resume-session-at") + 1] : undefined;
 const droppedEvents = async () => {
   await flushWorkerEvents();
-  const path = join(root, "state", "worker-events.jsonl");
-  if (!existsSync(path)) return [];
-  return (await readFile(path, "utf8")).trim().split("\n").map((l) => JSON.parse(l)).filter((e) => e.kind === "dropped-answer");
+  return (await read("state/worker-events.jsonl")).filter((e) => e.kind === "dropped-answer");
 };
+
+async function expectFork(step: number) {
+  const launch = await lastLaunch();
+  const parent = (await read("launches.jsonl"))[0].session;
+  expect(launch.argv).toContain("--fork-session");
+  expect(launch.argv[launch.argv.indexOf("--resume") + 1]).toBe(parent);
+  const [kept] = await checkpointOf(step);
+  expect(resumedAt(launch)).toBe(kept.uuid);
+  const event = (await droppedEvents()).at(-1);
+  expect(event).toMatchObject({ outcome: "fork", session: parent, checkpoint: kept.uuid });
+  expect(event.bytes).toBe(statSync(join(root, "base", "projects", "probe", `${parent}.jsonl`)).size);
+  return { launch, parent };
+}
 
 async function expectFullReplay(reason: string) {
   const launch = await lastLaunch();
   expect(launch.argv).not.toContain("--resume");
-  const input = (await read("inputs.jsonl")).at(-1);
-  expect(input.line).toContain("first");
-  const events = await droppedEvents();
-  expect(events.at(-1)).toMatchObject({ outcome: "fallback", reason });
+  expect((await read("inputs.jsonl")).at(-1).line).toContain("u1");
+  const event = (await droppedEvents()).at(-1);
+  expect(event).toMatchObject({ outcome: "fallback", reason });
+  expect(typeof event.session).toBe("string");
+  expect(event.bytes).toBeGreaterThan(0);
 }
 
-test("T1: a steer that drops the answer forks at the previous answer's checkpoint", async () => {
-  const { send, history } = await twoTurnsThenDropped({ text: "three (dropped)" });
-  const launchesBefore = (await read("launches.jsonl")).length;
-  // Codex dropped "three (dropped)" and appended the steer.
+test("T1: a steer that drops the answer forks at the kept answer's checkpoint", async () => {
+  const { send, history } = await chat([{ text: "one" }, { text: "two" }, { text: "three (dropped)" }, { text: "after" }]);
   const result = await send([...history, user("steer: look again")]);
-  expect(result.text).toBe("after steer");
-  const launches = await read("launches.jsonl");
-  expect(launches.length).toBe(launchesBefore + 1);
-  const fork = launches.at(-1);
-  const parent = launches[0].session;
-  expect(fork.argv).toContain("--fork-session");
-  expect(fork.argv[fork.argv.indexOf("--resume") + 1]).toBe(parent);
-  // The checkpoint of "two" (the last answer Codex kept), never the dropped one's.
-  const [two] = await checkpointOf("two");
-  expect(resumedAt(fork)).toBe(two.uuid);
+  expect(result.text).toBe("after");
+  const { launch } = await expectFork(1);
   const input = (await read("inputs.jsonl")).at(-1);
-  expect(input.session).toBe(fork.session);
-  expect(input.line).toContain("third");
+  expect(input.session).toBe(launch.session);
+  expect(input.line).toContain("u3");
   expect(input.line).toContain("steer: look again");
-  expect(input.line).not.toContain("first");
+  expect(input.line).not.toContain("u1");
   expect(input.line).not.toContain("three (dropped)");
-  const events = await droppedEvents();
-  expect(events.at(-1)).toMatchObject({ outcome: "fork", session: parent, checkpoint: two.uuid });
-  expect(typeof events.at(-1).bytes).toBe("number");
 });
 
 test("T1b: the forked worker continues the chat in place", async () => {
-  const { send, history } = await twoTurnsThenDropped({ text: "three (dropped)" });
+  const { send, history } = await chat([{ text: "one" }, { text: "two" }, { text: "three (dropped)" }, { text: "after" }, { text: "five" }]);
   const steered = [...history, user("steer")];
   const answer = await send(steered);
+  const { launch } = await expectFork(1);
   const launches = (await read("launches.jsonl")).length;
-  await script([{ text: "five" }]);
-  const next = await send([...steered, assistant(answer.text), user("fourth")]);
-  expect(next.text).toBe("five");
+  expect((await send([...steered, ...echo(answer, "u4")])).text).toBe("five");
   expect((await read("launches.jsonl")).length).toBe(launches);
+  expect((await read("inputs.jsonl")).at(-1).session).toBe(launch.session);
 });
 
-test("T2: a steer during a tool-call answer forks without the dropped calls", async () => {
-  const { send, history } = await twoTurnsThenDropped({ text: "calling", tool_calls: [{ name: "valid", arguments: "{}" }] });
+test("T2: a steer during a tool-call answer forks at the kept answer", async () => {
+  const { send, history } = await chat([{ text: "one" }, { text: "two" }, { text: "calling", tool_calls: valid }, { text: "after" }]);
   await send([...history, user("steer")]);
-  const fork = await lastLaunch();
-  const [two] = await checkpointOf("two");
-  expect(resumedAt(fork)).toBe(two.uuid);
-  const input = (await read("inputs.jsonl")).at(-1);
-  expect(input.line).not.toContain("calling");
-  expect(input.line).not.toMatch(/call_[0-9a-f]{32}/);
+  await expectFork(1);
 });
 
 test("T2b: a tool output for a dropped call id does not match; full replay", async () => {
-  const { send, history, a3 } = await twoTurnsThenDropped({ text: "calling", tool_calls: [{ name: "valid", arguments: "{}" }] });
-  const dropped = a3.toolCalls[0].callId;
-  await send([...history, { type: "function_call_output", call_id: dropped, output: "late" } as ResponseInputItem]);
+  const { send, history, dropped } = await chat([{ text: "one" }, { text: "two" }, { text: "calling", tool_calls: valid }]);
+  await send([...history, { type: "function_call_output", call_id: dropped.toolCalls[0].callId, output: "late" } as ResponseInputItem]);
   await expectFullReplay("not-steer-only");
 });
 
 test("T3: an edited earlier item never forks", async () => {
-  const { send, history } = await twoTurnsThenDropped({ text: "three (dropped)" });
-  const edited = [user("first, edited"), ...history.slice(1)];
-  await send([...edited, user("steer")]);
-  const launch = await lastLaunch();
-  expect(launch.argv).not.toContain("--resume");
-  expect((await read("inputs.jsonl")).at(-1).line).toContain("first, edited");
+  const { send, history } = await chat([{ text: "one" }, { text: "two" }, { text: "three (dropped)" }]);
+  await send([user("u1, edited"), ...history.slice(1), user("steer")]);
+  expect((await lastLaunch()).argv).not.toContain("--resume");
+  expect((await read("inputs.jsonl")).at(-1).line).toContain("u1, edited");
+  expect(await droppedEvents()).toEqual([]);
 });
 
-test("T4: a partial or different echo of the dropped answer falls back", async () => {
-  const { send, history } = await twoTurnsThenDropped({ text: "three (dropped)" });
+test("T4: a different echo of the dropped answer falls back", async () => {
+  const { send, history } = await chat([{ text: "one" }, { text: "two" }, { text: "three (dropped)" }]);
   await send([...history, assistant("three, but different"), user("steer")]);
   await expectFullReplay("not-steer-only");
 });
 
-test("T5: a checkpoint whose answer text differs from the kept answer falls back", async () => {
-  const { send, history } = await twoTurnsThenDropped({ text: "three (dropped)" }, { second: { text: "two", transcriptText: "two, rewritten" } });
+test("T5: the kept answer's checkpoint with other text falls back", async () => {
+  const { send, history } = await chat([{ text: "one" }, { text: "two", transcriptText: "two, rewritten" }, { text: "three (dropped)" }]);
   await send([...history, user("steer")]);
   await expectFullReplay("checkpoint-text");
 });
 
-test("T6: the same answer text at two earlier checkpoints is ambiguous; full replay", async () => {
-  const { send, history } = await twoTurnsThenDropped({ text: "three (dropped)" }, { first: { text: "same" }, second: { text: "same" } });
+test("T6: a steer mid tool loop with empty answers forks at the kept id", async () => {
+  const { send, history } = await chat([{ text: "", tool_calls: valid }, { text: "", tool_calls: valid }, { text: "", tool_calls: valid }, { text: "after" }]);
   await send([...history, user("steer")]);
-  await expectFullReplay("checkpoint-ambiguous");
+  await expectFork(1);
 });
 
-test("T7: no checkpoint for the dropped answer means none is strictly earlier; full replay", async () => {
-  const { send, history } = await twoTurnsThenDropped({ text: "three (dropped)", noCheckpoint: true });
+test("T6b: the same text at two earlier answers still forks at the kept id", async () => {
+  const { send, history } = await chat([{ text: "same" }, { text: "same" }, { text: "three (dropped)" }, { text: "after" }]);
+  await send([...history, user("steer")]);
+  await expectFork(1);
+});
+
+test("T7: the kept checkpoint is the latest one (the dropped answer wrote none); full replay", async () => {
+  const { send, history } = await chat([{ text: "one" }, { text: "two" }, { text: "three (dropped)", noCheckpoint: true }]);
   await send([...history, user("steer")]);
   await expectFullReplay("checkpoint-not-earlier");
 });
 
-test("T8: a kept answer whose checkpoint is missing never forks at an older one", async () => {
-  const { send, history } = await twoTurnsThenDropped({ text: "three (dropped)" }, { first: { text: "same" }, second: { text: "same", noCheckpoint: true } });
+test("T8: no checkpoint for the kept id never forks at an older one", async () => {
+  const { send, history } = await chat([{ text: "same" }, { text: "same", noCheckpoint: true }, { text: "three (dropped)" }]);
   await send([...history, user("steer")]);
-  await expectFullReplay("checkpoint-not-in-turn");
+  await expectFullReplay("checkpoint-missing");
 });
 
-test("T9: a worker's first answer dropped: full replay (no change for first turns)", async () => {
-  const key = crypto.randomUUID();
-  await script([{ text: "one (dropped)" }, { text: "after steer" }]);
-  await runClaude({ model: "sonnet", input: [user("first")], prompt_cache_key: key, tools } as never);
-  await runClaude({ model: "sonnet", input: [user("first"), user("steer")], prompt_cache_key: key, tools } as never);
+test("T9: a worker's first answer dropped: full replay", async () => {
+  const { send, history } = await chat([{ text: "one (dropped)" }, { text: "after" }], 1);
+  await send([...history, user("steer")]);
   await expectFullReplay("first-turn");
 });
 
 test("T10: a worker launched with --fork-session is unchanged", async () => {
   const key = crypto.randomUUID();
-  await script([{ text: "one" }, { text: "two" }, { text: "three (dropped)" }, { text: "after steer" }]);
-  const send = (input: ResponseInputItem[]) => runClaude({ model: "sonnet", input, prompt_cache_key: key, tools } as never);
-  const history = [user("first")];
-  history.push(assistant((await send(history)).text), user("second"));
+  await script([{ text: "one" }, { text: "two" }, { text: "three (dropped)" }, { text: "after" }]);
+  const send = (input: ResponseInputItem[]) => runClaude({ model: "sonnet", input, prompt_cache_key: key, tools } as never) as Promise<Answer>;
+  const history = [user("u1")];
+  history.push(...echo(await send(history), "u2"));
   // The process goes away; its stored session resumes with --fork-session.
   closeIdleWorkers();
-  history.push(assistant((await send(history)).text), user("third"));
+  history.push(...echo(await send(history), "u3"));
   expect((await lastLaunch()).argv).toContain("--fork-session");
   await send(history);
   await send([...history, user("steer")]);
@@ -260,7 +299,7 @@ test("T10: a worker launched with --fork-session is unchanged", async () => {
 
 for (const change of ["model", "effort", "account", "key"] as const) {
   test(`T11: a different ${change} never forks across it`, async () => {
-    const { key, send, history } = await twoTurnsThenDropped({ text: "three (dropped)" });
+    const { key, send, history } = await chat([{ text: "one" }, { text: "two" }, { text: "three (dropped)" }]);
     if (change === "account") pinThreadAccount(key, "spare");
     const extra =
       change === "model" ? { model: "opus" }
@@ -273,46 +312,71 @@ for (const change of ["model", "effort", "account", "key"] as const) {
   });
 }
 
+test("T12: a failover during the fork replays in full on the next account and logs it", async () => {
+  const { send, history } = await chat([{ text: "one" }, { text: "two" }, { text: "three (dropped)" }]);
+  await script([{ text: "x", expire: true }, { text: "spare answer" }]);
+  expect((await send([...history, user("steer")])).text).toBe("spare answer");
+  const launches = await read("launches.jsonl");
+  expect(launches.at(-2).argv).toContain("--fork-session");
+  expect(launches.at(-1).spare).toBe(true);
+  expect(launches.at(-1).argv).not.toContain("--resume");
+  expect((await read("inputs.jsonl")).at(-1).line).toContain("u1");
+  const events = await droppedEvents();
+  expect(events.map((e) => e.reason ?? e.outcome)).toEqual(["fork", "fork-failed-failover"]);
+  expect(events[1].checkpoint).toBe(events[0].checkpoint);
+});
+
 test("T13: an unreadable transcript falls back", async () => {
-  const { send, history } = await twoTurnsThenDropped({ text: "three (dropped)" });
+  const { send, history } = await chat([{ text: "one" }, { text: "two" }, { text: "three (dropped)" }]);
   const parent = (await read("launches.jsonl"))[0].session;
   await rm(join(root, "base", "projects", "probe", `${parent}.jsonl`));
   await send([...history, user("steer")]);
-  await expectFullReplay("transcript-unreadable");
+  expect((await lastLaunch()).argv).not.toContain("--resume");
+  expect((await droppedEvents()).at(-1)).toMatchObject({ outcome: "fallback", reason: "transcript-unreadable" });
 });
 
 test("T14: the same history in another chat is not this worker's dropped answer", async () => {
-  const { history } = await twoTurnsThenDropped({ text: "three (dropped)" });
+  const { history } = await chat([{ text: "one" }, { text: "two" }, { text: "three (dropped)" }]);
   await runClaude({ model: "sonnet", input: [...history, user("steer")], prompt_cache_key: crypto.randomUUID(), tools } as never);
   expect((await lastLaunch()).argv).not.toContain("--resume");
   expect(await droppedEvents()).toEqual([]);
 });
 
-test("forkPoint: each check on its own", () => {
-  const cp = (uuid: string, text: string, end: number) => ({ uuid, text, end });
-  const one = cp("a", "one", 10), two = cp("b", "two", 20), dropped = cp("c", "three", 30);
-  expect(forkPoint([one, two, dropped], "two", 10, 20)).toEqual({ checkpoint: "b" });
-  expect(forkPoint([one, two, dropped], undefined, 10, 20)).toEqual({ reason: "no-raw-answer" });
-  expect(forkPoint([], "two", 10, 20)).toEqual({ reason: "checkpoint-none" });
-  expect(forkPoint([one, two, dropped], "two", 20, 30)).toMatchObject({ reason: "checkpoint-not-earlier" });
-  expect(forkPoint([one, dropped], "two", 10, 20)).toEqual({ reason: "checkpoint-not-in-turn" });
-  expect(forkPoint([one, two, dropped], "other", 10, 20)).toMatchObject({ reason: "checkpoint-text" });
-  expect(forkPoint([cp("a", "two", 10), two, dropped], "two", 10, 20)).toMatchObject({ reason: "checkpoint-ambiguous" });
-  // The text matches an older checkpoint only: never fork there instead of this turn's.
-  expect(forkPoint([cp("a", "two", 10), cp("b", "two, edited", 20), dropped], "two", 10, 20)).toMatchObject({ reason: "checkpoint-not-in-turn" });
-  // A correction's rejected answer earlier in the same request: the last one is the answer.
-  expect(forkPoint([one, cp("r", "rejected", 15), two, dropped], "two", 10, 20)).toEqual({ checkpoint: "b" });
+test("T15: a rejected correction repeating the accepted text, then a late flush: forks at the accepted id", async () => {
+  const { send, history } = await chat([
+    { text: "one" },
+    { text: "two", tool_calls: [{ name: "missing", arguments: "{}" }] }, // the proxy rejects it
+    { text: "two", tool_calls: valid, lateCheckpoint: true }, // the accepted answer, flushed late
+    { text: "three (dropped)" },
+    { text: "after" },
+  ]);
+  await send([...history, user("steer")]);
+  await expectFork(2);
+  const [rejected] = await checkpointOf(1);
+  expect(resumedAt(await lastLaunch())).not.toBe(rejected.uuid);
 });
 
-test("T12: a failover during the forked turn replays in full on the next account", async () => {
-  const { send, history } = await twoTurnsThenDropped({ text: "three (dropped)" });
-  await script([{ text: "x", expire: true }, { text: "spare answer" }]);
-  const result = await send([...history, user("steer")]);
-  expect(result.text).toBe("spare answer");
-  const launches = await read("launches.jsonl");
-  expect(launches.at(-2).argv).toContain("--fork-session");
-  const last = launches.at(-1);
-  expect(last.spare).toBe(true);
-  expect(last.argv).not.toContain("--resume");
-  expect((await read("inputs.jsonl")).at(-1).line).toContain("first");
+test("T16: a StructuredOutput call Claude Code rejected never becomes the anchor", async () => {
+  const { send, history } = await chat([{ text: "one" }, { text: "two", cliRetry: true }, { text: "three (dropped)" }, { text: "after" }]);
+  await send([...history, user("steer")]);
+  await expectFork(1);
+});
+
+test("T17: the kept id at two checkpoints falls back", async () => {
+  const { send, history } = await chat([{ text: "one" }, { text: "two", dupCheckpoint: true }, { text: "three (dropped)" }]);
+  await send([...history, user("steer")]);
+  await expectFullReplay("checkpoint-duplicate");
+});
+
+test("T16b: a run whose only streamed StructuredOutput result was an error has no anchor", async () => {
+  // The accepted call reaches the transcript but not the stream; the errored one is streamed.
+  const { send, history } = await chat([{ text: "one" }, { text: "two", cliRetry: true, noStreamId: true }, { text: "three (dropped)" }]);
+  await send([...history, user("steer")]);
+  await expectFullReplay("no-answer-id");
+});
+
+test("T18: no accepted id in the stream falls back", async () => {
+  const { send, history } = await chat([{ text: "one" }, { text: "two", noStreamId: true }, { text: "three (dropped)" }]);
+  await send([...history, user("steer")]);
+  await expectFullReplay("no-answer-id");
 });

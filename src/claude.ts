@@ -328,6 +328,10 @@ type PendingTurn = {
   sawResult: boolean;
   // Assistant events so far, naming a message that came without an id.
   events: number;
+  // StructuredOutput tool_use ids this run streamed, and the last one Claude Code
+  // accepted (a tool_result that is not an error): the answer's transcript anchor.
+  structuredIds: Set<string>;
+  acceptedId?: string;
 };
 /** What the worker answered last, so the next request can be checked against it. */
 type LastTurn = { text: string; callIds: Set<string> };
@@ -342,9 +346,8 @@ type PreviousPark = {
   lastTurn: LastTurn;
   /** That answer as the model wrote it: the text its transcript checkpoint holds. */
   rawAnswer: string | undefined;
-  /** Transcript bytes when that answer's request started, and when the next one did. */
-  startBytes: number;
-  endBytes: number;
+  /** The StructuredOutput tool_use id Claude Code accepted for that answer. */
+  answerId: string | undefined;
 };
 
 /**
@@ -416,13 +419,11 @@ class ClaudeWorker {
    * what the transcript holds, so a prediction fork can find its entry. Unset when
    * the answer came without one (then the transcript has no entry for it). */
   private rawAnswer: string | undefined;
-  /** Transcript bytes when this worker's current or latest request started. */
-  private requestStartBytes = 0;
-  /** requestStartBytes of the request that made the current park. */
-  private parkStartBytes = 0;
+  /** The accepted StructuredOutput tool_use id of the last successful run, from the
+   * stream only; unset when that run streamed no accepted call. */
+  private answerId: string | undefined;
   /** The park before the current one; set when a request claims this worker. */
   previousPark: PreviousPark | undefined;
-  private transcript: string | undefined;
   /** Server-owned rulings (runIsolatedClaude): no session, no telemetry. */
   private readonly ephemeral: boolean;
   private readonly startedAt = Date.now();
@@ -566,6 +567,7 @@ class ClaudeWorker {
         nativeTools: [],
         nativeById: new Map(),
         sawResult: false,
+        structuredIds: new Set(),
         events: 0,
       };
       const message = { type: "user", message: { role: "user", content } };
@@ -586,23 +588,18 @@ class ClaudeWorker {
 
   /** A request claimed this parked worker: keep the park it extends (dropped-answer.ts). */
   beginRequest(): void {
-    this.transcript ??= transcriptPath(this.sessionId);
-    const bytes = transcriptBytes(this.transcript);
     this.previousPark = {
       seenCount: this.seenCount,
       prefixHash: this.prefixHash,
       lastTurn: this.lastTurn,
       rawAnswer: this.rawAnswer,
-      startBytes: this.parkStartBytes,
-      endBytes: bytes,
+      answerId: this.answerId,
     };
-    this.requestStartBytes = bytes;
   }
 
   /** Park the worker until the conversation's next request, or evict it. */
   park(input: ResponseInputItem[], lastTurn: LastTurn): void {
     if (this.closed) return;
-    this.parkStartBytes = this.requestStartBytes;
     this.busy = false;
     this.parkedAt = Date.now();
     this.seenCount = input.length;
@@ -828,6 +825,8 @@ class ClaudeWorker {
           // Latched now: a failed attempt's prose is replayed away, never shown (Hypatia-pntcf2-r1 H2).
           if (pending?.text) pending.text.sawText = true;
         }
+        if (pending && block.type === "tool_use" && block.name === "StructuredOutput" && typeof block.id === "string" && block.id)
+          pending.structuredIds.add(block.id);
         if (pending && block.type === "tool_use" && typeof block.name === "string" && block.name !== "StructuredOutput") {
           const use: NativeToolUse = {
             id: typeof block.id === "string" ? block.id : "",
@@ -852,6 +851,9 @@ class ClaudeWorker {
       for (const block of content as Array<{ type?: string; tool_use_id?: string; is_error?: boolean; content?: unknown }>) {
         if (block?.type !== "tool_result") continue;
         if (this.pending) this.pending.sawResult = true;
+        // Only an accepted StructuredOutput call anchors the answer; a schema error never does.
+        if (this.pending && !block.is_error && typeof block.tool_use_id === "string" && this.pending.structuredIds.has(block.tool_use_id))
+          this.pending.acceptedId = block.tool_use_id;
         const use = typeof block.tool_use_id === "string" ? this.pending?.nativeById.get(block.tool_use_id) : undefined;
         if (!use) continue;
         use.refused = refusesTool(use.name, block.is_error, block.content);
@@ -864,7 +866,10 @@ class ClaudeWorker {
     // The model sometimes answers in plain text and then submits StructuredOutput
     // with empty text; keep the answer instead of returning nothing to Codex.
     const output = event.structured_output;
-    if (!event.is_error) this.rawAnswer = output?.text;
+    if (!event.is_error) {
+      this.rawAnswer = output?.text;
+      this.answerId = this.pending.acceptedId;
+    }
     if (!event.is_error && output && !output.text.trim() && this.pending.prose.length)
       event.structured_output = { ...output, text: this.pending.prose.join("\n\n") };
     if (event.is_error)
@@ -1031,18 +1036,19 @@ const steerOnly = (items: ResponseInputItem[]): boolean =>
 /**
  * A parked worker whose history this request extends without its last answer: Codex
  * dropped that answer because a steer arrived while the request ran. The fork resumes
- * the worker's session at the answer before (dropped-answer.ts) and sends what came
- * after it; every other case is logged and left to the full replay.
+ * the worker's session at the kept answer (dropped-answer.ts) and sends what came after
+ * it. The chat's newest such worker decides: every other case is logged once and left
+ * to the full replay (`stop`, so a second form of the request does not log it again).
  */
 function claimDroppedAnswer(
   request: ResponsesRequest,
   account: Account,
-  turn: TurnContext,
-): { worker: ClaudeWorker; delta: ResponseInputItem[]; checkpoint: string } | undefined {
+  turn: TurnContext & { threadId: string },
+): { worker: ClaudeWorker; delta: ResponseInputItem[]; checkpoint: string } | "stop" | undefined {
   const input = inputItems(request);
   const effort = resolveEffort(request);
   for (const worker of [...idleWorkers].reverse()) {
-    if (worker.isClosed() || worker.threadId !== turn.threadId) continue;
+    if (worker.threadId !== turn.threadId) continue;
     if (input.length <= worker.seenCount || prefixHash(input, worker.seenCount) !== worker.prefixHash) continue;
     const after = input.slice(worker.seenCount);
     // A history that does echo the answer is a normal continuation, not a dropped one.
@@ -1057,35 +1063,34 @@ function claimDroppedAnswer(
         request: turn.requestId,
         outcome,
         ...detail,
-        bytes: worker.previousPark?.endBytes,
+        bytes: transcriptBytes(transcriptPath(worker.sessionId)),
       });
-    const fallback = (reason: DroppedAnswerReason, checkpoint?: string) => {
+    const fallback = (reason: DroppedAnswerReason, checkpoint?: string): "stop" => {
       note("fallback", { reason, checkpoint });
-      return undefined;
+      return "stop";
     };
     const previous = worker.previousPark;
-    let reason: DroppedAnswerReason | undefined;
-    if (!steerOnly(after)) reason = "not-steer-only";
-    else if (worker.forked) reason = "fork-session-worker";
-    else if (!previous) reason = "first-turn";
-    else if (worker.account.name !== account.name) reason = "account";
-    else if (worker.model !== request.model) reason = "model";
-    else if (worker.effort !== effort) reason = "effort";
-    else if (
+    if (!steerOnly(after)) return fallback("not-steer-only");
+    if (worker.forked) return fallback("fork-session-worker");
+    if (!previous) return fallback("first-turn");
+    if (worker.account.name !== account.name) return fallback("account");
+    if (worker.model !== request.model) return fallback("model");
+    if (worker.effort !== effort) return fallback("effort");
+    if (
       worker.instructions !== request.instructions ||
       worker.agentIdentity !== request.agentIdentity ||
       worker.toolSignature !== toolSignature(request)
     )
-      reason = "key";
-    if (reason) return fallback(reason);
+      return fallback("key");
+    // Implied by the current park's prefix today; kept so any doubt replays in full.
     const delta =
-      prefixHash(input, previous!.seenCount) === previous!.prefixHash
-        ? conversationDelta(input.slice(previous!.seenCount), previous!.lastTurn)
+      prefixHash(input, previous.seenCount) === previous.prefixHash
+        ? conversationDelta(input.slice(previous.seenCount), previous.lastTurn)
         : undefined;
     if (!delta) return fallback("prev-prefix");
     const checkpoints = transcriptCheckpoints(worker.sessionId);
     if (!checkpoints) return fallback("transcript-unreadable");
-    const point = forkPoint(checkpoints, previous!.rawAnswer, previous!.startBytes, previous!.endBytes);
+    const point = forkPoint(checkpoints, previous.answerId, previous.rawAnswer);
     if ("reason" in point) return fallback(point.reason, point.checkpoint);
     note("fork", { checkpoint: point.checkpoint });
     return { worker, delta, checkpoint: point.checkpoint };
@@ -1151,7 +1156,7 @@ type Continuation = {
   resumeFrom: string;
   worker?: ClaudeWorker;
   /** A dropped-answer fork's checkpoint: resume there, never at the latest one. */
-  resumeAt?: string;
+  forkAt?: string;
 };
 
 /**
@@ -1160,8 +1165,8 @@ type Continuation = {
  */
 function findContinuation(
   requests: Iterable<ResponsesRequest>,
-  account?: Account,
-  turn?: TurnContext,
+  account: Account | undefined,
+  turn: TurnContext,
 ): Continuation | undefined {
   const forms = [...requests];
   for (const request of forms) {
@@ -1171,11 +1176,13 @@ function findContinuation(
     const stored = findStoredSession(request);
     if (stored) return { request, ...stored };
   }
-  if (!account || !turn?.threadId) return undefined;
+  const threadId = turn.threadId;
+  if (!account || !threadId) return undefined;
   for (const request of forms) {
-    const dropped = claimDroppedAnswer(request, account, turn);
+    const dropped = claimDroppedAnswer(request, account, { ...turn, threadId });
+    if (dropped === "stop") return undefined;
     if (dropped)
-      return { request, delta: dropped.delta, resumeFrom: dropped.worker.sessionId, resumeAt: dropped.checkpoint };
+      return { request, delta: dropped.delta, resumeFrom: dropped.worker.sessionId, forkAt: dropped.checkpoint };
   }
   return undefined;
 }
@@ -1404,10 +1411,11 @@ async function runClaudeTurn(
   let delta = found?.delta;
   let resumeFrom = found?.resumeFrom;
   // A dropped-answer fork never moves to another account: a failover replays in full.
-  const droppedFork = found?.resumeAt !== undefined;
+  const forkAt = found?.forkAt;
+  const droppedFork = forkAt !== undefined;
   const replaying = resumeFrom !== undefined && checkpoints.has(resumeFrom);
-  // Its checkpoint is the answer before the dropped one, never the latest checkpoint.
-  if (droppedFork && resumeFrom) checkpoints.set(resumeFrom, found.resumeAt);
+  // The kept answer's checkpoint, never the latest one (the dropped answer's).
+  if (forkAt && resumeFrom) checkpoints.set(resumeFrom, forkAt);
   // Capture before this turn can append a rejected answer to the transcript.
   if (resumeFrom && !checkpoints.has(resumeFrom))
     checkpoints.set(resumeFrom, resumeCheckpoint(resumeFrom));
@@ -1417,6 +1425,21 @@ async function runClaudeTurn(
     resumeFrom = undefined;
   }
   let worker = found?.worker ?? new ClaudeWorker(request, account, resumeFrom, resumeAt);
+  /** The fork is abandoned for a full replay: one fallback line, so forks are not overcounted. */
+  const forkFailed = (reason: DroppedAnswerReason) => {
+    if (!droppedFork || !resumeFrom || !turn.threadId) return;
+    recordWorkerEvent({
+      kind: "dropped-answer",
+      ts: Date.now(),
+      worker: worker.workerId,
+      thread: turn.threadId,
+      session: resumeFrom,
+      request: turn.requestId,
+      outcome: "fallback",
+      reason,
+      checkpoint: forkAt,
+    });
+  };
   // Estimated tokens of the last full-history prompt, to rescale after a rejection.
   let replaySent = 0;
   /** The whole conversation for a fresh worker, shortened to fit Claude's window. */
@@ -1438,8 +1461,10 @@ async function runClaudeTurn(
     : await replayPrompt();
   let shrunk = false;
   const replayWorker = async (next: Account): Promise<ClaudeWorker> => {
-    // Without a checkpoint, resuming could include the rejected answer.
+    // Without a checkpoint, resuming could include the rejected answer; a
+    // dropped-answer fork never crosses accounts.
     if (resumeFrom && (!resumeAt || droppedFork)) {
+      forkFailed("fork-failed-failover");
       await prepared.cleanup();
       prepared = await replayPrompt();
       delta = undefined;
@@ -1468,6 +1493,7 @@ async function runClaudeTurn(
         }
         if (isUnavailable(worker.account) || !delta) throw error;
         // Missing or unusable transcripts get one full-history fallback.
+        forkFailed("fork-failed-error");
         await prepared.cleanup();
         prepared = await replayPrompt();
         delta = undefined;
@@ -1482,6 +1508,7 @@ async function runClaudeTurn(
         // window): replay once more with the error's own sizes as the scale.
         shrunk = true;
         worker.close("prompt-too-long");
+        forkFailed("fork-failed-too-long");
         await prepared.cleanup();
         const sent = delta ? replayTokens(request) : replaySent;
         prepared = await replayPrompt(retryBudget(sent, tooLong, request.model));

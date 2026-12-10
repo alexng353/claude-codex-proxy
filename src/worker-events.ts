@@ -84,38 +84,44 @@ export type WorkerFailover = {
 /** Why a dropped-answer request was replayed in full instead of forked (dropped-answer.ts). */
 export type DroppedAnswerReason =
   | "not-steer-only" // the new items hold more than steer messages (an echo, a tool output)
-  | "fork-session-worker" // the worker was itself launched with --fork-session: unchanged in v1
+  | "fork-session-worker" // the worker was itself launched with --fork-session
   | "first-turn" // the dropped answer was the worker's first: no answer before it
   | "account" // the chat's account now differs from the worker's
   | "model"
   | "effort"
   | "key" // instructions, agent identity or tool registry differ
-  | "prev-prefix" // the history no longer extends the answer before the dropped one
+  | "prev-prefix" // the history no longer extends the kept answer
   | "transcript-unreadable"
-  | "no-raw-answer" // the answer before was never recorded as the model wrote it
-  | "checkpoint-none"
-  | "checkpoint-not-in-turn" // no checkpoint was written during the answer before's request
-  | "checkpoint-not-earlier" // that checkpoint is the latest one (the dropped answer wrote none)
-  | "checkpoint-text" // no earlier checkpoint holds the answer before's text
-  | "checkpoint-ambiguous"; // more than one earlier checkpoint holds it
+  | "no-answer-id" // the stream showed no accepted StructuredOutput call for the kept answer
+  | "no-raw-answer" // the kept answer was never recorded as the model wrote it
+  | "checkpoint-missing" // the transcript has no checkpoint for the kept answer's id
+  | "checkpoint-duplicate" // it has more than one
+  | "checkpoint-text" // that checkpoint's text is not the kept answer's
+  | "checkpoint-not-earlier" // that checkpoint is the latest one
+  | "fork-failed-failover" // the fork's account refused the turn: replayed in full on the next
+  | "fork-failed-error" // the fork's run failed (resume error): replayed in full
+  | "fork-failed-too-long"; // the fork's prompt was too long: replayed in full
 
 /**
  * A request extended a parked worker's history without its last answer: Codex dropped
  * the answer because a steer arrived while the request ran (q proxy-steer-fork-resume).
- * One line per worker it matched: the fork, or each fallback to a full replay and why.
+ * One line per request for the chat's newest such worker: the fork, or the fallback to
+ * a full replay and why. A fork that later replays in full adds a fork-failed line.
  */
 export type WorkerDroppedAnswer = {
   kind: "dropped-answer";
   ts: number;
+  /** The parked worker, or the forked one on a fork-failed line. */
   worker: string;
-  thread?: string;
+  thread: string;
+  /** The parked worker's session: the one forked or considered. */
   session: string;
   request: string;
   outcome: "fork" | "fallback";
   reason?: DroppedAnswerReason;
   /** The checkpoint forked at, or the one considered when a later check failed. */
   checkpoint?: string;
-  /** Transcript bytes when the dropped request started: the fork point lies before. */
+  /** The parked session's transcript size when the request was checked. */
   bytes?: number;
 };
 

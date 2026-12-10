@@ -4,41 +4,35 @@
  *
  * A steer that arrives while a request runs makes Codex drop the answer the proxy
  * returned and ask again with the steer appended. The worker's transcript holds that
- * answer, so it cannot continue; forking its session at the checkpoint of the answer
- * before keeps the cached prefix instead of replaying the whole chat.
+ * answer, so it cannot continue; forking its session at the kept answer's checkpoint
+ * keeps the cached prefix instead of replaying the whole chat.
  *
- * The checkpoint must be the one the answer before wrote: written during that answer's
- * own request, strictly earlier than the latest checkpoint (the dropped answer's), and
- * the only earlier checkpoint holding that answer's text. Anything else is a reason to
- * replay in full instead.
+ * The kept answer is found by the StructuredOutput tool_use id the stream showed Claude
+ * Code accepting, never by its text: tool-call answers are often empty, and a rejected
+ * correction can repeat the accepted text. Its text is still checked as a second key.
  */
 import type { TranscriptCheckpoint } from "./sessions";
 import type { DroppedAnswerReason } from "./worker-events";
 
-export type ForkPoint = { checkpoint: string } | { reason: DroppedAnswerReason; checkpoint?: string };
+type ForkPoint = { checkpoint: string } | { reason: DroppedAnswerReason; checkpoint?: string };
 
 /**
- * @param answer the answer before the dropped one, as the model wrote it
- * @param startBytes transcript size when that answer's request started
- * @param endBytes transcript size when the dropped answer's request started
+ * @param answerId the kept answer's accepted StructuredOutput tool_use id
+ * @param answer the kept answer as the model wrote it
  */
 export function forkPoint(
   checkpoints: TranscriptCheckpoint[],
+  answerId: string | undefined,
   answer: string | undefined,
-  startBytes: number,
-  endBytes: number,
 ): ForkPoint {
+  if (answerId === undefined) return { reason: "no-answer-id" };
   if (answer === undefined) return { reason: "no-raw-answer" };
-  const latest = checkpoints.at(-1);
-  if (!latest) return { reason: "checkpoint-none" };
-  // The last checkpoint written during the answer before's request is that answer's;
-  // a correction's rejected answers come before it.
-  const own = checkpoints.filter((entry) => entry.end > startBytes && entry.end <= endBytes).at(-1);
-  if (!own) return { reason: "checkpoint-not-in-turn" };
-  if (own.uuid === latest.uuid) return { reason: "checkpoint-not-earlier", checkpoint: own.uuid };
-  const same = checkpoints.filter((entry) => entry.uuid !== latest.uuid && entry.text.trim() === answer.trim());
-  if (same.length === 0) return { reason: "checkpoint-text", checkpoint: own.uuid };
-  if (same.length > 1) return { reason: "checkpoint-ambiguous", checkpoint: own.uuid };
-  if (same[0].uuid !== own.uuid) return { reason: "checkpoint-not-in-turn", checkpoint: own.uuid };
+  const matches = checkpoints.filter((entry) => entry.toolUseId === answerId);
+  if (matches.length === 0) return { reason: "checkpoint-missing" };
+  if (matches.length > 1) return { reason: "checkpoint-duplicate" };
+  const [own] = matches;
+  if (own.text.trim() !== answer.trim()) return { reason: "checkpoint-text", checkpoint: own.uuid };
+  // The dropped answer's checkpoint must follow: never fork at the latest one.
+  if (own.uuid === checkpoints.at(-1)!.uuid) return { reason: "checkpoint-not-earlier", checkpoint: own.uuid };
   return { checkpoint: own.uuid };
 }
