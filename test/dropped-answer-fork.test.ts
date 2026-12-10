@@ -2,14 +2,20 @@
 // answer the proxy returned. The proxy forks the parked worker's session at the kept
 // answer's checkpoint (found by its accepted StructuredOutput id) and sends only what
 // came after; anything doubtful replays in full and logs why.
-import { appendFile, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { appendFileSync, existsSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as claude from "../src/claude";
 import { resetAccountState } from "../src/accounts";
+import * as sessions from "../src/sessions";
 import { pinThreadAccount, recordThreadPark, saveSession, sessionsDb, setThreadAgentName } from "../src/sessions";
+import { answerDigest, forkPrediction } from "../src/prediction-fork";
+import { Database } from "bun:sqlite";
+import { BUBBLE } from "../src/hygiene-bubble";
+import { resetKeepwarm, tickKeepwarm } from "../src/keepwarm";
+import { listAccounts, markLimited } from "../src/accounts";
 import { deltaRequest, requestToPrompt } from "../src/request";
 import { flushWorkerEvents } from "../src/worker-events";
 import type { ResponseInputItem } from "../src/types";
@@ -22,10 +28,25 @@ type Hooks = {
   afterRead?: (source: { close(reason: "shutdown"): void }) => void | Promise<void>;
   duringRead?: () => void;
   beforeReserve?: () => void;
+  afterRelease?: () => void;
+  beforeForkLaunch?: () => void;
+  beforeForkPrepare?: () => void;
   pending?: Map<string, string>;
 };
 const droppedAnswerTestHooks: Hooks = (claude as unknown as { droppedAnswerTestHooks?: Hooks }).droppedAnswerTestHooks ?? {};
 const pendingDrops = () => droppedAnswerTestHooks.pending?.size ?? 0;
+/** The shared store's fork API, looked up so this file loads on a base without it. */
+type Store = {
+  claimContinuation?: (session: string, holder: string, thread: string | undefined, stored: boolean, ttlMs: number) => boolean;
+  reserveDrop?: (thread: string, source: string, owner: string, ttlMs: number) => string;
+  recordParkThread?: (session: string, thread: string) => void;
+  forkTablesPresent?: () => string[];
+};
+const store = sessions as unknown as Store;
+const forkTables = () => store.forkTablesPresent?.() ?? [];
+/** Rows of a fork table (none when it does not exist). */
+const rowsOf = (table: string) =>
+  forkTables().includes(table) ? (sessionsDb().query(`SELECT * FROM ${table}`).all() as Array<Record<string, unknown>>) : [];
 
 /** What the fake CLI answers next, one entry per answer (corrections included). */
 type Step = {
@@ -52,6 +73,8 @@ type Step = {
   /** The run ends in a failed result on a healthy account: a CLI error, output that is not
    * structured, or a prompt that is too long. */
   fail?: "error" | "invalid" | "too-long";
+  /** The fake holds its answer until the test writes `release` in the root. */
+  hold?: boolean;
 };
 
 let root: string;
@@ -79,7 +102,7 @@ beforeEach(async () => {
   // (probe ~/.cache/agent-tmp/psfr/tools/probe.sh, Dec 9); each transcript entry names
   // its parent, as the real transcripts on Forge do (tools/chain.py, Dec 10).
   await writeFile(fake, `#!${process.execPath}
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 const root = ${JSON.stringify(root)};
@@ -104,6 +127,7 @@ for await (const input of createInterface({ input: process.stdin })) {
   writeFileSync(join(root, "cursor"), String(cursor + 1));
   const step = steps[cursor] ?? { text: "extra" };
   appendFileSync(join(root, "inputs.jsonl"), JSON.stringify({ spare, session: id, line: input }) + "\\n");
+  if (step.hold) while (!existsSync(join(root, "release"))) await new Promise((resolve) => setTimeout(resolve, 20));
   if (step.expire && !spare) {
     say({ type: "result", is_error: true, api_error_status: 401, result: "OAuth access token has expired" });
     continue;
@@ -169,7 +193,7 @@ for await (const input of createInterface({ input: process.stdin })) {
 `);
   await chmod(fake, 0o755);
   saved = Object.fromEntries(
-    ["CLAUDE_BIN", "CLAUDE_CONFIG_DIR", "PROXY_STATE_DIR", "PROXY_DROPPED_ANSWER_MAX_BYTES", "PROXY_DROPPED_ANSWER_FORK"].map((k) => [k, process.env[k]]),
+    ["CLAUDE_BIN", "CLAUDE_CONFIG_DIR", "PROXY_STATE_DIR", "PROXY_DROPPED_ANSWER_MAX_BYTES", "PROXY_DROPPED_ANSWER_FORK", "PROXY_DROPPED_ANSWER_RESERVE_MS"].map((k) => [k, process.env[k]]),
   );
   process.env.CLAUDE_BIN = fake;
   process.env.CLAUDE_CONFIG_DIR = base;
@@ -182,6 +206,9 @@ afterEach(async () => {
   droppedAnswerTestHooks.afterRead = undefined;
   droppedAnswerTestHooks.duringRead = undefined;
   droppedAnswerTestHooks.beforeReserve = undefined;
+  droppedAnswerTestHooks.afterRelease = undefined;
+  droppedAnswerTestHooks.beforeForkLaunch = undefined;
+  droppedAnswerTestHooks.beforeForkPrepare = undefined;
   closeIdleWorkers();
   await flushWorkerEvents();
   resetAccountState();
@@ -682,10 +709,11 @@ test("T20: a second steer while the first's drop is pending replays in full with
   expect(pendingDrops()).toBe(0);
 });
 
-test("T20b: two steers never fork the same park: the one that decides forks, the other replays in full", async () => {
+test("T20b: a second steer that arrives during the read, before the release, replays in full with no line; the first forks", async () => {
   const { send, history } = await chat([...steps3().slice(0, 3), { text: "after" }, { text: "after" }]);
   let b: Promise<Answer> | undefined;
-  // B starts as A decides: it finds the park retired, not pending.
+  // B starts during A's read, before A's checks after it and before the release: it finds
+  // the chat pending, and runs only after A has decided.
   droppedAnswerTestHooks.afterRead = () => void (b = send([...history, user("steer B")]));
   const answers = [await send([...history, user("steer A")]), await b!];
   expect(answers.map((a) => a.text)).toEqual(["after", "after"]);
@@ -697,6 +725,26 @@ test("T20b: two steers never fork the same park: the one that decides forks, the
   expect((await droppedEvents()).map((e) => e.outcome)).toEqual(["fork"]);
   await expectRetired(parent);
   expect(pendingDrops()).toBe(0);
+});
+
+test("T20c: a second steer that arrives after the release replays in full with no line; the first forks", async () => {
+  const { send, history } = await chat([...steps3().slice(0, 3), { text: "after" }, { text: "after" }]);
+  let b: Promise<Answer> | undefined;
+  let pendingAtStart = -1;
+  droppedAnswerTestHooks.afterRelease = () => {
+    pendingAtStart = pendingDrops();
+    b = send([...history, user("steer B")]);
+  };
+  const answers = [await send([...history, user("steer A")]), await b!];
+  expect(pendingAtStart).toBe(0);
+  expect(answers.map((a) => a.text)).toEqual(["after", "after"]);
+  const parent = await parentSession();
+  const launches = (await read("launches.jsonl")).slice(1);
+  expect(launches.length).toBe(2);
+  expect(launches.filter((l) => l.argv.includes("--resume")).map((l) => flag(l, "--resume"))).toEqual([parent]);
+  expect((await read("inputs.jsonl")).find((i) => i.line.includes("steer B")).line).toContain("u1");
+  expect((await droppedEvents()).map((e) => e.outcome)).toEqual(["fork"]);
+  await expectRetired(parent);
 });
 
 for (const fail of ["error", "invalid"] as const) {
@@ -883,6 +931,13 @@ test("T25b: the chat moved to another account while the transcript was read: ful
   key = chatKey;
   await expectFullReplay("account", await send([...history, user("steer")]));
 });
+test("T25d: the source's own account stops serving during the read, the pin unchanged: full replay, never a fork on it", async () => {
+  droppedAnswerTestHooks.afterRead = () => {
+    markLimited(listAccounts().find((a) => a.name === "default")!, Date.now() + 3_600_000);
+  };
+  const { send, history } = await chat(steps3());
+  await expectFullReplay("account", await send([...history, user("steer")]));
+});
 
 test("T26: the fork launches with the source's own system prompt (an environment_context-only first input)", async () => {
   const context = user("<environment_context>\n  <cwd>/work</cwd>\n</environment_context>");
@@ -910,6 +965,8 @@ for (const value of [undefined, "0", "off", "yes"]) {
     expect((await read("inputs.jsonl")).at(-1).line).toContain("u1");
     expect(checked).toBe(false);
     expect(pendingDrops()).toBe(0);
+    // Switch off: the fork's tables are never created.
+    expect(forkTables()).toEqual([]);
     expect(await droppedEvents()).toEqual([]);
     expect((await events()).filter((e) => e.kind === "close")).toEqual([]);
     expect(JSON.stringify(storedRow(parent))).toBe(row);
@@ -1037,6 +1094,30 @@ test("T33: a fork continues live, but its session is never stored for resume", a
   expect(launches.filter((e) => e.storable !== undefined).map((e) => [e.session, e.storable])).toEqual([[launch.session, false]]);
 });
 
+test("T33b: a failover on the fork's next live turn replays in full on the next account, never resumes the fork", async () => {
+  const { send, history } = await chat([...steps3(), { text: "x", expire: true }, { text: "five" }, { text: "six" }]);
+  const steered = [...history, user("steer")];
+  const answer = await send(steered);
+  const { launch } = await expectFork(1);
+  const fourth = [...steered, ...echo(answer, "u4")];
+  const five = await send(fourth);
+  expect(five.text).toBe("five");
+  const launches = await read("launches.jsonl");
+  const child = launches.at(-1);
+  expect(child.spare).toBe(true);
+  expect(child.argv).not.toContain("--resume");
+  expect(child.argv).not.toContain("--fork-session");
+  expect(child.session).not.toBe(launch.session);
+  const childInput = (await read("inputs.jsonl")).at(-1);
+  expect(childInput.session).toBe(child.session);
+  expect(childInput.line).toContain("u1");
+  // The child is an ordinary worker: stored, and its next turn continues it in place.
+  expect(storedSeen(child.session)).toBeGreaterThan(0);
+  expect((await send([...fourth, ...echo(five, "u5")])).text).toBe("six");
+  expect((await read("launches.jsonl")).length).toBe(launches.length);
+  expect((await read("inputs.jsonl")).at(-1).session).toBe(child.session);
+});
+
 test("T34: the pin moving back to the park's account during the read never forks across accounts", async () => {
   let key = "";
   droppedAnswerTestHooks.afterRead = () => void pinThreadAccount(key, "default");
@@ -1092,7 +1173,8 @@ test("T37b: the chat's first entry without a parentUuid key is not a root: full 
 
 test("T38: the kept result hung on another branch, not under its own call: full replay", async () => {
   const result = await rewritten((entry, kept, first) => void (entry.uuid === kept && (entry.parentUuid = first)));
-  await expectFullReplay("checkpoint-ancestry", result);
+  // Its chain crosses the user's first message before it could reach its own call.
+  await expectFullReplay("checkpoint-crossed", result);
 });
 
 test("T39: the kept checkpoint's text differing only in whitespace: full replay", async () => {
@@ -1154,4 +1236,417 @@ process.exit(0);`],
   await expectFork(1);
   expect(seen).toContain(other);
   expect(seen).not.toContain(await parentSession());
+});
+
+// ---- Round 2 (psfr2-r1 fix list) ----
+
+const sessionsModule = new URL("../src/sessions.ts", import.meta.url).pathname;
+/** Runs `body` (with `s` = sessions.ts) in another bun process on this database: another
+ * proxy copy. Returns its JSON result; throws with its stderr if it fails. */
+function inChild(body: string): unknown {
+  const code = `const s = await import(${JSON.stringify(sessionsModule)});
+const out = await (async () => { ${body} })();
+console.log(JSON.stringify(out ?? null));
+process.exit(0);`;
+  const child = spawnSync(process.execPath, ["-e", code], { env: { ...process.env }, encoding: "utf8" });
+  if (child.status !== 0) throw new Error(`child failed: ${child.stderr}`);
+  return JSON.parse(child.stdout.trim().split("\n").at(-1)!);
+}
+type Run = (request: unknown, text?: unknown, signal?: AbortSignal) => Promise<Answer>;
+
+test("P1 (switch off): two same-tick requests of a chat: the first continues its park live, the second resumes its stored row, as at 570bf29", async () => {
+  delete process.env.PROXY_DROPPED_ANSWER_FORK;
+  const { send, history, dropped } = await chat([{ text: "one" }, { text: "a" }, { text: "b" }], 1);
+  const parent = await parentSession();
+  const base = echo(dropped, "x").slice(0, -1);
+  // Both start in one tick; the lookup is synchronous, so the first one claims the park.
+  const first = send([...history, ...base, user("uA")]);
+  const second = send([...history, ...base, user("uB")]);
+  await Promise.all([first, second]);
+  const inputs = await read("inputs.jsonl");
+  const a = inputs.find((i) => i.line.includes("uA"));
+  const b = inputs.find((i) => i.line.includes("uB"));
+  expect(a.session).toBe(parent);
+  expect(a.line).not.toContain("u1");
+  // 570bf29 (base-psfr2r2-570bf29.log): the second finds the park's stored row in the
+  // same tick and resumes it in a new process with only its own delta.
+  expect(b.session).not.toBe(parent);
+  expect(b.line).not.toContain("u1");
+  const launchB = (await read("launches.jsonl")).find((l) => l.session === b.session);
+  expect(launchB.argv[launchB.argv.indexOf("--resume") + 1]).toBe(parent);
+  expect(forkTables()).toEqual([]);
+});
+
+test("P2: the fork's tables appear only with the switch on, and a proxy at 570bf29 still opens and uses that database", async () => {
+  delete process.env.PROXY_DROPPED_ANSWER_FORK;
+  const { send, history } = await chat([...steps3(), { text: "four" }]);
+  await send([...history, user("steer")]);
+  expect(forkTables()).toEqual([]);
+  process.env.PROXY_DROPPED_ANSWER_FORK = "1";
+  const { send: sendOn, history: historyOn } = await chat([{ text: "one" }, { text: "two" }, { text: "three (dropped)" }, { text: "after" }]);
+  await sendOn([...historyOn, user("steer")]);
+  expect(forkTables()).toEqual(["park_threads", "pending_drops", "resume_claims"]);
+  // 570bf29's own code, in its own process, on this file.
+  const repo = join(import.meta.dir, "..");
+  const old = join(root, "old");
+  await mkdir(old);
+  const unpack = spawnSync("bash", ["-c", `git -C "$1" archive 570bf29 src package.json | tar -x -C "$2"`, "unpack", repo, old], { encoding: "utf8" });
+  expect(unpack.status).toBe(0);
+  await symlink(join(repo, "node_modules"), join(old, "node_modules"));
+  const oldSessions = join(old, "src", "sessions.ts");
+  const key = { model: "sonnet", effort: "", instructionsHash: "old", toolsHash: "old" };
+  const code = `const s = await import(${JSON.stringify(oldSessions)});
+s.saveSession({ ...${JSON.stringify(key)}, sessionId: "11111111-1111-4111-8111-111111111111", seenCount: 2, prefixHash: "p", lastText: "t", lastCallIds: [] });
+s.recordThreadPark("old-chat", "11111111-1111-4111-8111-111111111111");
+console.log(JSON.stringify({ found: s.findSessions(${JSON.stringify(key)}, 9).map((x) => x.sessionId), park: s.threadParkSession("old-chat") }));
+process.exit(0);`;
+  const child = spawnSync(process.execPath, ["-e", code], { env: { ...process.env }, encoding: "utf8" });
+  expect(child.stderr).not.toContain("rror");
+  expect(JSON.parse(child.stdout.trim().split("\n").at(-1)!)).toEqual({
+    found: ["11111111-1111-4111-8111-111111111111"],
+    park: "11111111-1111-4111-8111-111111111111",
+  });
+  expect(forkTables()).toEqual(["park_threads", "pending_drops", "resume_claims"]);
+});
+
+test("T45: a fork too long, then its full replay too long: the replay keeps its one shrink and succeeds", async () => {
+  const { send, history } = await chat([
+    ...steps3().slice(0, 3),
+    { text: "x", fail: "too-long" },
+    { text: "y", fail: "too-long" },
+    { text: "after" },
+  ]);
+  expect((await send([...history, user("steer")])).text).toBe("after");
+  const launches = await read("launches.jsonl");
+  expect(launches.length).toBe(4);
+  expect(launches[1].argv).toContain("--fork-session");
+  for (const launch of launches.slice(2)) expect(launch.argv).not.toContain("--resume");
+  const dropped = await droppedEvents();
+  expect(dropped.map((e) => e.reason ?? e.outcome)).toEqual(["fork", "fork-failed-too-long"]);
+});
+
+test("T47: a late kept result hung under the dropped call never anchors the fork: full replay", async () => {
+  const { send, history } = await chat([
+    { text: "one" },
+    { text: "two", tool_calls: [{ name: "missing", arguments: "{}" }] },
+    { text: "two", tool_calls: valid, lateCheckpoint: true },
+    { text: "three (dropped)" },
+    { text: "after" },
+  ]);
+  const path = transcript(await parentSession());
+  const lines = (await readFile(path, "utf8")).trim().split("\n").map((l) => JSON.parse(l));
+  const [accepted] = await checkpointOf(2);
+  const droppedCall = lines.find((l) => l.type === "assistant" && l.message.content[0].input?.text === "three (dropped)");
+  for (const line of lines) if (line.uuid === accepted.uuid) line.parentUuid = droppedCall.uuid;
+  await writeFile(path, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+  await expectFullReplay("checkpoint-crossed", await send([...history, user("steer")]));
+});
+
+test("T25c: the pin moved during the read to an account that cannot serve: full replay, never a fork on the old one", async () => {
+  let key = "";
+  droppedAnswerTestHooks.afterRead = () => {
+    pinThreadAccount(key, "spare");
+    markLimited(listAccounts().find((a) => a.name === "spare")!, Date.now() + 3_600_000);
+  };
+  const { send, history, key: chatKey } = await chat(steps3());
+  key = chatKey;
+  await expectFullReplay("account", await send([...history, user("steer")]));
+});
+
+test("T46a: another copy that selected the source's row before the reservation cannot claim it after it: the fork goes ahead", async () => {
+  const { send, history } = await chat(steps3());
+  const parent = await parentSession();
+  const key = claude.sessionKey({ model: "sonnet", input: [], tools } as never);
+  let selected: unknown;
+  let claimed: unknown;
+  droppedAnswerTestHooks.beforeReserve = () => {
+    selected = inChild(`return s.findSessions(${JSON.stringify(key)}, 1e9).map((x) => x.sessionId);`);
+  };
+  droppedAnswerTestHooks.afterRead = () => {
+    claimed = inChild(`return s.claimContinuation(${JSON.stringify(parent)}, "copy-b", undefined, true, 60000);`);
+  };
+  await send([...history, user("steer")]);
+  expect(selected).toContain(parent);
+  expect(claimed).toBe(false);
+  await expectFork(1);
+  expect(rowsOf("resume_claims")).toEqual([]);
+  // Released, the source's retired row still never resumes, from any copy.
+  expect(inChild(`return s.claimContinuation(${JSON.stringify(parent)}, "copy-b", undefined, true, 60000);`)).toBe(false);
+});
+
+test("T46b: a claim another copy took on the source before the reservation stops the fork: full replay, the row still resumable", async () => {
+  const { send, history } = await chat(steps3());
+  const parent = await parentSession();
+  let claimed: unknown;
+  droppedAnswerTestHooks.beforeReserve = () => {
+    claimed = inChild(`return s.claimContinuation(${JSON.stringify(parent)}, "copy-b", undefined, true, 60000);`);
+  };
+  expect((await send([...history, user("steer")])).text).toBe("after");
+  expect(claimed).toBe(true);
+  expect((await lastLaunch()).argv).not.toContain("--resume");
+  expect((await read("inputs.jsonl")).at(-1).line).toContain("u1");
+  expect((await droppedEvents()).map((e) => [e.outcome, e.reason])).toEqual([["fallback", "chat-claimed"]]);
+  expect(storedSeen(parent)).toBeGreaterThan(0);
+  expect(rowsOf("pending_drops")).toEqual([]);
+  expect(pendingDrops()).toBe(0);
+});
+
+test("T46c: a reservation that throws never forks, and a later request that keeps the answer still resumes the source's row", async () => {
+  droppedAnswerTestHooks.beforeReserve = () => {
+    throw new Error("database is locked");
+  };
+  const { send, history, dropped } = await chat([...steps3(), { text: "four" }]);
+  const parent = await parentSession();
+  expect((await send([...history, user("steer")])).text).toBe("after");
+  expect((await droppedEvents()).map((e) => [e.outcome, e.reason])).toEqual([["fallback", "reservation-failed"]]);
+  expect(storedSeen(parent)).toBeGreaterThan(0);
+  droppedAnswerTestHooks.beforeReserve = undefined;
+  expect((await send([...history, ...echo(dropped, "u4")])).text).toBe("four");
+  expect(flag(await lastLaunch(), "--resume")).toBe(parent);
+  expect(rowsOf("resume_claims")).toEqual([]);
+});
+
+test("T46d: a stored resume of a chat another copy is deciding replays in full", async () => {
+  const key = crypto.randomUUID();
+  await script([{ text: "two" }, { text: "two" }]);
+  const planted = plantStored([user("u1")], 1, "one");
+  const input = [user("u1"), assistant("one"), user("u2")];
+  expect(inChild(`return s.reserveDrop(${JSON.stringify(key)}, ${JSON.stringify(crypto.randomUUID())}, "copy-b", 60000);`)).toBe("reserved");
+  await runClaude({ model: "sonnet", input, prompt_cache_key: key, tools } as never);
+  expect((await lastLaunch()).argv).not.toContain("--resume");
+  // Another chat resumes the same row: only the deciding chat is held off.
+  await runClaude({ model: "sonnet", input, prompt_cache_key: crypto.randomUUID(), tools } as never);
+  expect(flag(await lastLaunch(), "--resume")).toBe(planted);
+});
+
+test("T46e: while a turn continues a park live, another copy cannot reserve that chat's drop", async () => {
+  const { send, history, key, dropped } = await chat([{ text: "one" }, { text: "two", hold: true }], 1);
+  const parent = await parentSession();
+  const running = send([...history, ...echo(dropped, "u2")]);
+  for (let i = 0; i < 250 && (await read("inputs.jsonl")).length < 2; i++) await Bun.sleep(20);
+  const held = inChild(`return s.reserveDrop(${JSON.stringify(key)}, ${JSON.stringify(parent)}, "copy-b", 60000);`);
+  await writeFile(join(root, "release"), "");
+  expect((await running).text).toBe("two");
+  expect(held).toBe("claimed");
+  expect(rowsOf("resume_claims")).toEqual([]);
+});
+
+/** A chat of a sonnet park (W1) whose process is gone (its stored row, parked in this chat)
+ * and an opus park (W2) whose answer the steer drops. */
+async function withExitedOlderPark() {
+  const key = crypto.randomUUID();
+  await script([{ text: "two" }, { text: "three (dropped)" }, { text: "after" }, { text: "after" }]);
+  const send = (input: ResponseInputItem[], model = "opus") =>
+    runClaude({ model, input, prompt_cache_key: key, tools } as never) as Promise<Answer>;
+  const older = plantStored([user("u1")], 1, "one");
+  store.recordParkThread?.(older, key);
+  const history: ResponseInputItem[] = [user("u1"), assistant("one"), user("u2")];
+  history.push(...echo(await send(history), "u3"));
+  await send(history); // "three (dropped)"
+  return { key, send, history, older };
+}
+
+test("T31c: while a drop is pending, the chat's stored older park (its process gone) is not resumed: the side turn replays in full", async () => {
+  const { send, history, older } = await withExitedOlderPark();
+  let side: Promise<Answer> | undefined;
+  droppedAnswerTestHooks.afterRead = () => {
+    side = send([user("u1"), assistant("one"), user("side")], "sonnet");
+    return side.then(() => undefined);
+  };
+  await send([...history, user("steer")]);
+  expect((await side!).text).toBe("after");
+  const inputs = await read("inputs.jsonl");
+  const sideInput = inputs.find((i) => i.line.includes("side"));
+  expect(sideInput.line).toContain("u1");
+  const sideLaunch = (await read("launches.jsonl")).find((l) => l.session === sideInput.session);
+  expect(sideLaunch.argv).not.toContain("--resume");
+  expect(storedSeen(older)).toBeGreaterThan(0);
+  expect(pendingDrops()).toBe(0);
+});
+
+test("T31d: while a drop is pending, another copy cannot claim the chat's stored older park, even for another chat", async () => {
+  const { send, history, older } = await withExitedOlderPark();
+  let claimed: unknown;
+  droppedAnswerTestHooks.afterRead = () => {
+    claimed = inChild(`return s.claimContinuation(${JSON.stringify(older)}, "copy-b", "another-chat", true, 60000);`);
+  };
+  await send([...history, user("steer")]);
+  expect(claimed).toBe(false);
+  // After the release the same claim is taken.
+  expect(store.claimContinuation!(older, "copy-b", "another-chat", true, 60_000)).toBe(true);
+});
+test("T31e: a park records its chat for the stored row (switch on), so other copies know whose row it is", async () => {
+  const { key } = await chat(steps3(), 2);
+  const parent = await parentSession();
+  expect(rowsOf("park_threads")).toContainEqual({ session_id: parent, thread_id: key });
+  // Another chat's claim on that row is refused while this chat's drop is reserved.
+  expect(store.reserveDrop!(key, "some-other-source", "copy-a", 60_000)).toBe("reserved");
+  expect(inChild(`return s.claimContinuation(${JSON.stringify(parent)}, "copy-b", "another-chat", true, 60000);`)).toBe(false);
+});
+
+test("T48: no composer prediction forks the source while its drop is pending", async () => {
+  const { send, history, key, dropped } = await chat(steps3());
+  let outcome: unknown;
+  droppedAnswerTestHooks.afterRead = async () => {
+    outcome = await forkPrediction(key, new AbortController().signal, Date.now() + 2000, answerDigest(dropped.text));
+  };
+  await send([...history, user("steer")]);
+  expect(outcome).toEqual({ kind: "failed", reason: "no session" });
+  await expectFork(1);
+});
+
+for (const where of ["beforeForkLaunch", "beforeForkPrepare"] as const) {
+  test(`T50 (${where}): a fork that fails before its run replays in full once, at stage launch, and leaves no fork worker`, async () => {
+    const { send, history } = await chat([...steps3().slice(0, 3), { text: "replayed" }]);
+    droppedAnswerTestHooks[where] = () => {
+      throw new Error("boom");
+    };
+    expect((await send([...history, user("steer")])).text).toBe("replayed");
+    const dropped = await droppedEvents();
+    expect(dropped.map((e) => e.reason ?? e.outcome)).toEqual(["fork", "fork-failed-error"]);
+    expect(dropped[1].stage).toBe("launch");
+    expect(dropped[1].bytes).toBe(dropped[0].bytes);
+    // The closed fork process may write its launch line after the replay's: find the
+    // replay's launch by the session that took the full history.
+    const replay = (await read("inputs.jsonl")).at(-1);
+    expect(replay.line).toContain("u1");
+    const launches = await read("launches.jsonl");
+    expect(launches.find((l) => l.session === replay.session).argv).not.toContain("--resume");
+    // No input ever reached a fork process: only the replay ran.
+    const forkSessions = new Set(launches.filter((l) => l.argv.includes("--fork-session")).map((l) => l.session));
+    expect((await read("inputs.jsonl")).filter((i) => forkSessions.has(i.session))).toEqual([]);
+    if (where === "beforeForkLaunch") expect(forkSessions.size).toBe(0);
+    else expect((await events()).filter((e) => e.kind === "close" && e.reason === "error").length).toBe(1);
+  });
+}
+
+for (const where of ["duringRead", "afterRead"] as const) {
+  test(`T51 (${where}): a client that leaves while its drop is decided releases the reservation and launches nothing`, async () => {
+    const { history, key } = await chat(steps3());
+    const parent = await parentSession();
+    const controller = new AbortController();
+    let pendingAfterAbort = -1;
+    let rowsAfterAbort: unknown[] | undefined;
+    droppedAnswerTestHooks[where] = () => {
+      controller.abort();
+      pendingAfterAbort = pendingDrops();
+      rowsAfterAbort = rowsOf("pending_drops");
+    };
+    const launches = (await read("launches.jsonl")).length;
+    const inputs = (await read("inputs.jsonl")).length;
+    await expect(
+      (runClaude as unknown as Run)({ model: "sonnet", input: [...history, user("steer")], prompt_cache_key: key, tools }, undefined, controller.signal),
+    ).rejects.toThrow();
+    expect(pendingAfterAbort).toBe(0);
+    expect(rowsAfterAbort).toEqual([]);
+    await Bun.sleep(100);
+    expect((await read("launches.jsonl")).length).toBe(launches);
+    expect((await read("inputs.jsonl")).length).toBe(inputs);
+    expect((await droppedEvents()).map((e) => [e.outcome, e.reason])).toEqual([["fallback", "client-aborted"]]);
+    await expectRetired(parent);
+    expect(rowsOf("resume_claims")).toEqual([]);
+  });
+}
+
+test("T51c: a client that left before the reservation stands never reads the transcript, launches nothing and releases", async () => {
+  const { history, key } = await chat(steps3());
+  const parent = await parentSession();
+  const controller = new AbortController();
+  let read_ = false;
+  droppedAnswerTestHooks.beforeReserve = () => controller.abort();
+  droppedAnswerTestHooks.duringRead = () => void (read_ = true);
+  const launches = (await read("launches.jsonl")).length;
+  await expect(
+    (runClaude as unknown as Run)({ model: "sonnet", input: [...history, user("steer")], prompt_cache_key: key, tools }, undefined, controller.signal),
+  ).rejects.toThrow();
+  expect(read_).toBe(false);
+  expect((await read("launches.jsonl")).length).toBe(launches);
+  expect((await droppedEvents()).map((e) => [e.outcome, e.reason])).toEqual([["fallback", "client-aborted"]]);
+  expect(pendingDrops()).toBe(0);
+  expect(rowsOf("pending_drops")).toEqual([]);
+  await expectRetired(parent);
+});
+
+test("T52: a turn's claims are released when it ends, after success and after a failure", async () => {
+  const { send, history } = await chat([{ text: "one" }, { text: "two" }, { text: "x", fail: "error" }, { text: "y", fail: "error" }], 2);
+  // Two live continuations of the chat succeeded: nothing is still claimed.
+  expect(forkTables()).toContain("resume_claims");
+  expect(rowsOf("resume_claims")).toEqual([]);
+  history.push(assistant("two"), user("u3"));
+  await expect(send(history)).rejects.toThrow();
+  expect(rowsOf("resume_claims")).toEqual([]);
+});
+
+test("T53a: a claim a dead copy left on the chat stops a fork until it expires", async () => {
+  const { send, history, key } = await chat(steps3());
+  expect(store.claimContinuation!(crypto.randomUUID(), "dead-copy", key, false, 60_000)).toBe(true);
+  expect((await send([...history, user("steer")])).text).toBe("after");
+  expect((await lastLaunch()).argv).not.toContain("--resume");
+  expect((await droppedEvents()).map((e) => [e.outcome, e.reason])).toEqual([["fallback", "chat-claimed"]]);
+});
+
+test("T53b: an expired claim a dead copy left never stops a fork", async () => {
+  const { send, history, key } = await chat(steps3());
+  expect(store.claimContinuation!(crypto.randomUUID(), "dead-copy", key, false, -1000)).toBe(true);
+  await send([...history, user("steer")]);
+  await expectFork(1);
+});
+
+test("T54a: an expired reservation a dead copy left never blocks the chat: it continues live, then forks", async () => {
+  const { send, history, key, dropped } = await chat(steps3(), 2);
+  const parent = await parentSession();
+  expect(store.reserveDrop!(key, crypto.randomUUID(), "dead-copy", -1000)).toBe("reserved");
+  history.push(...echo(dropped, "u3"));
+  expect((await send(history)).text).toBe("three (dropped)");
+  expect((await read("inputs.jsonl")).at(-1).session).toBe(parent);
+  await send([...history, user("steer")]);
+  await expectFork(1);
+});
+
+test("T54b: a live reservation is never ignored early: another copy's claim on the chat is refused during the read", async () => {
+  const { send, history, key } = await chat(steps3());
+  let claimed: unknown;
+  droppedAnswerTestHooks.afterRead = () => {
+    claimed = inChild(`return s.claimContinuation(${JSON.stringify(crypto.randomUUID())}, "copy-b", ${JSON.stringify(key)}, false, 60000);`);
+  };
+  await send([...history, user("steer")]);
+  expect(claimed).toBe(false);
+  await expectFork(1);
+});
+
+test("T54c: a read that outlives its reservation never forks: full replay", async () => {
+  process.env.PROXY_DROPPED_ANSWER_RESERVE_MS = "300";
+  const { send, history } = await chat(steps3());
+  droppedAnswerTestHooks.duringRead = () => Bun.sleepSync(400);
+  await expectFullReplay("reservation-expired", await send([...history, user("steer")]));
+});
+
+test("T49: keepwarm never pings a source reserved for its drop: it stops the streak", async () => {
+  const savedToday = process.env.TODAY_DB_PATH;
+  const engine = crypto.randomUUID();
+  process.env.TODAY_DB_PATH = join(root, "today.sqlite");
+  const today = new Database(process.env.TODAY_DB_PATH);
+  today.exec("CREATE TABLE threads (thread_id TEXT PRIMARY KEY, engine_thread_id TEXT, title TEXT, archived INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER)");
+  today.exec("CREATE TABLE engine_bindings (engine_thread_id TEXT, thread_id TEXT, bound_at_ms INTEGER)");
+  today.query("INSERT INTO threads (thread_id, engine_thread_id, title) VALUES (?, ?, 'Bubble')").run(BUBBLE, engine);
+  today.close();
+  resetKeepwarm();
+  try {
+    await tickKeepwarm(Date.now()); // learns Bubble's engine, as the proxy's first check does
+    const { send, history } = await chat(steps3(), 3, user("u1"), { prompt_cache_key: engine });
+    const parked = Date.now();
+    let outcome: unknown;
+    droppedAnswerTestHooks.afterRead = async () => {
+      outcome = await tickKeepwarm(parked + 51 * 60_000);
+    };
+    await send([...history, user("steer")]);
+    expect(outcome).toBe("stopped:dropped-answer");
+    await expectFork(1);
+    // Keepwarm launched nothing of its own.
+    expect((await read("launches.jsonl")).filter((l) => l.argv.includes("--no-session-persistence"))).toEqual([]);
+  } finally {
+    resetKeepwarm();
+    if (savedToday === undefined) delete process.env.TODAY_DB_PATH;
+    else process.env.TODAY_DB_PATH = savedToday;
+  }
 });

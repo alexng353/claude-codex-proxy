@@ -255,8 +255,9 @@ export type PerpetualPlan = {
   run(runClaude: PerpetualRunner, signal?: AbortSignal): Promise<ProxyOutput>;
 };
 
-/** runClaude: one call per lookup hop, all sharing the Codex request's text latch. */
-export type PerpetualRunner = (request: ResponsesRequest, text: TextLatch) => Promise<ProxyOutput>;
+/** runClaude: one call per lookup hop, all sharing the Codex request's text latch and,
+ * when it has one, the client's signal. */
+export type PerpetualRunner = (request: ResponsesRequest, text: TextLatch, signal?: AbortSignal) => Promise<ProxyOutput>;
 
 /**
  * The perpetual form of a request, or undefined to pass it through untouched:
@@ -522,7 +523,7 @@ class Turn {
     runClaude: PerpetualRunner,
     signal?: AbortSignal,
   ): Promise<ProxyOutput> {
-    const output = await this.hops(first, anchor, runClaude);
+    const output = await this.hops(first, anchor, runClaude, signal);
     // An interrupted turn's answer never reaches Codex, so it is never echoed
     // and the old path never logged it either.
     if (output.toolCalls.length === 0 && output.text && !signal?.aborted)
@@ -539,13 +540,14 @@ class Turn {
     first: ResponsesRequest,
     anchor: string,
     runClaude: PerpetualRunner,
+    signal?: AbortSignal,
   ): Promise<ProxyOutput> {
     let request = first;
     // One latch for the whole Codex request: a hop's text went to the store, not to
     // Codex as the answer, so a later hop must not convert (Hypatia-pntcf2-r1 H1).
     const text = newTextLatch();
     for (let hop = 1; ; hop++) {
-      const output = await runClaude(request, text);
+      const output = await runClaude(request, text, signal);
       const local = output.toolCalls.filter((call) => call.name === ZOOM_TOOL || call.name === DATE_TOOL);
       if (local.length === 0) return output;
       if (hop > LOCAL_HOP_STOP) {

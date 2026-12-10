@@ -103,6 +103,9 @@ export type DroppedAnswerReason =
   | "agent-identity"
   | "tools" // the base tool registry
   | "reservation-failed" // retiring the park's stored session failed: no fork without it
+  | "chat-claimed" // a turn of the chat, or a resume of the source, held a claim when the reservation was tried (any proxy copy)
+  | "reservation-expired" // the read outlived the reservation's expiry: other copies may already ignore it
+  | "client-aborted" // the client left during the read: nothing is launched
   | "fork-check-error" // the read or a check threw
   | "prev-prefix" // the history no longer extends the kept answer (a hash collision only)
   | "transcript-unreadable" // no transcript file, or reading it failed
@@ -118,13 +121,15 @@ export type DroppedAnswerReason =
   | "checkpoint-text" // that checkpoint's text is not exactly the kept answer's
   | "checkpoint-not-earlier" // that checkpoint is the latest one
   | "checkpoint-ancestry" // its parent chain misses its own call entry, or leaves the file before an explicit null root
+  | "checkpoint-crossed" // between the result and its own call the chain holds more than assistant entries (a later turn)
   | "fork-failed-failover" // the fork's account refused the turn: replayed in full on the next
   | "fork-failed-error" // the fork's run failed or its output was not structured: replayed in full once
   | "fork-failed-too-long"; // the fork's prompt was too long: replayed in full
 
-/** Where an abandoned fork failed: its own run, a later step of its turn (a correction) on
- * a healthy account, or a later step that moved the request to another account. */
-export type ForkFailedStage = "run" | "correction" | "account";
+/** Where an abandoned fork failed: its launch or prompt preparation (before any run), its
+ * own run, a later step of its turn (a correction) on a healthy account, or a later step
+ * that moved the request to another account. */
+export type ForkFailedStage = "launch" | "run" | "correction" | "account";
 
 /**
  * A request extended a parked worker's history without its last answer: Codex dropped

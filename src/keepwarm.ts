@@ -78,6 +78,8 @@ export type KeepwarmWorker = {
   /** The account's credentials changed since spawn (claimWorker closes such a worker). */
   authChanged(): boolean;
   close(reason: CloseReason): void;
+  /** Reserved for a dropped-answer decision (claude.ts): never pinged meanwhile. */
+  isReserved?(): boolean;
 };
 
 /** A worker parked for `threadId` (an engine id). */
@@ -238,6 +240,7 @@ export const keepwarmTestHooks: { afterCheckpoint?: () => void } = {};
 function blocked(current: Streak, now: number): string | undefined {
   if (!enabled()) return end("disabled"), "stopped:disabled";
   if (current.worker.isClosed()) return end("worker-closed"), "stopped:worker-closed";
+  if (current.worker.isReserved?.()) return end("dropped-answer"), "stopped:dropped-answer";
   if (now - current.parkedAt >= stopAfterMs()) return end("12h"), "stopped:12h";
   // As claimWorker would: a worker on a limited or re-authed account is closed.
   if (current.worker.authChanged() || isUnavailable(current.account, now) || isOverWeeklyCap(current.account, now))

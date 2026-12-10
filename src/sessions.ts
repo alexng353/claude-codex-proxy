@@ -527,6 +527,124 @@ export function retireStoredSession(sessionId: string): void {
   open().query("UPDATE sessions SET seen_count = 0 WHERE session_id = ?").run(sessionId);
 }
 
+/*
+ * The dropped-answer fork's cross-process state (claude.ts), shared by every proxy copy
+ * through this file. Created and written only with PROXY_DROPPED_ANSWER_FORK on: with it
+ * off, none of these tables exists or is touched, and older proxy code ignores them.
+ * - pending_drops: a chat whose dropped answer is being decided, until expires_at.
+ * - park_threads: the chat each park's stored session belongs to.
+ * - resume_claims: a turn that continues a park (live or stored) of a chat, from its claim
+ *   until the turn ends, or until expires_at for a process that died holding it.
+ * Each check and write below runs in one BEGIN IMMEDIATE transaction, so SQLite orders a
+ * reservation against every claim: whichever commits first, the other sees it.
+ */
+let forkTablesOf: Database | undefined;
+function forkDb(): Database {
+  const database = open();
+  if (forkTablesOf === database) return database;
+  database.exec(`CREATE TABLE IF NOT EXISTS pending_drops (
+    thread_id TEXT PRIMARY KEY,
+    source_session TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+  )`);
+  database.exec(`CREATE TABLE IF NOT EXISTS park_threads (
+    session_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL
+  )`);
+  database.exec(`CREATE TABLE IF NOT EXISTS resume_claims (
+    session_id TEXT NOT NULL,
+    holder TEXT NOT NULL,
+    thread_id TEXT,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (session_id, holder)
+  )`);
+  forkTablesOf = database;
+  return database;
+}
+
+/** The fork's tables, for tests: which exist in the database now. */
+export function forkTablesPresent(): string[] {
+  return (open().query("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('pending_drops', 'park_threads', 'resume_claims') ORDER BY name").all() as Array<{ name: string }>).map((row) => row.name);
+}
+
+/** A park of `threadId` saved `sessionId`'s row (switch on only). */
+export function recordParkThread(sessionId: string, threadId: string): void {
+  forkDb()
+    .query(`INSERT INTO park_threads (session_id, thread_id) VALUES (?, ?)
+      ON CONFLICT(session_id) DO UPDATE SET thread_id = excluded.thread_id`)
+    .run(sessionId, threadId);
+}
+
+const dropPendingSql = "SELECT 1 FROM pending_drops WHERE thread_id = ? AND expires_at > ?";
+
+/** A live (unexpired) reservation holds `threadId`, from any proxy copy. */
+export function dropPending(threadId: string, now = Date.now()): boolean {
+  return forkDb().query(dropPendingSql).get(threadId, now) !== null;
+}
+
+export type DropReservation = "reserved" | "pending" | "claimed";
+
+/**
+ * Reserve `threadId`'s drop of `sourceSession` for `owner` until now + ttlMs, and retire the
+ * source's stored row, in one transaction. "pending": another live reservation holds the
+ * chat. "claimed": a turn holds an unexpired claim on the source or on any park of the
+ * chat (it continues the chat now). Neither of those writes anything.
+ */
+export function reserveDrop(threadId: string, sourceSession: string, owner: string, ttlMs: number, now = Date.now()): DropReservation {
+  const database = forkDb();
+  return database.transaction((): DropReservation => {
+    const held = database.query("SELECT owner FROM pending_drops WHERE thread_id = ? AND expires_at > ?").get(threadId, now) as { owner: string } | null;
+    if (held && held.owner !== owner) return "pending";
+    const claimed = database.query("SELECT 1 FROM resume_claims WHERE expires_at > ? AND (session_id = ? OR thread_id = ?)").get(now, sourceSession, threadId);
+    if (claimed !== null) return "claimed";
+    database.query(`INSERT INTO pending_drops (thread_id, source_session, owner, expires_at) VALUES (?, ?, ?, ?)
+      ON CONFLICT(thread_id) DO UPDATE SET source_session = excluded.source_session, owner = excluded.owner, expires_at = excluded.expires_at`)
+      .run(threadId, sourceSession, owner, now + ttlMs);
+    database.query("UPDATE sessions SET seen_count = 0 WHERE session_id = ?").run(sourceSession);
+    return "reserved";
+  }).immediate();
+}
+
+/** End `owner`'s reservation of `threadId` (a no-op once ended or taken over). */
+export function releaseDrop(threadId: string, owner: string): void {
+  forkDb().query("DELETE FROM pending_drops WHERE thread_id = ? AND owner = ?").run(threadId, owner);
+}
+
+/**
+ * Claim the continuation of `sessionId` for `holder`, a turn of `threadId` (if any), until
+ * now + ttlMs. Refused (false, nothing written) when a live reservation holds that chat or
+ * the chat the session was parked in, or, for a stored resume, when the row is retired.
+ */
+export function claimContinuation(
+  sessionId: string,
+  holder: string,
+  threadId: string | undefined,
+  stored: boolean,
+  ttlMs: number,
+  now = Date.now(),
+): boolean {
+  const database = forkDb();
+  return database.transaction((): boolean => {
+    if (stored) {
+      const row = database.query("SELECT seen_count FROM sessions WHERE session_id = ?").get(sessionId) as { seen_count: number } | null;
+      if (!row || row.seen_count <= 0) return false;
+    }
+    if (threadId !== undefined && database.query(dropPendingSql).get(threadId, now) !== null) return false;
+    const parked = database.query("SELECT thread_id FROM park_threads WHERE session_id = ?").get(sessionId) as { thread_id: string } | null;
+    if (parked && database.query(dropPendingSql).get(parked.thread_id, now) !== null) return false;
+    database.query(`INSERT INTO resume_claims (session_id, holder, thread_id, expires_at) VALUES (?, ?, ?, ?)
+      ON CONFLICT(session_id, holder) DO UPDATE SET thread_id = excluded.thread_id, expires_at = excluded.expires_at`)
+      .run(sessionId, holder, threadId ?? null, now + ttlMs);
+    return true;
+  }).immediate();
+}
+
+/** End every claim `holder` took. */
+export function releaseClaims(holder: string): void {
+  forkDb().query("DELETE FROM resume_claims WHERE holder = ?").run(holder);
+}
+
 /** A completed StructuredOutput answer: its checkpoint (the uuid of the entry holding
  * the call's successful tool_result), the call's tool_use id, the answer's text, and the
  * uuid of the entry that made the call (undefined when that entry has none). */
@@ -543,8 +661,27 @@ export type TranscriptFailure =
  * there is no file). `parents` maps every entry's uuid to its parent's: null for an explicit
  * null parentUuid (a root), undefined when the entry has no parentUuid key (never a root). */
 export type TranscriptEvidence =
-  | { ok: true; bytes: number; checkpoints: TranscriptCheckpoint[]; parents: Map<string, string | null | undefined> }
+  | {
+      ok: true;
+      bytes: number;
+      checkpoints: TranscriptCheckpoint[];
+      parents: Map<string, string | null | undefined>;
+      kinds: Map<string, EntryKind>;
+    }
   | { ok: false; bytes: number; reason: TranscriptFailure };
+
+/** What a transcript entry is: a user message, a user entry holding tool results, an
+ * assistant entry with a tool call, another assistant entry, or anything else. */
+export type EntryKind = "user" | "tool-result" | "call" | "assistant" | "other";
+
+function entryKind(entry: { type?: unknown; isApiErrorMessage?: unknown; message?: { content?: unknown } }): EntryKind {
+  const content = entry.message?.content;
+  const blocks = Array.isArray(content) ? (content as Array<{ type?: unknown }>) : [];
+  if (entry.type === "assistant" && !entry.isApiErrorMessage)
+    return blocks.some((block) => block?.type === "tool_use") ? "call" : "assistant";
+  if (entry.type === "user") return blocks.some((block) => block?.type === "tool_result") ? "tool-result" : "user";
+  return "other";
+}
 
 /** Lines parsed between yields to the event loop. */
 const YIELD_BYTES = 1 << 20;
@@ -612,6 +749,7 @@ export async function readTranscriptEvidence(
   const malformed = { ok: false, bytes, reason: "transcript-malformed" } as const;
   const outputs = new Map<string, { text: string; callUuid: string | undefined }>();
   const parents = new Map<string, string | null | undefined>();
+  const kinds = new Map<string, EntryKind>();
   const checkpoints: TranscriptCheckpoint[] = [];
   let sinceYield = 0;
   for (const line of lines) {
@@ -633,6 +771,7 @@ export async function readTranscriptEvidence(
       const parent = "parentUuid" in entry ? entry.parentUuid : undefined;
       if (parent !== undefined && parent !== null && typeof parent !== "string") return malformed;
       parents.set(entry.uuid, parent);
+      kinds.set(entry.uuid, entryKind(entry));
     }
     const content = entry.message?.content;
     if (!Array.isArray(content)) continue;
@@ -649,7 +788,7 @@ export async function readTranscriptEvidence(
       }
     }
   }
-  return { ok: true, bytes, checkpoints, parents };
+  return { ok: true, bytes, checkpoints, parents, kinds };
 }
 
 /**

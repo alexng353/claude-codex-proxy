@@ -55,3 +55,25 @@ test("forkPoint: the chain must pass through the checkpoint's own call entry", (
   // A call entry the reader could not name never counts as passed.
   expect(forkPoint([one, { ...two, callUuid: undefined }, dropped], "t2", "two", intact)).toEqual({ reason: "checkpoint-ancestry", checkpoint: "b" });
 });
+
+/** What the reader names each entry of `intact`: results, their calls, a user root. */
+const kinds = new Map<string, "user" | "tool-result" | "call" | "assistant" | "other">([
+  ["r", "user"],
+  ...["a", "b", "b2", "c", "r2"].flatMap((id) => [[id, "tool-result"], [`call-${id}`, "call"]] as Array<[string, "tool-result" | "call"]>),
+]);
+
+test("forkPoint (H3): only assistant entries may stand between the checkpoint and its own call", () => {
+  expect(forkPoint([one, two, dropped], "t2", "two", intact, kinds)).toEqual({ checkpoint: "b" });
+  // Thinking or text the model wrote before the result: still the same turn.
+  const thought = new Map(intact).set("b", "th").set("th", "call-b");
+  expect(forkPoint([one, two, dropped], "t2", "two", thought, new Map(kinds).set("th", "assistant"))).toEqual({ checkpoint: "b" });
+  // The result hung under the dropped call, whose chain still reaches the kept call.
+  const underDropped = new Map(intact).set("b", "call-c").set("call-c", "call-b");
+  expect(forkPoint([one, two, dropped], "t2", "two", underDropped, kinds)).toEqual({ reason: "checkpoint-crossed", checkpoint: "b" });
+  // ...or under the next user turn.
+  const underNext = new Map(intact).set("b", "u3").set("u3", "call-b");
+  expect(forkPoint([one, two, dropped], "t2", "two", underNext, new Map(kinds).set("u3", "user"))).toEqual({ reason: "checkpoint-crossed", checkpoint: "b" });
+  // Assistant entries only, but never the own call: the ancestry rule still holds.
+  const strayAssistant = new Map(intact).set("b", "th").set("th", null);
+  expect(forkPoint([one, two, dropped], "t2", "two", strayAssistant, new Map(kinds).set("th", "assistant"))).toEqual({ reason: "checkpoint-ancestry", checkpoint: "b" });
+});

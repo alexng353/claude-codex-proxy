@@ -14,8 +14,13 @@
  * end at an entry whose parentUuid is an explicit null, through entries the file holds:
  * a transcript missing part of the history the fork would resume, or a result hung on
  * another branch, never anchors one.
+ *
+ * Between the kept result and its own call the chain may hold only assistant entries
+ * without a tool call (a split message). Anything else there (a user message, another
+ * call, its results) means the result was hung under a later turn, such as the dropped
+ * call itself: resuming there would carry the dropped answer, so it never anchors one.
  */
-import type { TranscriptCheckpoint } from "./sessions";
+import type { EntryKind, TranscriptCheckpoint } from "./sessions";
 import type { DroppedAnswerReason } from "./worker-events";
 
 type ForkPoint = { checkpoint: string } | { reason: DroppedAnswerReason; checkpoint?: string };
@@ -24,12 +29,16 @@ type ForkPoint = { checkpoint: string } | { reason: DroppedAnswerReason; checkpo
  * @param answerId the kept answer's accepted StructuredOutput tool_use id
  * @param answer the kept answer as the model wrote it
  * @param parents every transcript entry's parent uuid (null at a root; undefined: no key)
+ * @param kinds every transcript entry's kind (readTranscriptEvidence names every entry it
+ *   parents); an entry it does not name is left to the ancestry check, which then fails
+ *   unless the chain still passes the checkpoint's own call
  */
 export function forkPoint(
   checkpoints: TranscriptCheckpoint[],
   answerId: string | undefined,
   answer: string | undefined,
   parents: ReadonlyMap<string, string | null | undefined>,
+  kinds: ReadonlyMap<string, EntryKind> = new Map(),
 ): ForkPoint {
   if (answerId === undefined) return { reason: "no-answer-id" };
   if (answer === undefined) return { reason: "no-raw-answer" };
@@ -47,6 +56,8 @@ export function forkPoint(
     if (seen.has(at) || !parents.has(at)) return broken;
     seen.add(at);
     if (own.callUuid !== undefined && at === own.callUuid) passedCall = true;
+    else if (!passedCall && at !== own.uuid && kinds.has(at) && kinds.get(at) !== "assistant")
+      return { reason: "checkpoint-crossed", checkpoint: own.uuid };
     const parent = parents.get(at);
     // A missing key is not a root: only an explicit null ends the chain.
     if (parent === undefined) return broken;

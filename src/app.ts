@@ -243,7 +243,7 @@ export async function handleRequest(request: Request, peer?: string): Promise<Re
     // every other request goes to Claude exactly as before.
     const prepared = preloadSkills(activity.request);
     const perpetual = await preparePerpetualWaiting(prepared, { signal: request.signal });
-    const claude = perpetual ? await perpetual.run(runClaude, request.signal) : await runClaude(prepared);
+    const claude = perpetual ? await perpetual.run(runClaude, request.signal) : await runClaude(prepared, undefined, request.signal);
     // Scratch wall: a declared reader's /tmp writes are refused, and after its final
     // answer its /tmp leftovers are reported (never moved), off the request path.
     // Chats without a declared root: unchanged.
