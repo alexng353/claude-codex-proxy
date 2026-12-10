@@ -1,6 +1,8 @@
 /**
  * The Codex spawn cap (q spawn-agent-codex-cap; Alex, Dec 1): no new Codex workers
- * or gpt/OpenAI reviewers while Codex weekly use is at or over 80%.
+ * or gpt/OpenAI reviewers while Codex weekly use is at or over its cap: 80%, rising
+ * to 95% over the last 24 h before the weekly reset (Alex, Dec 9), so allowance
+ * about to expire gets used.
  *
  * Today's daemon already refuses an agent's Codex create_thread at the cap
  * (codex-cap-guard, today e2c8ee30). A Claude turn can still start a Codex
@@ -19,8 +21,8 @@
  * the cap, so a gpt/codex spawn is refused then too (fail closed).
  *
  * Each refusal logs one `codexSpawnRefused` line; every CODEX_CAP_HEARTBEAT_MS
- * (10 min) one `codexCapHeartbeat` line gives Codex weekly %, and the agent Codex
- * starts and refusals since the previous line.
+ * (10 min) one `codexCapHeartbeat` line gives Codex weekly %, the cap in force, and
+ * the agent Codex starts and refusals since the previous line.
  */
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -29,8 +31,12 @@ import { STRIPPED_ENV } from "./claude-env";
 import { requestTools, toolDescriptors } from "./request";
 import type { ResponsesRequest } from "./types";
 
-/** The daemon's CODEX_WEEKLY_CAP (model_policy.rs): Alex's Dec 1 cap. */
+/** The daemon's CODEX_WEEKLY_CAP (model_policy.rs): Alex's Dec 1 cap, until a day before the reset. */
 export const CODEX_WEEKLY_CAP = 80;
+/** The daemon's CODEX_WEEKLY_CAP_AT_RESET: what the cap rises to by the reset. */
+const CODEX_WEEKLY_CAP_AT_RESET = 95;
+/** The daemon's CODEX_CAP_RISE_MS: how long before the reset the cap starts to rise. */
+const CODEX_CAP_RISE_MS = 24 * 60 * 60_000;
 /** The daemon's MAX_USAGE_AGE_MS: an older report is stale. */
 const MAX_USAGE_AGE_MS = 30 * 60_000;
 /** A Claude account under this much weekly headroom is not suggested (daemon MIN_WEEKLY_HEADROOM). */
@@ -109,6 +115,16 @@ function codexWeekly(reading: UsageReading, now: number): Weekly {
   return { ok: true, used: week.used, reset: week.reset };
 }
 
+/**
+ * The cap in force now. The daemon's codex_weekly_cap is the same expression; change
+ * both. Only a live report with a reset still ahead can raise it above CODEX_WEEKLY_CAP.
+ */
+function weeklyCap(weekly: Weekly, now: number): number {
+  if (!weekly.ok || weekly.reset === undefined || weekly.reset <= now) return CODEX_WEEKLY_CAP;
+  const left = Math.min((weekly.reset - now) / CODEX_CAP_RISE_MS, 1);
+  return CODEX_WEEKLY_CAP_AT_RESET - (CODEX_WEEKLY_CAP_AT_RESET - CODEX_WEEKLY_CAP) * left;
+}
+
 /** Live Claude accounts with weekly headroom, least used first: "claude-work 32%, claude-default 49% used". */
 function claudeHeadroom(reading: UsageReading, now: number): string {
   if (!reading.accounts) return "Claude accounts not read";
@@ -130,10 +146,11 @@ export function isCodexModel(model: unknown): model is string {
 export function spawnRefusal(model: string, reading: UsageReading, now: number): Refusal | undefined {
   if (!isCodexModel(model)) return undefined;
   const weekly = codexWeekly(reading, now);
-  if (weekly.ok && weekly.used < CODEX_WEEKLY_CAP) return undefined;
+  const cap = weeklyCap(weekly, now);
+  if (weekly.ok && weekly.used < cap) return undefined;
   const why = weekly.ok
-    ? `Codex weekly is ${round(weekly.used)}% (cap ${CODEX_WEEKLY_CAP}%), ${weekly.reset === undefined ? "reset unknown" : `resets in ${duration(weekly.reset - now)}`}`
-    : `Codex weekly usage is ${weekly.reason} (${weekly.why}), which counts as over the ${CODEX_WEEKLY_CAP}% cap`;
+    ? `Codex weekly is ${round(weekly.used)}% (cap ${round(cap)}%), ${weekly.reset === undefined ? "reset unknown" : `resets in ${duration(weekly.reset - now)}`}`
+    : `Codex weekly usage is ${weekly.reason} (${weekly.why}), which counts as over the ${round(cap)}% cap`;
   const text = `spawn_agent refused for model ${model}: ${why}; name a claude-* model (${claudeHeadroom(reading, now)}) or omit model.`;
   return weekly.ok ? { reason: "over_cap", percent: round(weekly.used), text } : { reason: weekly.reason, text };
 }
@@ -258,7 +275,7 @@ export async function codexSpawnCorrection(
           model,
           reason: refusal.reason,
           codexWeeklyPercent: refusal.percent ?? null,
-          capPercent: CODEX_WEEKLY_CAP,
+          capPercent: round(weeklyCap(weekly, now)),
           resetsAt: weekly.ok && weekly.reset !== undefined ? new Date(weekly.reset).toISOString() : null,
         },
       }),
@@ -280,6 +297,7 @@ export function noteAgentCodexStarts(request: ResponsesRequest, calls: readonly 
 
 export type Heartbeat = {
   codexWeeklyPercent: number | null;
+  capPercent: number;
   codexUsage: string;
   agentCodexStarts: number;
   refusals: number;
@@ -293,6 +311,7 @@ export async function codexCapHeartbeat(): Promise<Heartbeat> {
   const weekly = codexWeekly(reading, now);
   const beat: Heartbeat = {
     codexWeeklyPercent: weekly.ok ? round(weekly.used) : null,
+    capPercent: round(weeklyCap(weekly, now)),
     codexUsage: weekly.ok ? "ok" : `${weekly.reason}: ${weekly.why}`,
     agentCodexStarts: counters.starts,
     refusals: counters.refusals,
