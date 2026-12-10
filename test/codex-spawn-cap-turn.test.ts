@@ -8,7 +8,7 @@ import type { ResponsesRequest } from "../src/types";
 
 // The Codex spawn cap (q spawn-agent-codex-cap, Alex Dec 1): a Claude turn's
 // spawn_agent with a gpt-*/codex-* model is answered locally with a tool error while
-// Codex weekly is at or over 80%, or its usage is stale or unreadable. Usage comes
+// Codex weekly is at or over its cap (80%, rising to 95% over the last day), or its usage is stale or unreadable. Usage comes
 // from a fake `today-daemon read-usage`, the same command the proxy runs live.
 
 type Call = { name: string; arguments: string };
@@ -104,7 +104,7 @@ async function fakeDaemon(usage: Usage | null): Promise<{ calls: () => Promise<n
         provider: "codex",
         key: "91a4",
         name: "Main · pro",
-        windows: [{ label: "week", used_percent: usage.codex ?? 88, resets_at_ms: now + (usage.resetInMs ?? 15 * H + 30_000) }],
+        windows: [{ label: "week", used_percent: usage.codex ?? 88, resets_at_ms: now + (usage.resetInMs ?? 39 * H + 30_000) }],
         observed_at_ms: now - (usage.observedAgoMs ?? M),
       },
     ],
@@ -144,7 +144,7 @@ test("gpt-6.1-sol at 85% is refused locally with the %, the reset and the Claude
   expect(messages[1]).toContain("<tool_error>");
   expect(messages[1]).toContain("No tool calls were executed.");
   expect(messages[1]).toContain(
-    "spawn_agent refused for model gpt-6.1-sol: Codex weekly is 85% (cap 80%), resets in 15h0m; " +
+    "spawn_agent refused for model gpt-6.1-sol: Codex weekly is 85% (cap 80%), resets in 1d15h; " +
       "name a claude-* model (claude-work 32%, claude-default 49% used) or omit model.",
   );
   expect(refusals()).toEqual([
@@ -161,6 +161,21 @@ test("at exactly 80% a gpt spawn is refused (>=, not >)", async () => {
   const output = await ask();
   expect(calls(output)).toEqual([spawn("claude-opus-5-5")]);
   expect((await fake.messages())[1]).toContain("Codex weekly is 80% (cap 80%)");
+});
+
+test("4 h before the reset the cap is 92.5%: a gpt spawn at 92% goes out, at 93% it is refused", async () => {
+  await fakeDaemon({ codex: 92, resetInMs: 4 * H + 30_000 });
+  const under = await fakeClaude([{ text: "", tool_calls: [spawn("gpt-6.1-sol")] }]);
+  expect(calls(await ask())).toEqual([spawn("gpt-6.1-sol")]);
+  expect(await under.messages()).toHaveLength(1);
+  closeIdleWorkers();
+  await fakeDaemon({ codex: 93, resetInMs: 4 * H + 30_000 });
+  const over = await fakeClaude([
+    { text: "", tool_calls: [spawn("gpt-6.1-sol")] },
+    { text: "", tool_calls: [spawn()] },
+  ]);
+  expect(calls(await ask())).toEqual([spawn()]);
+  expect((await over.messages())[1]).toContain("Codex weekly is 93% (cap 92.5%), resets in 4h0m; ");
 });
 
 test("gpt-6.1-sol at 70% passes unchanged", async () => {
