@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -520,69 +521,106 @@ export function deleteTranscript(sessionId: string): void {
   }
 }
 
+/** A stored session whose park was retired (dropped-answer.ts): no request may resume
+ * it again. The row stays, so pruning still deletes its transcript. */
+export function retireStoredSession(sessionId: string): void {
+  open().query("UPDATE sessions SET seen_count = 0 WHERE session_id = ?").run(sessionId);
+}
+
 /** A completed StructuredOutput answer: its checkpoint (the uuid of the entry holding
  * the call's successful tool_result), the call's tool_use id, and the answer's text. */
 export type TranscriptCheckpoint = { uuid: string; toolUseId: string; text: string };
 
-/** Claude Code's transcript file of a session, if it has written one. */
-export function transcriptPath(sessionId: string): string | undefined {
-  if (!UUID.test(sessionId)) return undefined;
-  try {
-    const projects = claudeProjectsDir();
-    if (!existsSync(projects)) return undefined;
-    for (const project of readdirSync(projects)) {
-      const path = join(projects, project, `${sessionId}.jsonl`);
-      if (existsSync(path)) return path;
-    }
-  } catch {}
-  return undefined;
-}
+export type TranscriptFailure =
+  | "transcript-unreadable"
+  | "transcript-too-large"
+  | "transcript-partial"
+  | "transcript-malformed";
 
-/** The transcript's size now: 0 when it is missing or unreadable. */
-export function transcriptBytes(path: string | undefined): number {
-  if (!path) return 0;
-  try {
-    return statSync(path).size;
-  } catch {
-    return 0;
-  }
-}
+/** What a whole transcript shows, or why it cannot be trusted; `bytes` is its size (0 when
+ * there is no file). `parents` maps every entry's uuid to its parent's (null at a root). */
+export type TranscriptEvidence =
+  | { ok: true; bytes: number; checkpoints: TranscriptCheckpoint[]; parents: Map<string, string | null> }
+  | { ok: false; bytes: number; reason: TranscriptFailure };
+
+/** Lines parsed between yields to the event loop. */
+const YIELD_BYTES = 1 << 20;
 
 /**
- * Every completed StructuredOutput in the transcript, oldest first: one entry per
- * successful tool_result of a StructuredOutput call. Undefined when the file is missing
- * or unreadable.
+ * Reads a session's whole transcript without blocking the event loop, at most `maxBytes`
+ * of it, and fails closed: a missing file, one over the cap, a last line cut short, any
+ * line that is not a JSON object, a repeated uuid, or a StructuredOutput call without
+ * string `id` and `input.text` means the transcript cannot anchor a fork.
  */
-export function transcriptCheckpoints(sessionId: string): TranscriptCheckpoint[] | undefined {
-  const path = transcriptPath(sessionId);
-  if (!path) return undefined;
+export async function readTranscriptEvidence(sessionId: string, maxBytes: number): Promise<TranscriptEvidence> {
+  const unreadable = { ok: false, bytes: 0, reason: "transcript-unreadable" } as const;
+  if (!UUID.test(sessionId)) return unreadable;
+  let path: string | undefined;
+  let bytes = 0;
+  try {
+    for (const project of await readdir(claudeProjectsDir())) {
+      const candidate = join(claudeProjectsDir(), project, `${sessionId}.jsonl`);
+      try {
+        bytes = (await stat(candidate)).size;
+      } catch {
+        continue;
+      }
+      path = candidate;
+      break;
+    }
+  } catch {
+    return unreadable;
+  }
+  if (!path) return unreadable;
+  if (bytes > maxBytes) return { ok: false, bytes, reason: "transcript-too-large" };
   let data: string;
   try {
-    data = readFileSync(path, "utf8");
+    // Exactly the bytes measured: a line appended since then is not read.
+    data = await Bun.file(path).slice(0, bytes).text();
   } catch {
-    return undefined;
+    return { ...unreadable, bytes };
   }
+  if (data !== "" && !data.endsWith("\n")) return { ok: false, bytes, reason: "transcript-partial" };
+  const malformed = { ok: false, bytes, reason: "transcript-malformed" } as const;
   const outputs = new Map<string, string>();
-  const found: TranscriptCheckpoint[] = [];
-  for (const line of data.split("\n")) {
-    // Most lines are neither; skip them before parsing a long transcript.
-    if (!line.includes("StructuredOutput") && !line.includes("tool_result")) continue;
+  const parents = new Map<string, string | null>();
+  const checkpoints: TranscriptCheckpoint[] = [];
+  let sinceYield = 0;
+  for (const line of data.slice(0, -1).split("\n")) {
+    if (data === "") break;
+    sinceYield += line.length;
+    if (sinceYield > YIELD_BYTES) {
+      sinceYield = 0;
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    let entry: any;
     try {
-      const entry = JSON.parse(line);
-      const content = entry?.message?.content;
-      if (!Array.isArray(content)) continue;
-      if (entry.type === "assistant" && !entry.isApiErrorMessage) {
-        for (const block of content)
-          if (block?.type === "tool_use" && block.name === "StructuredOutput" && typeof block.id === "string")
-            outputs.set(block.id, typeof block.input?.text === "string" ? block.input.text : "");
-      } else if (entry.type === "user" && typeof entry.uuid === "string" && UUID.test(entry.uuid)) {
-        for (const block of content)
-          if (block?.type === "tool_result" && !block.is_error && outputs.has(block.tool_use_id))
-            found.push({ uuid: entry.uuid, toolUseId: block.tool_use_id, text: outputs.get(block.tool_use_id)! });
+      entry = JSON.parse(line);
+    } catch {
+      return malformed;
+    }
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return malformed;
+    if (entry.uuid !== undefined) {
+      if (typeof entry.uuid !== "string" || parents.has(entry.uuid)) return malformed;
+      const parent = entry.parentUuid ?? null;
+      if (parent !== null && typeof parent !== "string") return malformed;
+      parents.set(entry.uuid, parent);
+    }
+    const content = entry.message?.content;
+    if (!Array.isArray(content)) continue;
+    if (entry.type === "assistant" && !entry.isApiErrorMessage) {
+      for (const block of content) {
+        if (block?.type !== "tool_use" || block.name !== "StructuredOutput") continue;
+        if (typeof block.id !== "string" || typeof block.input?.text !== "string") return malformed;
+        outputs.set(block.id, block.input.text);
       }
-    } catch {}
+    } else if (entry.type === "user" && typeof entry.uuid === "string" && UUID.test(entry.uuid)) {
+      for (const block of content)
+        if (block?.type === "tool_result" && !block.is_error && outputs.has(block.tool_use_id))
+          checkpoints.push({ uuid: entry.uuid, toolUseId: block.tool_use_id, text: outputs.get(block.tool_use_id)! });
+    }
   }
-  return found;
+  return { ok: true, bytes, checkpoints, parents };
 }
 
 /**

@@ -35,6 +35,7 @@ export type CloseReason =
   | "timeout" // CLAUDE_TIMEOUT_MS
   | "correction-failed" // never gave an acceptable answer
   | "compacted" // the history it holds was replaced
+  | "dropped-answer" // Codex dropped its last answer: the request that showed it forked or replayed it
   | "shutdown" // drain or handoff: the proxy restarts
   | "process-exit"; // the CLI exited by itself
 
@@ -86,27 +87,37 @@ export type DroppedAnswerReason =
   | "not-steer-only" // the new items hold more than steer messages (an echo, a tool output)
   | "fork-session-worker" // the worker was itself launched with --fork-session
   | "first-turn" // the dropped answer was the worker's first: no answer before it
-  | "account" // the chat's account now differs from the worker's
+  | "thread" // the kept or the dropped answer's park belongs to another chat, or to none
+  | "source-closed" // the parked worker closed while its transcript was read
+  | "account" // the chat's account (read again after the transcript) is not the worker's
   | "model"
   | "effort"
-  | "key" // instructions, agent identity or tool registry differ
-  | "prev-prefix" // the history no longer extends the kept answer
-  | "transcript-unreadable"
+  | "instructions"
+  | "agent-identity"
+  | "tools" // the base tool registry
+  | "prev-prefix" // the history no longer extends the kept answer (a hash collision only)
+  | "transcript-unreadable" // no transcript file, or reading it failed
+  | "transcript-too-large" // over PROXY_DROPPED_ANSWER_MAX_BYTES: not read
+  | "transcript-partial" // the last line is cut short
+  | "transcript-malformed" // a line is not JSON, a uuid repeats, or a StructuredOutput call has no text
   | "no-answer-id" // the stream showed no accepted StructuredOutput call for the kept answer
   | "no-raw-answer" // the kept answer was never recorded as the model wrote it
   | "checkpoint-missing" // the transcript has no checkpoint for the kept answer's id
   | "checkpoint-duplicate" // it has more than one
   | "checkpoint-text" // that checkpoint's text is not the kept answer's
   | "checkpoint-not-earlier" // that checkpoint is the latest one
+  | "checkpoint-ancestry" // that checkpoint's parent chain leaves the file before a root
   | "fork-failed-failover" // the fork's account refused the turn: replayed in full on the next
-  | "fork-failed-error" // the fork's run failed (resume error): replayed in full
-  | "fork-failed-too-long"; // the fork's prompt was too long: replayed in full
+  | "fork-failed-error" // the fork's run failed or its output was not structured: replayed in full once
+  | "fork-failed-too-long" // the fork's prompt was too long: replayed in full
+  | "fork-failed-late"; // the fork's turn failed after its run (a correction): the request is retried or fails
 
 /**
  * A request extended a parked worker's history without its last answer: Codex dropped
  * the answer because a steer arrived while the request ran (q proxy-steer-fork-resume).
- * One line per request for the chat's newest such worker: the fork, or the fallback to
- * a full replay and why. A fork that later replays in full adds a fork-failed line.
+ * One line per request for the chat's newest park: the fork, or the fallback to a full
+ * replay and why; either way that park is retired. A fork that later fails adds one
+ * fork-failed line. Count by request id.
  */
 export type WorkerDroppedAnswer = {
   kind: "dropped-answer";
@@ -121,8 +132,8 @@ export type WorkerDroppedAnswer = {
   reason?: DroppedAnswerReason;
   /** The checkpoint forked at, or the one considered when a later check failed. */
   checkpoint?: string;
-  /** The parked session's transcript size when the request was checked. */
-  bytes?: number;
+  /** The parked session's transcript size when the request was checked (0: no file). */
+  bytes: number;
 };
 
 export type WorkerEvent = WorkerLaunch | WorkerClose | WorkerFailover | WorkerDroppedAnswer;
