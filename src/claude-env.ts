@@ -1,5 +1,5 @@
-/** Subscription subprocesses must not inherit API billing or another login. */
-export const STRIPPED_ENV = ["CLAUDECODE", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"];
+/** Subscription subprocesses must not inherit API billing, another login, or the gate route key. */
+export const STRIPPED_ENV = ["CLAUDECODE", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "HYGIENE_GATE_KEY"];
 
 /**
  * CLI 2.1.302: MAX_THINKING_TOKENS selects disabled, but the model catalogue

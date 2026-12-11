@@ -44,7 +44,8 @@ const MAGICK = process.env.HYGIENE_MAGICK_BIN ?? "magick";
 
 async function magick(args: string[], input: Buffer): Promise<Buffer | null> {
   try {
-    const child = Bun.spawn([MAGICK, ...args], { stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+    const { HYGIENE_GATE_KEY: _gateKey, ...env } = process.env;
+    const child = Bun.spawn([MAGICK, ...args], { env, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
     child.stdin.write(input);
     await child.stdin.end();
     const timer = setTimeout(() => child.kill(), 15_000);

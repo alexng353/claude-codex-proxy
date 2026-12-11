@@ -15,7 +15,7 @@
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import {
   AdmitAmbiguous,
   admitDecision,
@@ -28,10 +28,9 @@ import {
   type AdmitOrigin,
   type PermitBody,
 } from "./hygiene-gate";
-import { admitHop, HOP_HEADER, loopResponse, MACHINE_HEADER, remoteGate, type HopFailure, type HopReply } from "./hygiene-remote";
+import { admitHop, gateRouteKey, HOP_HEADER, loopResponse, MACHINE_HEADER, remoteGate, type HopFailure, type HopReply } from "./hygiene-remote";
 import { relayThread } from "./hygiene";
 import { tryLock, unlock } from "./filelock";
-import { nativeAuthorized } from "./native-route";
 import { refuseNonlocal } from "./pins";
 import { admitDispatch, commitAdmitPlate, releaseAdmitPlate, renderAdmitPlate } from "./plate-activity";
 
@@ -368,6 +367,15 @@ const passed = (hop: HopReply) => new Response(hop.body, { status: hop.status, h
 /** A route with no typed body of its own: the outbox retries a 503. */
 const unavailable = (reason: HopFailure) => Response.json({ error: "Gate authority unavailable", reason }, { status: 503 });
 
+/** Constant-time bearer check for `/native/v1/capabilities` and `/native/v1/admit*` only. */
+function admitAuthorized(request: Request): boolean {
+  const key = gateRouteKey();
+  if (!key) return false;
+  const expected = Buffer.from("Bearer " + key);
+  const actual = Buffer.from(request.headers.get("authorization") ?? "");
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
 /** Every `/native/v1/admit*` route, or null for any other path. */
 export async function handleAdmitRoute(request: Request, url: URL, peer?: string): Promise<Response | null> {
   const path = url.pathname;
@@ -379,7 +387,7 @@ export async function handleAdmitRoute(request: Request, url: URL, peer?: string
   const checked = image && request.method === "PUT" ? new Request(request.url, { method: "GET", headers: request.headers }) : request;
   const refusal = refuseNonlocal(checked, url, peer, "Admit");
   if (refusal) return refusal;
-  if (!nativeAuthorized(request)) return reply({ error: "Native engine daemon authentication required" }, 401);
+  if (!admitAuthorized(request)) return reply({ error: "Native engine daemon authentication required" }, 401);
   const remote = remoteGate();
   // A follower that receives a hop is pointed at by another follower: fail, never loop.
   if (remote && request.headers.has(HOP_HEADER)) return loopResponse();

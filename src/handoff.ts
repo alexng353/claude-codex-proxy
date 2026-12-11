@@ -8,7 +8,8 @@ let commit: string | undefined;
 
 function gitHead(): string {
   try {
-    const run = Bun.spawnSync(["git", "rev-parse", "--short", "HEAD"], { cwd: import.meta.dir });
+    const { HYGIENE_GATE_KEY: _gateKey, ...env } = process.env;
+    const run = Bun.spawnSync(["git", "rev-parse", "--short", "HEAD"], { cwd: import.meta.dir, env });
     return run.exitCode === 0 ? run.stdout.toString().trim() : "unknown";
   } catch {
     return "unknown";

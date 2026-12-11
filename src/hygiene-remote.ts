@@ -56,6 +56,27 @@ function authorityHeaders(): Record<string, string> {
   return { [HOP_HEADER]: "1", ...(key ? { authorization: `Bearer ${key}` } : {}) };
 }
 
+/**
+ * The bearer key for `/native/v1/capabilities` and `/native/v1/admit*` only.
+ * When `HYGIENE_GATE_KEY` is present in the environment, it is authoritative
+ * (empty or whitespace-only fails closed without falling back to `PROXY_API_KEY`).
+ * When `HYGIENE_GATE_KEY` is unset, falls back to `PROXY_API_KEY`.
+ */
+export function gateRouteKey(): string | undefined {
+  if (Object.hasOwn(process.env, "HYGIENE_GATE_KEY") && process.env.HYGIENE_GATE_KEY !== undefined) {
+    const key = process.env.HYGIENE_GATE_KEY;
+    return key.trim().length > 0 ? key : undefined;
+  }
+  const legacy = process.env.PROXY_API_KEY;
+  return legacy && legacy.trim().length > 0 ? legacy : undefined;
+}
+
+/** Gate-route follower hops use `HYGIENE_GATE_KEY` (falling back to `PROXY_API_KEY` when unset). */
+function admitAuthorityHeaders(): Record<string, string> {
+  const key = gateRouteKey();
+  return { [HOP_HEADER]: "1", ...(key ? { authorization: `Bearer ${key}` } : {}) };
+}
+
 /** A tunnel changes the TCP destination port, while both proxies use the configured service PORT. */
 function nativeAuthorityHost(base: string): string | undefined {
   const url = new URL(base);
@@ -96,7 +117,7 @@ export async function admitHop(
       headers: {
         ...(init.contentType ? { "content-type": init.contentType } : {}),
         [MACHINE_HEADER]: localMachine(),
-        ...authorityHeaders(),
+        ...admitAuthorityHeaders(),
         ...(host ? { host } : {}),
       },
       body: init.body,

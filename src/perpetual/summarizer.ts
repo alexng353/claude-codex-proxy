@@ -364,7 +364,10 @@ export function codexRunner(model: string, effort?: string): SummaryRunner {
               stdout: "ignore",
               stderr: "ignore",
               cwd: directory,
-              env: { ...process.env, CODEX_HOME: summaryCodexHome() },
+              env: (() => {
+                const { HYGIENE_GATE_KEY: _gateKey, ...env } = process.env;
+                return { ...env, CODEX_HOME: summaryCodexHome() };
+              })(),
             },
           );
           const deadline = setTimeout(() => child.kill(), SUMMARY_TIMEOUT_MS);

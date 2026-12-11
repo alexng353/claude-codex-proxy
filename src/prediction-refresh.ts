@@ -25,6 +25,7 @@ export class CorpusRefresh {
 const refresh = new CorpusRefresh(async () => {
   const root = join(homedir(), ".local/state/today");
   mkdirSync(root, { recursive: true, mode: 0o700 });
+  const { HYGIENE_GATE_KEY: _gateKey, ...env } = process.env;
   const child = Bun.spawn(
     [
       "flock",
@@ -34,7 +35,7 @@ const refresh = new CorpusRefresh(async () => {
       process.execPath,
       join(import.meta.dir, "../scripts/prediction-refresh.ts"),
     ],
-    { stdin: "ignore", stdout: "ignore", stderr: "ignore" },
+    { env, stdin: "ignore", stdout: "ignore", stderr: "ignore" },
   );
   const timer = setTimeout(() => child.kill(), 60_000);
   try {
