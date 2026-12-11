@@ -12,6 +12,17 @@ export const OTHER_ENGINE = "01a22444-f531-7490-b7bd-978a7062e4c0";
 export const ARCHIVED_ENGINE = "01a23333-0000-7000-8000-00000000dead";
 /** An engine Today never bound. */
 export const UNBOUND_ENGINE = "01a29999-0000-7000-8000-000000000999";
+/** Antigravity engine thread ids (`<64-hex-sha256>/<uuid-v4>`, 101 chars). */
+export const BUBBLE_AGY_ENGINE = `${"a".repeat(64)}/11111111-2222-4333-8444-555555555555`;
+export const OTHER_AGY_ENGINE = `${"a".repeat(64)}/66666666-7777-4888-8999-aaaaaaaaaaaa`;
+export const UNBOUND_AGY_ENGINE = `${"a".repeat(64)}/bbbbbbbb-cccc-4ddd-8eee-ffffffffffff`;
+
+/** Binds an additional engine thread id to a Today chat in the fake database. */
+export function bindEngine(path: string, threadId: string, engineId: string, boundAtMs = 3): void {
+  const db = new Database(path);
+  db.query("INSERT OR REPLACE INTO engine_bindings VALUES (?, ?, ?)").run(engineId, threadId, boundAtMs);
+  db.close();
+}
 
 /**
  * A fake Today database in `dir` with the columns the proxy reads, and

@@ -15,7 +15,7 @@ import { emptyState } from "../src/hygiene";
 import { flushWakes, loadState, resetGateCache, setGateDeps } from "../src/hygiene-gate";
 import { callHygieneTool, setHygieneFetcher, ROUTES } from "../src/hygiene-mcp";
 import {
-  ARCHIVED_ENGINE, BUBBLE, BUBBLE_ENGINE, BUBBLE_OLD_ENGINE, OTHER_ENGINE, UNBOUND_ENGINE, fakeTodayDb, setArchived,
+  ARCHIVED_ENGINE, BUBBLE, BUBBLE_AGY_ENGINE, BUBBLE_ENGINE, BUBBLE_OLD_ENGINE, OTHER_AGY_ENGINE, OTHER_ENGINE, UNBOUND_AGY_ENGINE, UNBOUND_ENGINE, bindEngine, fakeTodayDb, setArchived,
 } from "./today-db";
 
 const START = Date.parse("2026-12-06T17:40:00Z");
@@ -235,5 +235,48 @@ test("an unreadable or missing Today database refuses (fail closed) and says why
       expect(r.body.error).toContain("Today's database");
     }
   }
+  expect(touched()).toBe(before);
+});
+
+test("Bubble's Antigravity engine (<64-hex>/<uuid>) passes Bubble-only tools and local routes, while non-Bubble and malformed slash ids stay refused", async () => {
+  await pending();
+  bindEngine(todayDb, BUBBLE, BUBBLE_AGY_ENGINE);
+  bindEngine(todayDb, "today-other", OTHER_AGY_ENGINE);
+
+  // Bubble's Antigravity engine passes MCP tool and local authority routes.
+  const by = `chat:${BUBBLE_AGY_ENGINE}`;
+  const pause = await callHygieneTool("screen_time_pause", { paused: true, reason: "Alex asked on Neon" }, { threadId: BUBBLE_AGY_ENGINE });
+  expect(pause.isError).toBe(false);
+  expect(loadState().screenTimePause).toMatchObject({ paused: true, by });
+  expect((await callHygieneTool("screen_time_pause", { paused: false, reason: "Resume" }, { threadId: BUBBLE_AGY_ENGINE })).isError).toBe(false);
+  expect((await local("/hygiene/screen-time/set", { field: "gate_enabled", value: false, reason: "x", by })).code).toBe(200);
+  expect((await local("/hygiene/bedtime/approve", { id: "bed-1", reason: "x", by })).code).toBe(200);
+  expect(bedtimeEntry("bed-1")).toMatchObject({ status: "approved", decidedBy: by });
+  expect((await local("/hygiene/screen-time/change/approve", { id: "chg-1", reason: "x", by })).code).toBe(200);
+  expect(lockRequest("chg-1")).toMatchObject({ status: "approved", decidedBy: by });
+  expect((await local("/hygiene/screen-time/passcode/reset", { reason: "x", by })).code).toBe(200);
+
+  // Non-Bubble Antigravity engine, unbound Antigravity engine, and malformed slash ids stay refused.
+  const before = touched();
+  const fetchesBefore = fetches;
+  const badAgy = [
+    OTHER_AGY_ENGINE,
+    UNBOUND_AGY_ENGINE,
+    `${"a".repeat(63)}/11111111-2222-4333-8444-555555555555`,
+    `${"A".repeat(64)}/11111111-2222-4333-8444-555555555555`,
+    `${"a".repeat(64)}/not-a-uuid`,
+    "bad/id",
+  ];
+  for (const id of badAgy) {
+    for (const [name, args] of TOOLS) {
+      const r = await callHygieneTool(name, args, { threadId: id });
+      expect({ id, name, isError: r.isError, onlyBubble: /only Bubble may/.test(r.text) }).toEqual({ id, name, isError: true, onlyBubble: true });
+    }
+    for (const [path, body] of ROUTE_BODIES) {
+      const r = await local(path, { ...body, by: `chat:${id}` });
+      expect({ id, path, code: r.code, onlyBubble: /only Bubble may/.test(r.body.error) }).toEqual({ id, path, code: 403, onlyBubble: true });
+    }
+  }
+  expect(fetches).toBe(fetchesBefore);
   expect(touched()).toBe(before);
 });
