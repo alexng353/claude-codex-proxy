@@ -11,6 +11,7 @@ import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { handleRequest } from "../src/app";
+import { createGymHandler } from "../src/gym-mcp";
 import { emptyState } from "../src/hygiene";
 import { setAuthenticator } from "../src/hygiene-api";
 import { flushWakes, loadState, resetGateCache, setGateDeps } from "../src/hygiene-gate";
@@ -371,3 +372,38 @@ test("Codex path (no --antigravity) stays unchanged and still uses _meta.threadI
   expect(refused.content[0].text).toContain("only Bubble may");
   await mcp.close();
 });
+
+test("bind timeout, thread mismatch, and malformed _meta fail closed under --antigravity", async () => {
+  const hang = await startFakeTodaySocket("hang", () => "hang");
+  const timedOut = createGymHandler({ mode: "antigravity", socketPath: hang.path, timeoutMs: 60 });
+  const initTimeout = (await timedOut({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } })) as any;
+  expect(initTimeout.result.gym?.refused).toContain("did not answer BindGymMcp");
+  const callTimeout = (await timedOut({
+    jsonrpc: "2.0", id: 2, method: "tools/call",
+    params: { name: "screen_time_pause", arguments: { paused: true, reason: "x" }, _meta: { threadId: BUBBLE_ENGINE } },
+  })) as any;
+  expect(callTimeout.result.isError).toBe(true);
+  expect(callTimeout.result.content[0].text).toContain("only Bubble may");
+
+  let step = 0;
+  const switcher = await startFakeTodaySocket("switch", () => {
+    step++;
+    return { ok: step === 1 ? BUBBLE_AGY_ENGINE : OTHER_AGY_ENGINE };
+  });
+  const mismatch = createGymHandler({ mode: "antigravity", socketPath: switcher.path });
+  const initMismatch = (await mismatch({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } })) as any;
+  expect(initMismatch.result.gym?.boundEngineThread).toBe(BUBBLE_AGY_ENGINE);
+  const callMismatch = (await mismatch({
+    jsonrpc: "2.0", id: 2, method: "tools/call",
+    params: { name: "screen_time_pause", arguments: { paused: true, reason: "x" }, _meta: { threadId: BUBBLE_ENGINE } },
+  })) as any;
+  expect(callMismatch.result.isError).toBe(true);
+  expect(callMismatch.result.content[0].text).toContain("only Bubble may");
+
+  const badMeta = (await mismatch({
+    jsonrpc: "2.0", id: 3, method: "tools/call",
+    params: { name: "screen_time_pause", arguments: { paused: true, reason: "x" }, _meta: "not-an-object" },
+  })) as any;
+  expect(badMeta.error?.code).toBe(-32602);
+});
+

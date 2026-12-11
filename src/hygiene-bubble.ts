@@ -16,15 +16,22 @@
 import { ownerIn, readTodayThreads } from "./today-threads";
 
 export const BUBBLE = "0b7c3073-04a4-404f-87d1-50e7f6359ba1";
-/** What callingChat (hygiene-mcp.ts) accepts as a stamp. */
-const ENGINE = /^[A-Za-z0-9._:-]{1,80}$/;
+/** Codex engine thread id shape. */
+const CODEX_ENGINE = /^[A-Za-z0-9._:-]{1,80}$/;
+/** Antigravity engine thread id shape (`<64-hex profile sha256>/<uuid-v4>`). */
+const ANTIGRAVITY_ENGINE = /^[0-9a-f]{64}\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** What callingChat (hygiene-mcp.ts) and bubbleRefusal accept as an engine stamp. */
+export function isValidEngineId(id: unknown): id is string {
+  return typeof id === "string" && (CODEX_ENGINE.test(id) || ANTIGRAVITY_ENGINE.test(id));
+}
 
 export type Refusal = { statusCode: 403 | 503; error: string };
 
 /** Null when `by` is Bubble; else the refusal, starting with `refusal` ("only Bubble may ..."). */
 export function bubbleRefusal(by: unknown, refusal: string): Refusal | null {
   const engine = typeof by === "string" && by.startsWith("chat:") ? by.slice(5) : "";
-  if (!ENGINE.test(engine)) return { statusCode: 403, error: refusal };
+  if (!isValidEngineId(engine)) return { statusCode: 403, error: refusal };
   let threads;
   try {
     threads = readTodayThreads();

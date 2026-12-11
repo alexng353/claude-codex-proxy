@@ -16,7 +16,7 @@
  * per-call stamp is the only identity there is. Without one, `by` says so.
  */
 import { summarizeScreenTime } from "./hygiene-screen-time";
-import { bubbleRefusal } from "./hygiene-bubble";
+import { bubbleRefusal, isValidEngineId } from "./hygiene-bubble";
 import { LOCK_FIELDS, describeLockLog } from "./hygiene-settings-lock";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
@@ -171,12 +171,12 @@ export function setHygieneFetcher(next: Fetcher = gateFetch): void {
   fetcher = next;
 }
 
-/** The calling chat as Codex stamped it on this call, or null. */
+/** The calling chat as stamped on this call (Codex `_meta.threadId` or bound Antigravity engine), or null. */
 export function callingChat(meta: unknown): string | null {
   const id = (meta as { threadId?: unknown } | null | undefined)?.threadId;
   if (typeof id !== "string") return null;
   const t = id.trim();
-  return /^[A-Za-z0-9._:-]{1,80}$/.test(t) ? t : null;
+  return isValidEngineId(t) ? t : null;
 }
 
 /** What the gate records as `by`: the chat when Codex stamped one, else a label marked unattributed. */
