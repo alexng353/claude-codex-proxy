@@ -11,7 +11,7 @@
  * recovery never removes them from the model's conversation history.
  */
 import { closeSync, fsyncSync, openSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { dirname, join } from "node:path";
 import { classifyTurn, messageKeys, imageMarker, isWithheld, partsOf, type GateState } from "./hygiene";
 import type { GateDecision } from "./hygiene-gate";
@@ -71,6 +71,33 @@ export function gateRouteKey(): string | undefined {
   return legacy && legacy.trim().length > 0 ? legacy : undefined;
 }
 
+/** True when `HYGIENE_GATE_KEY` is set and non-blank, and `authHeader` carries that exact bearer token. */
+export function matchesHygieneGateKey(authHeader: string | null): boolean {
+  const key = process.env.HYGIENE_GATE_KEY;
+  if (!key || key.trim().length === 0) return false;
+  const token = /^Bearer\s+(.+)$/i.exec(authHeader ?? "")?.[1]?.trim();
+  if (!token) return false;
+  const expected = Buffer.from(key);
+  const actual = Buffer.from(token);
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+/** Plain `http://` loopback origin with no credentials, path, query, or fragment (F4). */
+function isPlainHttpLoopbackOrigin(base: string): boolean {
+  if (/[?#]/.test(base)) return false;
+  let url: URL;
+  try {
+    url = new URL(base);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "http:") return false;
+  if (url.username !== "" || url.password !== "") return false;
+  if (!["127.0.0.1", "[::1]", "localhost"].includes(url.hostname)) return false;
+  if (url.pathname !== "/" || url.search !== "" || url.hash !== "") return false;
+  return base.replace(/\/+$/, "") === `${url.protocol}//${url.host}`;
+}
+
 /** Gate-route follower hops use `HYGIENE_GATE_KEY` (falling back to `PROXY_API_KEY` when unset). */
 function admitAuthorityHeaders(): Record<string, string> {
   const key = gateRouteKey();
@@ -109,6 +136,10 @@ export async function admitHop(
   init: { method?: string; body?: Uint8Array<ArrayBuffer> | string; contentType?: string } = {},
   timeoutMs = DECISION_TIMEOUT_MS,
 ): Promise<HopReply | HopFailure> {
+  if (Object.hasOwn(process.env, "HYGIENE_GATE_KEY") && process.env.HYGIENE_GATE_KEY !== undefined && !isPlainHttpLoopbackOrigin(base)) {
+    console.error(`hygiene-gate: admit hop ${path}: refused non-loopback authority origin`);
+    return "authority_unreachable";
+  }
   const host = nativeAuthorityHost(base);
   try {
     const reply = await fetch(base + path, {
@@ -203,6 +234,9 @@ export async function remoteGateRequest(
  */
 export async function passThrough(base: string, request: Request, url: URL): Promise<Response> {
   if (request.headers.has(HOP_HEADER)) return loopResponse();
+  if (matchesHygieneGateKey(request.headers.get("authorization"))) {
+    return Response.json({ error: "unauthorized" }, { status: 401 });
+  }
   const headers: Record<string, string> = url.pathname.startsWith("/hygiene/api/") ? { [HOP_HEADER]: "1" } : authorityHeaders();
   for (const name of ["authorization", "content-type", "x-device-time-zone"]) {
     const value = request.headers.get(name);

@@ -6,23 +6,28 @@
  * - Gate routes refuse missing, wrong, empty, and whitespace keys, and accept the right HYGIENE_GATE_KEY.
  * - Both-variables-set precedence: HYGIENE_GATE_KEY takes precedence for gate routes; empty fails closed;
  *   unset HYGIENE_GATE_KEY falls back to PROXY_API_KEY.
- * - The right HYGIENE_GATE_KEY opens no other protected route.
+ * - The right HYGIENE_GATE_KEY opens no other protected route, and when presented to passThrough or
+ *   the Cairn hygiene API it is refused locally (401) without leaving the machine (F3).
  * - Arch follower hop to Forge works with matching keys, fails closed on missing/different keys,
- *   and non-admit follower hops do not send HYGIENE_GATE_KEY.
- * - Proxy child processes (Claude workers, etc.) do not inherit HYGIENE_GATE_KEY.
+ *   refuses non-loopback/non-plain-http origins when HYGIENE_GATE_KEY is in use (F4),
+ *   returns the real Capabilities JSON shape Today expects (F13c), and non-admit hops do not send it.
+ * - Proxy child processes (Claude workers AND codexRunner) do not inherit HYGIENE_GATE_KEY (F13b, F13e).
+ * - Proxy scrubber includes ~/.config/hygiene-gate/key.env and redacts the key (F9).
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleRequest } from "../src/app";
 import { closeIdleWorkers } from "../src/claude";
 import { STRIPPED_ENV } from "../src/claude-env";
-import { setAuthenticator } from "../src/hygiene-api";
+import { relayAuthenticator, setAuthenticator } from "../src/hygiene-api";
 import { resetGateCache } from "../src/hygiene-gate";
-import { fetchRemoteState, passThrough, remoteGateRequest } from "../src/hygiene-remote";
+import { admitHop, fetchRemoteState, passThrough, remoteGateRequest } from "../src/hygiene-remote";
+import { codexRunner } from "../src/perpetual/summarizer";
 import { closePlateActivityDb } from "../src/plate-activity";
+import { createScrubber, defaultSecretFiles } from "../src/scrub.mjs";
 import { flushUsage } from "../src/usage";
 
 const GATE_KEY = "gate-route-fixture-key-0123456789abcdef0123456789abcdef";
@@ -30,6 +35,7 @@ const OTHER_GATE_KEY = "different-gate-fixture-key-fedcba9876543210fedcba9876543
 const PROXY_KEY = "proxy-api-fixture-key-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const T = "01a10494-b499-7af3-986b-3c30d8c94b91";
 const ENGINE = "0c0ffee0-0000-7000-8000-000000000001";
+const RELAY_THREAD = "01a0fa23-38a5-7ae3-8afa-ff89f646b836";
 
 const ENV_KEYS = [
   "HYGIENE_GATE_KEY",
@@ -39,9 +45,11 @@ const ENV_KEYS = [
   "HYGIENE_GATE_MACHINE",
   "HYGIENE_GATE_STATE",
   "HYGIENE_GATE_DISABLED_FILE",
+  "HYGIENE_CAIRN_RELAYS",
   "PROXY_STATE_DIR",
   "CLAUDE_CONFIG_DIR",
   "CLAUDE_BIN",
+  "CODEX_BIN",
   "PLATE_ACTIVITY_CONFIG",
   "PORT",
 ] as const;
@@ -51,6 +59,8 @@ let root = "";
 let run = 0;
 let mockClaude = "";
 let envCaptureFile = "";
+let mockCodex = "";
+let codexCaptureFile = "";
 
 const jpegBytes = Buffer.from("\xff\xd8\xffgate-key-image", "latin1");
 const jpegSha = createHash("sha256").update(jpegBytes).digest("hex");
@@ -102,6 +112,27 @@ done
 `,
   );
   chmodSync(mockClaude, 0o755);
+
+  codexCaptureFile = join(root, "codex-child-env.txt");
+  mockCodex = join(root, "mock-codex");
+  writeFileSync(
+    mockCodex,
+    `#!/bin/sh
+if [ "\${HYGIENE_GATE_KEY+set}" = "set" ]; then
+  printf 'LEAKED\\n' >> '${codexCaptureFile}'
+else
+  printf 'CLEAN\\n' >> '${codexCaptureFile}'
+fi
+out=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
+  shift
+done
+cat >/dev/null
+if [ -n "$out" ]; then printf 'summary-ok\\n' > "$out"; fi
+`,
+  );
+  chmodSync(mockCodex, 0o755);
   setAuthenticator(async () => null);
 });
 
@@ -125,22 +156,26 @@ beforeEach(() => {
   delete process.env.PROXY_API_KEY;
   delete process.env.PROXY_NATIVE_ENGINE;
   delete process.env.HYGIENE_GATE_REMOTE;
+  delete process.env.HYGIENE_CAIRN_RELAYS;
   process.env.HYGIENE_GATE_MACHINE = "forge";
   process.env.PROXY_STATE_DIR = dir;
   process.env.CLAUDE_CONFIG_DIR = join(dir, "claude-config");
   mkdirSync(process.env.CLAUDE_CONFIG_DIR, { recursive: true });
   process.env.CLAUDE_BIN = mockClaude;
+  process.env.CODEX_BIN = mockCodex;
   process.env.HYGIENE_GATE_STATE = join(dir, "hygiene-gate.json");
   process.env.HYGIENE_GATE_DISABLED_FILE = join(dir, "disabled");
   writeFileSync(process.env.HYGIENE_GATE_DISABLED_FILE, "1");
   process.env.PLATE_ACTIVITY_CONFIG = join(dir, "no-plate.json");
   delete process.env.PORT;
+  setAuthenticator(async () => null);
   closeIdleWorkers();
   closePlateActivityDb();
   resetGateCache();
 });
 
 afterEach(() => {
+  setAuthenticator(async () => null);
   closeIdleWorkers();
   closePlateActivityDb();
   resetGateCache();
@@ -148,7 +183,6 @@ afterEach(() => {
 
 describe("ordinary model requests with HYGIENE_GATE_KEY", () => {
   test("/v1/models and /v1/responses behave identically with HYGIENE_GATE_KEY set and unset (PROXY_API_KEY unset)", async () => {
-    // 1. Unset
     const modelsUnset = await localReq("/v1/models", { method: "GET" });
     expect(modelsUnset.status).toBe(200);
     const modelsUnsetJson = await modelsUnset.json();
@@ -160,18 +194,20 @@ describe("ordinary model requests with HYGIENE_GATE_KEY", () => {
     const respUnsetJson = (await respUnset.json()) as any;
     expect(respUnsetJson.output_text ?? respUnsetJson.output?.[0]?.content?.[0]?.text).toBe("mock-claude-ok");
 
-    // 2. HYGIENE_GATE_KEY set, PROXY_API_KEY still unset: no auth header still works identically
     process.env.HYGIENE_GATE_KEY = GATE_KEY;
-    const modelsSet = await localReq("/v1/models", { method: "GET" });
-    expect(modelsSet.status).toBe(200);
-    expect(await modelsSet.json()).toEqual(modelsUnsetJson);
+    for (const bearer of [null, OTHER_GATE_KEY, GATE_KEY] as const) {
+      const modelsSet = await localReq("/v1/models", { method: "GET", bearer });
+      expect(modelsSet.status).toBe(200);
+      expect(await modelsSet.json()).toEqual(modelsUnsetJson);
 
-    const respSet = await localReq("/v1/responses", {
-      body: JSON.stringify({ model: "sonnet", instructions: "ordinary-set", input: "hi" }),
-    });
-    expect(respSet.status).toBe(200);
-    const respSetJson = (await respSet.json()) as any;
-    expect(respSetJson.output_text ?? respSetJson.output?.[0]?.content?.[0]?.text).toBe("mock-claude-ok");
+      const respSet = await localReq("/v1/responses", {
+        bearer,
+        body: JSON.stringify({ model: "sonnet", instructions: `ordinary-set-${bearer ?? "none"}`, input: "hi" }),
+      });
+      expect(respSet.status).toBe(200);
+      const respSetJson = (await respSet.json()) as any;
+      expect(respSetJson.output_text ?? respSetJson.output?.[0]?.content?.[0]?.text).toBe("mock-claude-ok");
+    }
   });
 
   test("when PROXY_API_KEY is set, HYGIENE_GATE_KEY does not authorize /v1/models or /v1/responses", async () => {
@@ -258,31 +294,27 @@ describe("gate routes require HYGIENE_GATE_KEY and refuse missing, wrong, or emp
   });
 
   test("precedence when both HYGIENE_GATE_KEY and PROXY_API_KEY are set", async () => {
-    // 1. Both non-empty: HYGIENE_GATE_KEY wins exclusively on gate routes
     process.env.HYGIENE_GATE_KEY = GATE_KEY;
     process.env.PROXY_API_KEY = PROXY_KEY;
     expect((await localReq("/native/v1/capabilities", { method: "GET", bearer: GATE_KEY })).status).toBe(200);
     expect((await localReq("/native/v1/capabilities", { method: "GET", bearer: PROXY_KEY })).status).toBe(401);
     expect((await localReq("/native/v1/admit", { body: JSON.stringify(admitBody()), bearer: PROXY_KEY })).status).toBe(401);
 
-    // 2. HYGIENE_GATE_KEY present but empty/whitespace: fails closed, never falls back to PROXY_API_KEY
     process.env.HYGIENE_GATE_KEY = "";
     expect((await localReq("/native/v1/capabilities", { method: "GET", bearer: PROXY_KEY })).status).toBe(401);
     expect((await localReq("/native/v1/capabilities", { method: "GET", rawAuth: "Bearer " })).status).toBe(401);
 
-    // 3. HYGIENE_GATE_KEY unset: falls back to PROXY_API_KEY (existing behavior unchanged)
     delete process.env.HYGIENE_GATE_KEY;
     expect((await localReq("/native/v1/capabilities", { method: "GET", bearer: PROXY_KEY })).status).toBe(200);
     expect((await localReq("/native/v1/capabilities", { method: "GET", bearer: GATE_KEY })).status).toBe(401);
   });
 });
 
-describe("HYGIENE_GATE_KEY opens no other protected route", () => {
+describe("HYGIENE_GATE_KEY opens no other protected route and never leaves the machine on wrong routes (F3)", () => {
   test("refused on native engine turns, pins, agent-names, ASK, native-gate/delivery, Cairn API, and other hygiene routes", async () => {
     process.env.HYGIENE_GATE_KEY = GATE_KEY;
     process.env.PROXY_NATIVE_ENGINE = "1";
 
-    // Native engine routes (PROXY_API_KEY unset)
     for (const [path, body] of [
       ["/native/v1/chats/select", { thread: T, model: "claude-sonnet-5-5", optIn: false }],
       ["/native/v1/scrub", { result: "ok" }],
@@ -292,11 +324,9 @@ describe("HYGIENE_GATE_KEY opens no other protected route", () => {
       expect((await localReq(path, { bearer: GATE_KEY, body: JSON.stringify(body) })).status, `${path} unset PROXY_API_KEY`).toBe(401);
     }
 
-    // Pins and agent-names writes
     expect((await localReq("/pins", { bearer: GATE_KEY, body: JSON.stringify({ pins: [] }) })).status).toBe(401);
     expect((await localReq("/agent-names", { bearer: GATE_KEY, body: JSON.stringify({ threadId: T, name: "Foo" }) })).status).toBe(401);
 
-    // ASK admin and native hygiene authority routes require PROXY_API_KEY (403 when unset)
     expect((await localReq("/hygiene/asks/v1/pending", { method: "GET", bearer: GATE_KEY })).status).toBe(403);
     expect(
       (
@@ -317,10 +347,8 @@ describe("HYGIENE_GATE_KEY opens no other protected route", () => {
       ).status,
     ).toBe(403);
 
-    // Cairn hygiene API
     expect((await localReq("/hygiene/api/v1/status", { method: "GET", bearer: GATE_KEY })).status).toBe(401);
 
-    // With PROXY_API_KEY set to a different key, HYGIENE_GATE_KEY still opens none of the protected routes
     process.env.PROXY_API_KEY = PROXY_KEY;
     expect((await localReq("/native/v1/chats/select", { bearer: GATE_KEY, body: JSON.stringify({ thread: T, model: "claude-sonnet-5-5", optIn: false }) })).status).toBe(401);
     expect((await localReq("/hygiene/asks/v1/pending", { method: "GET", bearer: GATE_KEY })).status).toBe(401);
@@ -328,10 +356,100 @@ describe("HYGIENE_GATE_KEY opens no other protected route", () => {
     expect((await localReq("/hygiene/gate", { bearer: GATE_KEY, body: JSON.stringify({ model: "sonnet", input: "hi" }) })).status).toBe(401);
     expect((await localReq("/accounts", { method: "GET", bearer: GATE_KEY })).status).toBe(401);
   });
+
+  test("F3: passThrough refuses HYGIENE_GATE_KEY locally (401) before contacting upstream, while forwarding normal tokens", async () => {
+    const upstreamSeen: Array<{ path: string; auth: string | null }> = [];
+    const upstream = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        upstreamSeen.push({ path: new URL(req.url).pathname, auth: req.headers.get("authorization") });
+        return Response.json({ ok: true });
+      },
+    });
+    try {
+      const base = upstream.url.href.replace(/\/+$/, "");
+      process.env.HYGIENE_GATE_KEY = GATE_KEY;
+
+      // Exact Bearer and case-insensitive bearer on both /hygiene/api/* and /hygiene/*
+      for (const [path, auth] of [
+        ["/hygiene/api/v1/status", `Bearer ${GATE_KEY}`],
+        ["/hygiene/api/v1/status", `bearer ${GATE_KEY}`],
+        ["/hygiene/state", `Bearer ${GATE_KEY}`],
+      ] as const) {
+        const res = await passThrough(
+          base,
+          new Request(`http://127.0.0.1:3456${path}`, { method: "GET", headers: { authorization: auth } }),
+          new URL(`http://127.0.0.1:3456${path}`),
+        );
+        expect(res.status, `passThrough ${path} with gate key`).toBe(401);
+      }
+      expect(upstreamSeen).toHaveLength(0);
+
+      // Ordinary Cairn token still passes through unchanged
+      const normal = await passThrough(
+        base,
+        new Request("http://127.0.0.1:3456/hygiene/api/v1/status", {
+          method: "GET",
+          headers: { authorization: "Bearer ordinary-cairn-token" },
+        }),
+        new URL("http://127.0.0.1:3456/hygiene/api/v1/status"),
+      );
+      expect(normal.status).toBe(200);
+      expect(upstreamSeen).toEqual([{ path: "/hygiene/api/v1/status", auth: "Bearer ordinary-cairn-token" }]);
+
+      // Legacy PROXY_API_KEY behavior unchanged when HYGIENE_GATE_KEY is unset
+      upstreamSeen.length = 0;
+      delete process.env.HYGIENE_GATE_KEY;
+      process.env.PROXY_API_KEY = PROXY_KEY;
+      const legacy = await passThrough(
+        base,
+        new Request("http://127.0.0.1:3456/hygiene/state", {
+          method: "GET",
+          headers: { authorization: `Bearer ${PROXY_KEY}` },
+        }),
+        new URL("http://127.0.0.1:3456/hygiene/state"),
+      );
+      expect(legacy.status).toBe(200);
+      expect(upstreamSeen).toEqual([{ path: "/hygiene/state", auth: `Bearer ${PROXY_KEY}` }]);
+    } finally {
+      upstream.stop(true);
+    }
+  });
+
+  test("F3: Cairn hygiene API device() refuses HYGIENE_GATE_KEY locally (401) before contacting relay /v1/whoami", async () => {
+    const relaySeen: Array<{ path: string; auth: string | null }> = [];
+    const relay = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        relaySeen.push({ path: new URL(req.url).pathname, auth: req.headers.get("authorization") });
+        return Response.json({ error: "unauthorized" }, { status: 401 });
+      },
+    });
+    try {
+      setAuthenticator(relayAuthenticator);
+      process.env.HYGIENE_CAIRN_RELAYS = relay.url.href.replace(/\/+$/, "");
+      process.env.HYGIENE_GATE_KEY = GATE_KEY;
+
+      const blocked = await localReq("/hygiene/api/v1/status", { method: "GET", bearer: GATE_KEY });
+      expect(blocked.status).toBe(401);
+      const blockedLower = await localReq("/hygiene/api/v1/status", { method: "GET", rawAuth: `bearer ${GATE_KEY}` });
+      expect(blockedLower.status).toBe(401);
+      expect(relaySeen).toHaveLength(0);
+
+      // Control: an ordinary unknown token still queries the relay
+      const other = await localReq("/hygiene/api/v1/status", { method: "GET", bearer: "unknown-cairn-token" });
+      expect(other.status).toBe(401);
+      expect(relaySeen).toEqual([{ path: "/v1/whoami", auth: "Bearer unknown-cairn-token" }]);
+    } finally {
+      relay.stop(true);
+    }
+  });
 });
 
 describe("Arch follower hop to Forge with HYGIENE_GATE_KEY", () => {
-  test("works with matching keys and fails closed with missing or different authority/follower keys", async () => {
+  test("works with matching keys, returns Today-compatible capabilities (F13c), and fails closed on missing/different keys", async () => {
     let authorityExpectedKey: string | undefined = GATE_KEY;
     const seen: Array<{ path: string; auth: string | null }> = [];
     const authority = Bun.serve({
@@ -346,7 +464,7 @@ describe("Arch follower hop to Forge with HYGIENE_GATE_KEY", () => {
             return Response.json({ error: "Native engine daemon authentication required" }, { status: 401 });
           }
           if (url.pathname === "/native/v1/capabilities") {
-            return Response.json({ admit: 4, permit: 3, probe: 1, journal: 3, notes: 4, plate: 3, dthreadRelayThread: null });
+            return Response.json({ admit: 4, permit: 3, probe: 1, journal: 3, notes: 4, plate: 3, dthreadRelayThread: RELAY_THREAD });
           }
           if (url.pathname === "/native/v1/admit") {
             return Response.json({
@@ -360,23 +478,31 @@ describe("Arch follower hop to Forge with HYGIENE_GATE_KEY", () => {
           }
           return Response.json({ ok: true });
         }
-        // Non-admit routes: record headers and answer 200
         return Response.json({ action: "forward", version: 1, images: [], filled: {}, bypass: { count: 0, until: null, history: [] }, delay: { count: 0, until: null, day: null, history: [] }, debts: [], notes: [] });
       },
     });
 
     try {
-      // Remove the local kill switch so the follower actually hops /native/v1/admit to the authority.
       rmSync(process.env.HYGIENE_GATE_DISABLED_FILE!, { force: true });
       process.env.HYGIENE_GATE_MACHINE = "arch";
       process.env.HYGIENE_GATE_REMOTE = authority.url.href;
       process.env.HYGIENE_GATE_KEY = GATE_KEY;
       delete process.env.PROXY_API_KEY;
 
-      // 1. Matching keys: capabilities + admit + image + notes + permit + probe all succeed
       const capsOk = await localReq("/native/v1/capabilities", { method: "GET", bearer: GATE_KEY });
       expect(capsOk.status).toBe(200);
-      expect(await capsOk.json()).toMatchObject({ admit: 4, permit: 3, probe: 1, journal: 3, notes: 4, plate: 3 });
+      const capsBody = (await capsOk.json()) as Record<string, unknown>;
+      // F13c: exact shape Today's Capabilities struct deserializes (dthreadRelayThread is a String, not null).
+      expect(capsBody).toEqual({
+        admit: 4,
+        permit: 3,
+        probe: 1,
+        journal: 3,
+        notes: 4,
+        dthreadRelayThread: RELAY_THREAD,
+        plate: 3,
+      });
+      expect(typeof capsBody.dthreadRelayThread).toBe("string");
 
       const admitOk = await localReq("/native/v1/admit", { bearer: GATE_KEY, body: JSON.stringify(admitBody()) });
       expect(admitOk.status).toBe(200);
@@ -407,7 +533,7 @@ describe("Arch follower hop to Forge with HYGIENE_GATE_KEY", () => {
 
       expect(seen.every((s) => s.auth === `Bearer ${GATE_KEY}`)).toBe(true);
 
-      // 2. Non-admit follower hops must NOT send HYGIENE_GATE_KEY
+      // Non-admit follower hops must NOT send HYGIENE_GATE_KEY
       seen.length = 0;
       await fetchRemoteState(authority.url.href.replace(/\/+$/, ""), 3000);
       await remoteGateRequest(authority.url.href.replace(/\/+$/, ""), { model: "sonnet", input: "hi" });
@@ -421,11 +547,11 @@ describe("Arch follower hop to Forge with HYGIENE_GATE_KEY", () => {
         expect(s.auth, `non-admit hop ${s.path} must not send HYGIENE_GATE_KEY`).toBeNull();
       }
 
-      // 3. Different key on authority: fail closed
+      // Different key on authority: fail closed
       authorityExpectedKey = OTHER_GATE_KEY;
       const capsDiff = await localReq("/native/v1/capabilities", { method: "GET", bearer: GATE_KEY });
       expect(capsDiff.status).toBe(200);
-      expect(await capsDiff.json()).toEqual({ plate: 3 }); // authority capabilities omitted -> daemon refuses
+      expect(await capsDiff.json()).toEqual({ plate: 3 });
       expect((await localReq("/native/v1/admit", { bearer: GATE_KEY, body: JSON.stringify(admitBody()) })).status).toBe(401);
       expect(
         (
@@ -439,12 +565,12 @@ describe("Arch follower hop to Forge with HYGIENE_GATE_KEY", () => {
       ).toBe(401);
       expect((await localReq("/native/v1/admit/probe", { bearer: GATE_KEY, body: JSON.stringify({}) })).status).toBe(401);
 
-      // 4. Missing key on authority: fail closed
+      // Missing key on authority: fail closed
       authorityExpectedKey = undefined;
       expect(await (await localReq("/native/v1/capabilities", { method: "GET", bearer: GATE_KEY })).json()).toEqual({ plate: 3 });
       expect((await localReq("/native/v1/admit", { bearer: GATE_KEY, body: JSON.stringify(admitBody()) })).status).toBe(401);
 
-      // 5. Missing key on follower: refuses locally with 401 without hopping
+      // Missing key on follower: refuses locally with 401 without hopping
       authorityExpectedKey = GATE_KEY;
       delete process.env.HYGIENE_GATE_KEY;
       seen.length = 0;
@@ -455,11 +581,50 @@ describe("Arch follower hop to Forge with HYGIENE_GATE_KEY", () => {
       authority.stop(true);
     }
   });
+
+  test("F4: admitHop refuses non-loopback or malformed base URLs without calling fetch when HYGIENE_GATE_KEY is in use", async () => {
+    process.env.HYGIENE_GATE_KEY = GATE_KEY;
+    delete process.env.PROXY_API_KEY;
+    const origFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls++;
+      return Response.json({ ok: true });
+    }) as unknown as typeof fetch;
+    try {
+      const badBases = [
+        "http://example.com:3456",
+        "https://127.0.0.1:3466",
+        "http://user:pass@127.0.0.1:3466",
+        "http://127.0.0.1:3466/prefix",
+        "http://127.0.0.1:3466?q=1",
+        "http://127.0.0.1:3466/?",
+        "http://127.0.0.1:3466#frag",
+        "http://127.0.0.1:3466/#",
+        "not-a-url",
+      ];
+      for (const bad of badBases) {
+        const res = await admitHop(bad, "/native/v1/capabilities", { method: "GET" });
+        expect(res, `admitHop must fail closed for ${bad}`).toBe("authority_unreachable");
+      }
+      expect(calls).toBe(0);
+
+      // Control: plain http loopback origin is allowed
+      const ok = await admitHop("http://127.0.0.1:3466", "/native/v1/capabilities", { method: "GET" });
+      expect(typeof ok).toBe("object");
+      expect(calls).toBe(1);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
 
-describe("proxy child environment isolation", () => {
-  test("STRIPPED_ENV includes HYGIENE_GATE_KEY and Claude worker child does not inherit it", async () => {
+describe("proxy child environment isolation and scrubber (F9, F13b, F13e)", () => {
+  test("STRIPPED_ENV includes HYGIENE_GATE_KEY", () => {
     expect(STRIPPED_ENV).toContain("HYGIENE_GATE_KEY");
+  });
+
+  test("F13e: Claude worker child launched by /v1/responses does not inherit HYGIENE_GATE_KEY", async () => {
     if (existsSync(envCaptureFile)) rmSync(envCaptureFile);
     process.env.HYGIENE_GATE_KEY = GATE_KEY;
     const res = await localReq("/v1/responses", {
@@ -469,5 +634,63 @@ describe("proxy child environment isolation", () => {
     const lines = readFileSync(envCaptureFile, "utf8").trim().split("\n");
     expect(lines.length).toBeGreaterThanOrEqual(1);
     expect(lines.every((l) => l === "CLEAN")).toBe(true);
+  });
+
+  test("F13b: codexRunner does not pass HYGIENE_GATE_KEY to CODEX_BIN", async () => {
+    if (existsSync(codexCaptureFile)) rmSync(codexCaptureFile);
+    process.env.HYGIENE_GATE_KEY = GATE_KEY;
+    const session = codexRunner("gpt-6.2")("test-thread");
+    const result = await session.ask([{ type: "text", text: "summarize this" }]);
+    expect(result.trim()).toBe("summary-ok");
+    const lines = readFileSync(codexCaptureFile, "utf8").trim().split("\n");
+    expect(lines).toEqual(["CLEAN"]);
+  });
+
+  test("F9: defaultSecretFiles includes ~/.config/hygiene-gate/key.env and scrubber redacts bare 64-hex and HYGIENE_GATE_KEY= across transcript, command output, logs, and errors", () => {
+    const defaults = defaultSecretFiles({ ...process.env, SECRET_SCRUB_FILES: undefined } as any);
+    expect(defaults).toContain(join(homedir(), ".config/hygiene-gate/key.env"));
+
+    const keyDir = join(root, "scrub-key-dir");
+    mkdirSync(keyDir, { recursive: true, mode: 0o700 });
+    const keyFile = join(keyDir, "key.env");
+    const fakeHex = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    const envLine = `HYGIENE_GATE_KEY=${fakeHex}`;
+    writeFileSync(keyFile, `${envLine}\n`, { mode: 0o600 });
+    const scrubber = createScrubber({ files: [keyFile] });
+
+    // 1. Transcript text, command output, log lines, and error text (bare 64-hex and HYGIENE_GATE_KEY=<value>)
+    for (const [label, sample] of [
+      ["transcript bare", `User pasted key ${fakeHex} in chat`],
+      ["transcript env line", `User pasted ${envLine} in chat`],
+      ["command output bare", `$ cat key.env\n${fakeHex}\n`],
+      ["command output env line", `$ env\n${envLine}\n`],
+      ["log line bare", `2026-12-11T09:00:00Z WARN bearer ${fakeHex}`],
+      ["log line env line", `2026-12-11T09:00:00Z WARN ${envLine}`],
+      ["error text bare", `Error: auth failed with token ${fakeHex}`],
+      ["error text env line", `Error: bad env ${envLine}`],
+    ] as const) {
+      const redacted = scrubber.scrub(sample);
+      expect(redacted, label).not.toContain(fakeHex);
+      expect(redacted, label).toContain("[REDACTED:");
+    }
+
+    // 2. Model-bound Responses request (transcript + function_call_output + instructions)
+    const scrubbedReq = scrubber.scrubRequest({
+      model: "sonnet",
+      instructions: `sys log ${envLine}`,
+      input: [
+        { role: "user", content: `transcript ${fakeHex}` },
+        { type: "function_call_output", call_id: "c1", output: `stdout: ${envLine}\nstderr: Error ${fakeHex}` },
+      ],
+    });
+    const serialized = JSON.stringify(scrubbedReq);
+    expect(serialized).not.toContain(fakeHex);
+    expect(serialized).toContain("[REDACTED:");
+
+    // 3. Assignment pattern catches HYGIENE_GATE_KEY=<value> even when key.env is not loaded
+    const patternOnly = createScrubber({ files: [] });
+    const redactedLine = patternOnly.scrub(`set -x: ${envLine}`);
+    expect(redactedLine).not.toContain(fakeHex);
+    expect(redactedLine).toContain("[REDACTED:");
   });
 });

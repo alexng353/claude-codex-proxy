@@ -13,7 +13,7 @@ import { readFileSync } from "node:fs";
 import { addDays, localTime, parseMoveBody, type ProofKind } from "./hygiene";
 import { adultFilterBypass, screenTimeReport, bedtimeAction, chargeMoves, refreshFaults, gateDisabled, gateStatus, moveRequest, noteDeviceZone, proofDays, proofFile, screenTimeLockStatus, settingsLockAction, shieldBypass, submitProof, type ProofTarget } from "./hygiene-gate";
 import { parseScreenTime } from "./hygiene-screen-time";
-import { passThrough, remoteGate } from "./hygiene-remote";
+import { matchesHygieneGateKey, passThrough, remoteGate } from "./hygiene-remote";
 
 export const API_PREFIX = "/hygiene/api/v1";
 
@@ -65,6 +65,7 @@ async function device(request: Request): Promise<Device | Response> {
   const header = request.headers.get("authorization") ?? "";
   const token = /^Bearer\s+(.+)$/i.exec(header)?.[1]?.trim();
   if (!token) return json({ error: "unauthorized" }, 401);
+  if (matchesHygieneGateKey(header)) return json({ error: "unauthorized" }, 401);
   const key = createHash("sha256").update(token).digest("hex");
   const now = Date.now();
   let cached = authCache.get(key);

@@ -113,7 +113,8 @@ A known limit: the file is read every time the conversation is rendered. A cold 
 | `CLAUDE_SESSION_IDLE_MS` | `3300000` | How long an idle Claude process is retained (just under Claude Code's 1-hour cache TTL) |
 | `CLAUDE_MAX_IDLE_WORKERS` | `8` | Idle Claude processes kept alive; the least recently used is closed first (~270 MB each) |
 | `CLAUDE_SESSION_RETENTION_MS` | `3600000` | How long a persisted Claude session stays resumable before its mapping and transcript are deleted (Claude Code's cache TTL is 1 hour) |
-| `PROXY_API_KEY` | unset | Optional bearer token |
+| `PROXY_API_KEY` | unset | Optional bearer token for proxy routes |
+| `HYGIENE_GATE_KEY` | unset | Dedicated bearer token for `/native/v1/capabilities` and `/native/v1/admit*` (and their follower hops) only; does not affect `/v1/responses`, `/v1/models`, or other routes. When present (even empty), it wins over `PROXY_API_KEY` for gate routes (empty/whitespace fails closed); when unset, gate routes fall back to `PROXY_API_KEY`. |
 | `PROXY_STATE_DIR` | `$XDG_STATE_HOME/claude-codex-proxy` or `~/.local/state/claude-codex-proxy` | `usage.jsonl`, the derived `usage.sqlite`, the `sessions.sqlite` session map, `limits-cache/` probe results, and `limits-history.jsonl` recorded samples; owner-only files |
 
 Binding to a non-loopback address is rejected unless `PROXY_API_KEY` is set. If enabled, add `env_key = "CLAUDE_CODEX_PROXY_KEY"` to the provider and export the same value:

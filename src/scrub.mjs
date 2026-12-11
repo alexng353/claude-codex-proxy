@@ -53,7 +53,7 @@ const PATTERNS = [
  * one long run (200k of `password`: 7.6 s on e55bfb3).
  */
 const ASSIGNMENT =
-  /\b(?=[A-Za-z_][A-Za-z0-9_]*?(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY|_PAT|AUTH_KEY))([A-Za-z_][A-Za-z0-9_]*)(["']?\s*[=:]\s*["']?)([^\s"'`$\\,;)}\]]{12,})/gi;
+  /\b(?=[A-Za-z_][A-Za-z0-9_]*?(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY|_PAT|AUTH_KEY|GATE_KEY))([A-Za-z_][A-Za-z0-9_]*)(["']?\s*[=:]\s*["']?)([^\s"'`$\\,;)}\]]{12,})/gi;
 
 const PRIVATE_KEY_MARKER = "[REDACTED:private-key]";
 // The old patterns' header, anchored. "-----" can't be part of a label, so the
@@ -567,6 +567,8 @@ export function defaultSecretFiles(env = process.env) {
     join(home, ".config/envx/keys/*/private.key"),
     // alex-0229: Today's abliteration.ai key (codex-model-router reads it).
     join(home, ".config/today/abliteration.key"),
+    // agy-gate-route-key: dedicated bearer key for /native/v1/capabilities and /native/v1/admit*.
+    join(home, ".config/hygiene-gate/key.env"),
   ];
 }
 

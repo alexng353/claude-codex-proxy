@@ -695,8 +695,12 @@ them until the daemon's switch is on (dhg3 M7); until then they change nothing.
 Every route is under `/native/v1/` on the proxy's own port. The checks are the
 same as for the other native routes: a loopback peer, `Host` set to
 `127.0.0.1:$PORT` or `localhost:$PORT`, no `Origin`, `Authorization: Bearer
-$PROXY_API_KEY` (`401` without it, or when no key is set) and a JSON body on
-writes. The routes answer even without `PROXY_NATIVE_ENGINE`.
+$HYGIENE_GATE_KEY` (`401` without it, or when no key is set) and a JSON body on
+writes. When `HYGIENE_GATE_KEY` is present in the environment, it wins
+exclusively for these routes (empty or whitespace-only fails closed without
+falling back); when `HYGIENE_GATE_KEY` is unset, these routes fall back to
+`PROXY_API_KEY`. `HYGIENE_GATE_KEY` authorizes no other route. The routes answer
+even without `PROXY_NATIVE_ENGINE`.
 
 | Route | Body | Answer |
 |---|---|---|
