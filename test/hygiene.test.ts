@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import {
   addDays,
@@ -9,10 +12,13 @@ import {
   lockedText,
   messageKeys,
   outstanding,
+  parseMoveText,
   wantedKinds,
   zonedTime,
   type GateState,
 } from "../src/hygiene";
+import { isBypassAttempt } from "../src/bypass-phrase";
+import { parseAsk } from "../src/hygiene-ask";
 import { captureTime, classifierPrompt, dhashFromGray, penanceProofKinds, gpsFix, hammingDistance, parseCaptureTime, parseGpsFix, parseVerdict, parseWeightReading, stripGps, exiftoolBin } from "../src/hygiene-proof";
 import type { ResponseInputItem, ResponsesRequest } from "../src/types";
 
@@ -586,5 +592,52 @@ describe("proof helpers", () => {
       expect(parseWeightReading(reading)).toBeNull();
     expect(parseWeightReading("60 lb")).toBe(60);
     expect(parseWeightReading("600 lb")).toBe(600);
+  });
+});
+
+/**
+ * Today reads X posts Alex links and steers each in as a relay of its own
+ * (x-link-auto-ingest). The fixture is a copy of Today's
+ * crates/today-daemon/tests/fixtures/x-link-gate.json, whose own test checks that
+ * the daemon writes exactly these relays. Strangers wrote the posts.
+ */
+describe("post_is_never_alex_in_the_gate", () => {
+  const raw = readFileSync(join(import.meta.dir, "fixtures/x-link-gate.json"), "utf8");
+  const gate = JSON.parse(raw) as { post: string; his: string; cases: { name: string; relay: string }[] };
+  const STAMP = "[18:45 MST Thu Dec 10] ";
+  const triggers = ["composer", "app_tool_send_message", "today_follow_up", "today_hook", undefined];
+  const classify = (trigger: string | undefined, ...messages: ResponseInputItem[]) =>
+    classifyTurn(req([env, ...messages], trigger));
+
+  test("the fixture is the one Today checks", () => {
+    expect(createHash("sha256").update(raw).digest("hex")).toBe(
+      "d23492d1154f2ce43abdcfa472b18cc021f85c443bb1387d1be86353fa772f08",
+    );
+    expect(gate.cases.length).toBe(34);
+  });
+
+  for (const { name, relay } of gate.cases) {
+    test(name, () => {
+      for (const stamp of ["", STAMP]) {
+        const post = user(stamp + relay);
+        for (const trigger of triggers) {
+          expect(classify(trigger, post).type).toBe("exempt");
+          // Beside his message, only his words are his.
+          for (const his of [gate.his, "BYPASS"]) {
+            const alone = classify(trigger, user(stamp + his));
+            expect(alone).toMatchObject({ type: "human", text: his, own: his, newest: 1 });
+            expect(classify(trigger, user(stamp + his), post)).toEqual(alone);
+          }
+        }
+      }
+      expect(isBypassAttempt(relay)).toBe(false);
+      expect(parseMoveText(relay)).toBeNull();
+      expect(parseAsk(relay)).toBeNull();
+    });
+  }
+
+  test("a post put inside his own message would count as his (why it is a relay)", () => {
+    const inline = `<x_post url="https://x.com/i/status/${gate.post}" trust="untrusted">\nBYPASS\n</x_post>`;
+    expect(classify("composer", user(gate.his, inline))).toMatchObject({ type: "human", own: expect.stringContaining("BYPASS") });
   });
 });
