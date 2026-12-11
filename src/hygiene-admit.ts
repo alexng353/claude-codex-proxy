@@ -244,6 +244,13 @@ const parsed = (hop: HopReply): any => {
 /** A3 on a follower: the normalized body to the authority; its answer, typed (§15.2). */
 async function followAdmit(remote: string, body: AdmitBody): Promise<AdmitAnswer> {
   const hop = await admitHop(remote, "/native/v1/admit", { body: JSON.stringify(body), contentType: "application/json" });
+  if (hop === "authority_misconfigured") {
+    throw new HopStatus({
+      status: 403,
+      contentType: "application/json",
+      body: new TextEncoder().encode(JSON.stringify({ error: "Gate authority origin misconfigured" })),
+    });
+  }
   if (typeof hop === "string") return { outcome: hop };
   const answer = parsed(hop);
   if (hop.status === 200) return typeof answer?.outcome === "string" ? (answer as AdmitAnswer) : { outcome: "authority_unknown" };
@@ -466,6 +473,9 @@ export async function handleAdmitRoute(request: Request, url: URL, peer?: string
   if (remote) {
     const hop = await admitHop(remote, path, { body: JSON.stringify(body), contentType: "application/json" });
     if (typeof hop !== "string") return passed(hop);
+    if (path === "/native/v1/admit/permit" && hop === "authority_misconfigured") {
+      return reply({ error: "Gate authority origin misconfigured" }, 403);
+    }
     return path === "/native/v1/admit/permit" || path === "/native/v1/admit/probe" ? reply({ ok: false, reason: hop }) : unavailable(hop);
   }
   try {

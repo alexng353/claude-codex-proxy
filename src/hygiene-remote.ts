@@ -114,12 +114,12 @@ function nativeAuthorityHost(base: string): string | undefined {
 }
 
 /** dhg3 §15.2 (T-L5): why a hop got no answer. */
-export type HopFailure = "authority_unreachable" | "authority_unknown";
+export type HopFailure = "authority_unreachable" | "authority_unknown" | "authority_misconfigured";
 export type HopReply = { status: number; contentType: string; body: Uint8Array<ArrayBuffer>; retryAfter?: string };
 /** Errors raised before any request byte left: the authority is down, so the §4.8 outage rule applies. */
-const UNREACHABLE = new Set(["ConnectionRefused", "ECONNREFUSED", "FailedToOpenSocket", "ENOTFOUND", "EHOSTUNREACH", "ENETUNREACH", "EADDRNOTAVAIL"]);
+const UNREACHABLE = new Set(["ConnectionRefused", "ECONNREFUSED", "FailedToOpenSocket", "EHOSTUNREACH", "ENETUNREACH", "EADDRNOTAVAIL"]);
 
-/** Connect refused (or no route) → unreachable; a timeout, a reset after sending or anything else → unknown. */
+/** Connect refused (or no route) → unreachable; DNS failure, timeout, reset after sending or anything else → unknown. */
 export function hopFailure(error: unknown): HopFailure {
   const code = (error as { code?: unknown } | null)?.code;
   return typeof code === "string" && UNREACHABLE.has(code) ? "authority_unreachable" : "authority_unknown";
@@ -136,13 +136,14 @@ export async function admitHop(
   init: { method?: string; body?: Uint8Array<ArrayBuffer> | string; contentType?: string } = {},
   timeoutMs = DECISION_TIMEOUT_MS,
 ): Promise<HopReply | HopFailure> {
-  if (Object.hasOwn(process.env, "HYGIENE_GATE_KEY") && process.env.HYGIENE_GATE_KEY !== undefined && !isPlainHttpLoopbackOrigin(base)) {
+  if (!isPlainHttpLoopbackOrigin(base)) {
     console.error(`hygiene-gate: admit hop ${path}: refused non-loopback authority origin`);
-    return "authority_unreachable";
+    return "authority_misconfigured";
   }
-  const host = nativeAuthorityHost(base);
+  const normalizedBase = base.replace(/\/+$/, "");
+  const host = nativeAuthorityHost(normalizedBase);
   try {
-    const reply = await fetch(base + path, {
+    const reply = await fetch(normalizedBase + path, {
       redirect: "error",
       method: init.method ?? "POST",
       headers: {

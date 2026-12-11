@@ -361,14 +361,26 @@ describe("review-only systemd unit drop-ins and script header (F1, F10, F11)", (
       expect(text).toContain("[Service]");
       expect(text).toContain("EnvironmentFile=-%h/.config/hygiene-gate/key.env");
       expect(text).not.toMatch(/^\s*Environment\s*=.*PROXY_API_KEY/m);
+      expect(text).toMatch(/model router/i);
       expect(text).toMatch(/daemon-reload/i);
+      expect(text).toMatch(/hand off both proxy/i);
+      expect(text).toMatch(/restart `today-daemon`/i);
+      expect(text).toMatch(/HYGIENE_GATE_REMOTE/);
+      expect(text).toMatch(/switch OFF first/i);
       expect(text).toMatch(/not a wall against processes of the same user/i);
     }
   });
 
   test("script header documents rollout/rollback ordering (F1) and rotation procedure + verify scope (F11)", () => {
     const src = readFileSync(SCRIPT, "utf8");
+    expect(src).toMatch(/model router/i);
+    expect(src).toMatch(/no file, symlink, or FIFO/i);
+    expect(src).toMatch(/one `copy` at a time/i);
     expect(src).toMatch(/daemon-reload/i);
+    expect(src).toMatch(/hand off both proxy/i);
+    expect(src).toMatch(/HYGIENE_GATE_REMOTE/);
+    expect(src).toMatch(/switch OFF first/i);
+    expect(src).toMatch(/NEVER put the key in `argv`/i);
     expect(src).toMatch(/switch off/i);
     expect(src).toMatch(/compares files, not running services/i);
   });

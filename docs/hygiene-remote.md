@@ -22,9 +22,11 @@ Forge now holds the only gate. Any other proxy follows it:
   bearer token when configured; the authority applies its normal route auth.
   Native admission hops (`/native/v1/capabilities` and `/native/v1/admit*`) send
   `HYGIENE_GATE_KEY` when set (falling back to `PROXY_API_KEY` only when
-  `HYGIENE_GATE_KEY` is unset) and require a plain `http://` loopback origin
-  with no credentials, path, query, or fragment when `HYGIENE_GATE_KEY` is in
-  use. If a caller presents `HYGIENE_GATE_KEY` to `passThrough` or Cairn's
+  `HYGIENE_GATE_KEY` is unset) and always require a plain `http://` loopback
+  origin with no credentials, path, query, or fragment; a misconfigured origin
+  answers `403` on `/native/v1/admit` and `/native/v1/admit/permit` without
+  calling `fetch` (so the daemon holds instead of applying the outage rule).
+  If a caller presents `HYGIENE_GATE_KEY` to `passThrough` or Cairn's
   `/hygiene/api/v1`, the proxy answers `401` locally without forwarding it.
 - **Plate activity** reads the authority's state from `GET /hygiene/state` (local
   callers only; 403 through Tailscale Serve), cached for 30 s.

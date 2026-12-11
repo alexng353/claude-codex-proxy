@@ -11,20 +11,33 @@
  *   local file:  ~/.config/hygiene-gate/key.env   (dir 0700, file 0600)
  *   remote file: ~/.config/hygiene-gate/key.env   (resolved against remote $HOME)
  *
- * Rollout and rollback ordering (F1):
+ * Install, rollout, remote-change, and rollback ordering (F1):
+ *   - Before creating the key, restart or confirm the Codex model router so it loads the
+ *     updated `src/scrub.mjs`.
+ *   - Before running `init` or `copy` on Forge and Arch (avoiding folder races and FIFO hangs):
+ *     create/verify `~/.config/hygiene-gate` is a real 0700 directory owned by the current user,
+ *     verify nothing exists at `~/.config/hygiene-gate/key.env` (no file, symlink, or FIFO),
+ *     and run only one `copy` at a time.
  *   - Install the unit drop-ins only once the new build is the one running on that machine,
- *     for both proxy slots (claude-codex-proxy@a/b) and today-daemon.
- *   - Before a rollback to a build without this change, remove the drop-ins and run
- *     `systemctl --user daemon-reload` FIRST, then start the old build.
+ *     for both proxy slots (claude-codex-proxy@a/b) and today-daemon. After
+ *     `systemctl --user daemon-reload`, hand off both proxy slots (`proxy-handoff.sh --force`
+ *     and let old slots drain) and restart `today-daemon`.
+ *   - Before changing `HYGIENE_GATE_REMOTE`, turn the Antigravity gate switch OFF, restart or
+ *     hand off the proxy, then turn the switch ON again so the handshake tests the new address.
+ *   - Before a rollback to a build without this change: turn the switch OFF first, remove the
+ *     drop-ins and run `systemctl --user daemon-reload`, then start the old build.
  *
  * Rotation procedure (F11):
  *   1. Switch off Antigravity hygiene admission on both machines.
  *   2. `init --force` on one machine.
- *   3. `copy --force --to <peer>` to the other machine.
+ *   3. `copy --force --to <peer>` to the other machine (run one `copy` at a time).
  *   4. `verify --peer <peer>` (note: `verify` compares files, not running services).
  *   5. Hand off both proxies and let old slots drain (`proxy-handoff.sh --force`).
  *   6. Restart both `today-daemon` instances.
- *   7. Check authenticated `GET /native/v1/capabilities` on each machine.
+ *   7. Check authenticated `GET /native/v1/capabilities` on each machine's service port and
+ *      require the full capabilities JSON — NEVER put the key in `argv` (e.g. feed the
+ *      `Authorization` header over stdin via `curl -K -`, never `curl -H "Authorization: ..."`),
+ *      or rely on step 8's switch-on handshake, which verifies both running services' keys.
  *   8. Switch on.
  *
  * Security properties:

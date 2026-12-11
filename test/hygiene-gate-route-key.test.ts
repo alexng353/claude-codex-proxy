@@ -24,7 +24,7 @@ import { closeIdleWorkers } from "../src/claude";
 import { STRIPPED_ENV } from "../src/claude-env";
 import { relayAuthenticator, setAuthenticator } from "../src/hygiene-api";
 import { resetGateCache } from "../src/hygiene-gate";
-import { admitHop, fetchRemoteState, passThrough, remoteGateRequest } from "../src/hygiene-remote";
+import { admitHop, fetchRemoteState, hopFailure, passThrough, remoteGateRequest } from "../src/hygiene-remote";
 import { codexRunner } from "../src/perpetual/summarizer";
 import { closePlateActivityDb } from "../src/plate-activity";
 import { createScrubber, defaultSecretFiles } from "../src/scrub.mjs";
@@ -582,13 +582,13 @@ describe("Arch follower hop to Forge with HYGIENE_GATE_KEY", () => {
     }
   });
 
-  test("F4: admitHop refuses non-loopback or malformed base URLs without calling fetch when HYGIENE_GATE_KEY is in use", async () => {
-    process.env.HYGIENE_GATE_KEY = GATE_KEY;
-    delete process.env.PROXY_API_KEY;
+  test("item 2: admitHop returns authority_misconfigured (403 on admit and permit) for bad remotes under any key, ENOTFOUND is authority_unknown, and genuine loopback ECONNREFUSED stays authority_unreachable", async () => {
     const origFetch = globalThis.fetch;
     let calls = 0;
-    globalThis.fetch = (async () => {
+    const fetchedUrls: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request) => {
       calls++;
+      fetchedUrls.push(String(input));
       return Response.json({ ok: true });
     }) as unknown as typeof fetch;
     try {
@@ -603,19 +603,106 @@ describe("Arch follower hop to Forge with HYGIENE_GATE_KEY", () => {
         "http://127.0.0.1:3466/#",
         "not-a-url",
       ];
-      for (const bad of badBases) {
-        const res = await admitHop(bad, "/native/v1/capabilities", { method: "GET" });
-        expect(res, `admitHop must fail closed for ${bad}`).toBe("authority_unreachable");
+      // Check under HYGIENE_GATE_KEY AND under legacy PROXY_API_KEY (whichever key is in use).
+      for (const mode of ["gate", "legacy"] as const) {
+        if (mode === "gate") {
+          process.env.HYGIENE_GATE_KEY = GATE_KEY;
+          delete process.env.PROXY_API_KEY;
+        } else {
+          delete process.env.HYGIENE_GATE_KEY;
+          process.env.PROXY_API_KEY = PROXY_KEY;
+        }
+        for (const bad of badBases) {
+          const res = await admitHop(bad, "/native/v1/capabilities", { method: "GET" });
+          expect(res, `${mode}: admitHop must return authority_misconfigured for ${bad}`).toBe("authority_misconfigured");
+        }
       }
       expect(calls).toBe(0);
 
-      // Control: plain http loopback origin is allowed
-      const ok = await admitHop("http://127.0.0.1:3466", "/native/v1/capabilities", { method: "GET" });
-      expect(typeof ok).toBe("object");
-      expect(calls).toBe(1);
+      // Control: valid Arch remote http://127.0.0.1:3466 with and without a trailing slash passes.
+      process.env.HYGIENE_GATE_KEY = GATE_KEY;
+      delete process.env.PROXY_API_KEY;
+      const okNoSlash = await admitHop("http://127.0.0.1:3466", "/native/v1/capabilities", { method: "GET" });
+      const okWithSlash = await admitHop("http://127.0.0.1:3466/", "/native/v1/capabilities", { method: "GET" });
+      expect(typeof okNoSlash).toBe("object");
+      expect(typeof okWithSlash).toBe("object");
+      expect(calls).toBe(2);
+      expect(fetchedUrls).toEqual([
+        "http://127.0.0.1:3466/native/v1/capabilities",
+        "http://127.0.0.1:3466/native/v1/capabilities",
+      ]);
+
+      // Follower routes: bad HYGIENE_GATE_REMOTE answers 403 on admit AND permit (never authority_unreachable),
+      // while capabilities, image, notes, commit, abort, and probe keep their existing unreachable shapes.
+      rmSync(process.env.HYGIENE_GATE_DISABLED_FILE!, { force: true });
+      process.env.HYGIENE_GATE_MACHINE = "arch";
+      process.env.HYGIENE_GATE_REMOTE = "https://127.0.0.1:3466";
+      calls = 0;
+
+      const admitRes = await localReq("/native/v1/admit", { bearer: GATE_KEY, body: JSON.stringify(admitBody()) });
+      expect(admitRes.status).toBe(403);
+      const permitRes = await localReq("/native/v1/admit/permit", {
+        bearer: GATE_KEY,
+        body: JSON.stringify({ kind: "release", thread: T, epoch: 1, members: [{ evalId: `${T}/d1/0` }], shas: [] }),
+      });
+      expect(permitRes.status).toBe(403);
+      const capsRes = await localReq("/native/v1/capabilities", { method: "GET", bearer: GATE_KEY });
+      expect(capsRes.status).toBe(200);
+      expect(await capsRes.json()).toEqual({ plate: 3 });
+      const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
+      const jpegSha = createHash("sha256").update(jpegBytes).digest("hex");
+      const imgRes = await localReq(`/native/v1/admit/image/${jpegSha}`, {
+        method: "PUT",
+        bearer: GATE_KEY,
+        body: jpegBytes,
+        contentType: "application/octet-stream",
+      });
+      expect(imgRes.status).toBe(503);
+      const notesRes = await localReq("/native/v1/admit/notes/release", {
+        bearer: GATE_KEY,
+        body: JSON.stringify({ thread: T, evalId: `${T}/d1/0` }),
+      });
+      expect(notesRes.status).toBe(503);
+      const commitRes = await localReq("/native/v1/admit/permit/commit", {
+        bearer: GATE_KEY,
+        body: JSON.stringify({ permit: "p-1" }),
+      });
+      expect(commitRes.status).toBe(503);
+      const abortRes = await localReq("/native/v1/admit/permit/abort", {
+        bearer: GATE_KEY,
+        body: JSON.stringify({ permit: "p-1" }),
+      });
+      expect(abortRes.status).toBe(503);
+      const probeRes = await localReq("/native/v1/admit/probe", { bearer: GATE_KEY, body: JSON.stringify({}) });
+      expect(probeRes.status).toBe(200);
+      expect(await probeRes.json()).toEqual({ ok: false, reason: "authority_misconfigured" });
+      expect(calls).toBe(0);
     } finally {
       globalThis.fetch = origFetch;
     }
+
+    // ENOTFOUND is NOT authority_unreachable (never triggers outage fail-open).
+    expect(hopFailure({ code: "ENOTFOUND" })).toBe("authority_unknown");
+    expect(hopFailure({ code: "ConnectionRefused" })).toBe("authority_unreachable");
+    expect(hopFailure({ code: "ECONNREFUSED" })).toBe("authority_unreachable");
+
+    // Genuine refused connection on a valid local loopback address still returns authority_unreachable
+    // at BOTH admit and permit (keeping today's outage rule).
+    const probeSrv = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") });
+    const deadPort = probeSrv.port;
+    probeSrv.stop(true);
+    process.env.HYGIENE_GATE_REMOTE = `http://127.0.0.1:${deadPort}`;
+    process.env.HYGIENE_GATE_KEY = GATE_KEY;
+    delete process.env.PROXY_API_KEY;
+    const outageAdmit = await localReq("/native/v1/admit", { bearer: GATE_KEY, body: JSON.stringify(admitBody()) });
+    expect(outageAdmit.status).toBe(200);
+    expect(await outageAdmit.json()).toEqual({ outcome: "authority_unreachable" });
+    const outagePermit = await localReq("/native/v1/admit/permit", {
+      bearer: GATE_KEY,
+      body: JSON.stringify({ kind: "release", thread: T, epoch: 1, members: [{ evalId: `${T}/d1/0` }], shas: [] }),
+    });
+    expect(outagePermit.status).toBe(200);
+    expect(await outagePermit.json()).toEqual({ ok: false, reason: "authority_unreachable" });
   });
 });
 
@@ -687,10 +774,27 @@ describe("proxy child environment isolation and scrubber (F9, F13b, F13e)", () =
     expect(serialized).not.toContain(fakeHex);
     expect(serialized).toContain("[REDACTED:");
 
-    // 3. Assignment pattern catches HYGIENE_GATE_KEY=<value> even when key.env is not loaded
-    const patternOnly = createScrubber({ files: [] });
-    const redactedLine = patternOnly.scrub(`set -x: ${envLine}`);
-    expect(redactedLine).not.toContain(fakeHex);
-    expect(redactedLine).toContain("[REDACTED:");
+    // 3. Ordinary text containing *gate_key* substrings must remain byte-identical to 570bf294
+    //    (both via scrub() and scrubRequest(), whether key.env is loaded or not).
+    const ordinaryLines = [
+      "surrogate_key = md5(concat_ws('|', a, b))",
+      'feature_gate_key: "new_checkout_v2"',
+      "aggregate_key=user_id_2024_q1",
+      "aggregate_keyboard_layout: international-v2",
+    ];
+    for (const active of [scrubber, createScrubber({ files: [] })]) {
+      for (const line of ordinaryLines) {
+        expect(active.scrub(line), line).toBe(line);
+      }
+      const req = {
+        model: "sonnet",
+        instructions: ordinaryLines.join("\n"),
+        input: [
+          { role: "user", content: ordinaryLines[0] },
+          { type: "function_call_output", call_id: "c2", output: ordinaryLines.join("\n") },
+        ],
+      };
+      expect(active.scrubRequest(req)).toEqual(req);
+    }
   });
 });
