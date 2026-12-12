@@ -1475,7 +1475,10 @@ async function checkImage(
     try {
       const penance = state.debts.find(d => `penance/${d.id}` === slotsFor("penance")[0]);
       contextualVerdict = await deps.classify(decoded, { kinds, penance: kinds.includes("penance") ? penance?.penance?.description : undefined });
-    } catch { return { line: "⚠️ couldn't check the photo (classifier error). Send it again.", retry: true }; }
+    } catch (error) {
+      console.error("hygiene-gate: classifier failed:", (error as Error).message);
+      return { line: "⚠️ couldn't check the photo (classifier error). Send it again.", retry: true };
+    }
     if (contextualVerdict.kind === "none") {
       (state.contextualImages ??= []).push({ sha256: hash, source, at: new Date(now).toISOString() });
       return { line: null };

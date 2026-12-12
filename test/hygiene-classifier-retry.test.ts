@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isLimitError, isLimited, listAccounts, markLimited, resetAccountState } from "../src/accounts";
+import { isLimitError, isLimited, listAccounts, markAuthFailed, markLimited, observeRateLimit, resetAccountState } from "../src/accounts";
 import { claudeClassifier, needsSecondOpinion } from "../src/hygiene-proof";
 
 // Nov 3, 13:31: the first account in order answered "You've hit your weekly limit" (is_error),
@@ -340,4 +340,84 @@ test("a confident refusal costs one call; the second look can still refuse; its 
   const weighed = await claudeClassifier(image, { kinds: ["weight"] });
   expect(weighed.kind).toBe("none");
   expect(weighed.reading).toBeUndefined();
+});
+
+// Dec 12: work hit 100% (429 limited) while default sat at its 80% soft weekly cap with 20% real
+// headroom. Because both were isUnavailable(), classifyWith fell back to all.slice(0, 1) — only
+// work — deadlocking every photo message even when the gate was cleared.
+test("when the lead account is hard-limited, the classifier falls back to a soft-capped account", async () => {
+  setup(["work"]);
+  writeFileSync(join(process.env.CLAUDE_CONFIG_DIR!, "oauth-token"), "fake-token-default", { mode: 0o600 });
+  process.env.CLAUDE_ACCOUNT_ORDER = "work,default";
+  process.env.CLAUDE_ACCOUNT_WEEKLY_CAP = "default=80";
+  const futureReset = Math.floor(Date.now() / 1000) + 86_400;
+  const work = listAccounts().find((a) => a.name === "work")!;
+  const def = listAccounts().find((a) => a.name === "default")!;
+  markLimited(work, Date.now() + 86_400_000);
+  observeRateLimit(def, { unifiedWindows: { seven_day: { utilization: 0.8, resetsAt: futureReset } } });
+
+  const tokens = script([verdict]);
+  const v = await claudeClassifier(image, { kinds: ["creatine"] });
+  expect(v.kind).toBe("creatine");
+  expect(tokens).toEqual(["fake-token-default"]);
+});
+
+test("when the only uncapped account hits 429, the same call fails over to a soft-capped account", async () => {
+  setup(["work"]);
+  writeFileSync(join(process.env.CLAUDE_CONFIG_DIR!, "oauth-token"), "fake-token-default", { mode: 0o600 });
+  process.env.CLAUDE_ACCOUNT_ORDER = "work,default";
+  process.env.CLAUDE_ACCOUNT_WEEKLY_CAP = "default=80";
+  const futureReset = Math.floor(Date.now() / 1000) + 86_400;
+  const def = listAccounts().find((a) => a.name === "default")!;
+  observeRateLimit(def, { unifiedWindows: { seven_day: { utilization: 0.8, resetsAt: futureReset } } });
+
+  const tokens = script([limited, verdict]);
+  const v = await claudeClassifier(image, { kinds: ["creatine"] });
+  expect(v.kind).toBe("creatine");
+  expect(tokens).toEqual(["fake-token-work", "fake-token-default"]);
+  expect(isLimited(listAccounts().find((a) => a.name === "work")!)).toBe(true);
+});
+
+test("an auth-blocked account is skipped for a soft-capped account; 401 marks auth failed", async () => {
+  setup(["work"]);
+  writeFileSync(join(process.env.CLAUDE_CONFIG_DIR!, "oauth-token"), "fake-token-default", { mode: 0o600 });
+  process.env.CLAUDE_ACCOUNT_ORDER = "work,default";
+  process.env.CLAUDE_ACCOUNT_WEEKLY_CAP = "default=80";
+  const futureReset = Math.floor(Date.now() / 1000) + 86_400;
+  const work = listAccounts().find((a) => a.name === "work")!;
+  const def = listAccounts().find((a) => a.name === "default")!;
+  observeRateLimit(def, { unifiedWindows: { seven_day: { utilization: 0.8, resetsAt: futureReset } } });
+
+  const authErr = [{ type: "result", is_error: true, api_error_status: 401, result: "API Error: 401 invalid authentication credentials" }];
+  const firstTokens = script([authErr, verdict]);
+  expect((await claudeClassifier(image, { kinds: ["creatine"] })).kind).toBe("creatine");
+  expect(firstTokens).toEqual(["fake-token-work", "fake-token-default"]);
+
+  // Next photo skips auth-blocked work and goes straight to soft-capped default.
+  const nextTokens = script([verdict]);
+  expect((await claudeClassifier(image, { kinds: ["creatine"] })).kind).toBe("creatine");
+  expect(nextTokens).toEqual(["fake-token-default"]);
+
+  // Pre-marked auth failure also skips straight to soft-capped default.
+  resetAccountState();
+  markAuthFailed(work);
+  observeRateLimit(def, { unifiedWindows: { seven_day: { utilization: 0.8, resetsAt: futureReset } } });
+  const preTokens = script([verdict]);
+  expect((await claudeClassifier(image, { kinds: ["creatine"] })).kind).toBe("creatine");
+  expect(preTokens).toEqual(["fake-token-default"]);
+});
+
+test("when every account is hard-limited, the classifier tries the one resetting soonest", async () => {
+  setup(["work"]);
+  writeFileSync(join(process.env.CLAUDE_CONFIG_DIR!, "oauth-token"), "fake-token-default", { mode: 0o600 });
+  process.env.CLAUDE_ACCOUNT_ORDER = "work,default";
+  const work = listAccounts().find((a) => a.name === "work")!;
+  const def = listAccounts().find((a) => a.name === "default")!;
+  markLimited(work, Date.now() + 86_400_000);
+  markLimited(def, Date.now() + 60_000);
+
+  const tokens = script([verdict]);
+  const v = await claudeClassifier(image, { kinds: ["creatine"] });
+  expect(v.kind).toBe("creatine");
+  expect(tokens).toEqual(["fake-token-default"]);
 });

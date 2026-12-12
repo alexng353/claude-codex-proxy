@@ -9,22 +9,20 @@ import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import * as accounts from "./accounts";
 import {
   accountEnv,
-  isLimited,
+  isAuthError,
+  isHardUnavailable,
   isLimitError,
+  isUnavailable,
   listAccounts,
+  markAuthFailed,
   markLimited,
   observeRateLimit,
+  soonestAccount,
   type Account,
   type RateLimitInfo,
 } from "./accounts";
-
-/** Prefer the newer check that also skips accounts whose login failed. */
-const unavailable =
-  ((accounts as Record<string, unknown>).isUnavailable as ((account: Account) => boolean) | undefined) ??
-  ((account: Account) => isLimited(account));
 import { MIN_CONFIDENCE, type ClassifiedKind, type ProofKind } from "./hygiene";
 import { offsetAt, wallTime } from "./zone";
 
@@ -368,10 +366,25 @@ class ClassifierCallError extends Error {}
 /**
  * One-shot Claude Code call on the cheapest model; no session, tools or customizations. Nov 3:
  * the first account in order had hit its weekly limit but wasn't marked limited, so every
- * photo got "classifier error". A failed call now marks a limited account and moves to the
- * next available one. Accounts the chat path skips (signed out, auth-blocked, over their
- * weekly cap, limited) aren't retried; with none available the first is tried once, as before.
+ * photo got "classifier error". A failed call now marks a limited (or auth-failed) account and
+ * moves to the next candidate. Fully available accounts go first, then soft weekly-capped
+ * accounts that still have real headroom (Dec 12: work hit 100% while default sat at its 80%
+ * soft cap, and falling back to `all.slice(0, 1)` retried only hard-limited work). When every
+ * account is hard-unavailable, the soonest-resetting one is tried once.
  */
+function classifierAccounts(): Account[] {
+  const all = listAccounts();
+  const available = all.filter((a) => !isUnavailable(a));
+  const overCap = all.filter((a) => isUnavailable(a) && !isHardUnavailable(a));
+  const candidates = [...available, ...overCap];
+  if (candidates.length) return candidates;
+  try {
+    return [soonestAccount()];
+  } catch {
+    return all.slice(0, 1);
+  }
+}
+
 export const claudeClassifier: Classifier = async (image, wanted) => {
   const deadline = Date.now() + CLASSIFIER_BUDGET_MS;
   const first = await classifyWith(CLASSIFIER_MODEL, image, wanted, deadline);
@@ -394,9 +407,7 @@ async function classifyWith(
   wanted: Parameters<Classifier>[1],
   deadline: number,
 ): Promise<Verdict> {
-  const all = listAccounts();
-  const available = all.filter((a) => !unavailable(a));
-  const order = available.length ? available : all.slice(0, 1);
+  const order = classifierAccounts();
   let last: Error | undefined;
   for (const account of order.slice(0, CLASSIFIER_ACCOUNT_TRIES)) {
     const left = deadline - Date.now();
@@ -528,6 +539,7 @@ async function classifyOn(
       // As the chat path reads it (claude.ts resultErrorText): the result, its errors, the status.
       const why = [result.result, ...(result.errors ?? [])].filter((t) => typeof t === "string").join("\n");
       if (isLimitError(result.api_error_status, why)) markLimited(account);
+      else if (isAuthError(result.api_error_status, why)) markAuthFailed(account);
       const status = result.api_error_status ? ` (${result.api_error_status})` : "";
       throw new ClassifierCallError(`classifier call failed${status}: ${why.slice(0, 200) || "no reason given"}`);
     }

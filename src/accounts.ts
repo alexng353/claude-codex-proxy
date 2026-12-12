@@ -338,8 +338,13 @@ function hasCredentials(account: Account): boolean {
   return account.isDefault || existsSync(join(account.dir, ".credentials.json"));
 }
 
+/** True when the account cannot serve at all right now (missing credentials, auth-blocked, or rate-limited), ignoring the soft weekly cap. */
+export function isHardUnavailable(account: Account, now = Date.now()): boolean {
+  return !hasCredentials(account) || isAuthBlocked(account, now) || isLimited(account, now);
+}
+
 export function isUnavailable(account: Account, now = Date.now()): boolean {
-  return !hasCredentials(account) || isAuthBlocked(account, now) || isLimited(account, now) || isOverWeeklyCap(account, now);
+  return isHardUnavailable(account, now) || isOverWeeklyCap(account, now);
 }
 
 /** Successful requests clear the cooldown immediately, including within one process. */
