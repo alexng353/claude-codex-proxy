@@ -407,3 +407,89 @@ test("bind timeout, thread mismatch, and malformed _meta fail closed under --ant
   expect(badMeta.error?.code).toBe(-32602);
 });
 
+test("Codex mode does not serialize separate stdin chunks: a fast second call finishes while the first is slow", async () => {
+  let markFirstStarted!: () => void;
+  let releaseFirst!: () => void;
+  const firstStarted = new Promise<void>(r => { markFirstStarted = r; });
+  const firstHold = new Promise<void>(r => { releaseFirst = r; });
+  const slowServer = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const path = new URL(req.url).pathname;
+      if (path === "/hygiene/status") {
+        markFirstStarted();
+        await firstHold;
+        return Response.json({ state: "clear", now: iso(START), zone: "America/Vancouver", outstanding: [], dueToday: [], skips: [], lastProofs: [], cancellations: {}, suspensions: [], bypass: { count: 0 }, openDebts: [] });
+      }
+      if (path === "/hygiene/screen-time/lock") {
+        return Response.json({ paused: false, requests: [], passcode: { set: false, failedTries: 0 }, resets: [], uses: [] });
+      }
+      return Response.json({ error: `unexpected ${path}` }, { status: 404 });
+    },
+  });
+  const prevUrl = process.env.GYM_PROXY_URL;
+  process.env.GYM_PROXY_URL = `http://127.0.0.1:${slowServer.port}`;
+  try {
+    const proc = Bun.spawn([BUN, GYM_MCP], {
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env },
+    });
+    activeProcs.push(proc);
+    const reader = proc.stdout.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    const readReply = async (timeoutMs = 2_000): Promise<any> => {
+      const deadline = Date.now() + timeoutMs;
+      while (true) {
+        const nl = buf.indexOf("\n");
+        if (nl >= 0) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+          return JSON.parse(line);
+        }
+        const left = deadline - Date.now();
+        if (left <= 0) throw new Error("timed out waiting for Codex-mode gym-mcp reply (serialized?)");
+        const res = await Promise.race([
+          reader.read(),
+          new Promise<never>((_, rej) => setTimeout(() => rej(new Error("timed out waiting for Codex-mode gym-mcp reply (serialized?)")), left)),
+        ]);
+        if (res.done) throw new Error("gym-mcp exited unexpectedly");
+        buf += decoder.decode(res.value, { stream: true });
+      }
+    };
+    const send = async (msg: object) => {
+      proc.stdin.write(`${JSON.stringify(msg)}\n`);
+      await proc.stdin.flush();
+    };
+
+    await send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } });
+    expect((await readReply()).id).toBe(1);
+
+    // Chunk 1: slow hygiene_status call (held until call 2 completes).
+    await send({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "hygiene_status", arguments: {} } });
+    await firstStarted;
+
+    // Chunk 2: fast screen_time_lock_status call must finish without waiting for call 10.
+    await send({ jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "screen_time_lock_status", arguments: {} } });
+    const firstOut = await readReply(2_000);
+    expect(firstOut.id).toBe(11);
+    expect(firstOut.result.isError).toBe(false);
+
+    releaseFirst();
+    const secondOut = await readReply(2_000);
+    expect(secondOut.id).toBe(10);
+    expect(secondOut.result.isError).toBe(false);
+
+    proc.stdin.end();
+    await proc.exited;
+  } finally {
+    releaseFirst();
+    process.env.GYM_PROXY_URL = prevUrl;
+    slowServer.stop(true);
+  }
+});
+
