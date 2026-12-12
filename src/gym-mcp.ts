@@ -234,28 +234,53 @@ export async function handle(message: Rpc): Promise<object | null> {
 
 if (import.meta.main) {
   const cli = parseGymArgs(process.argv.slice(2));
-  const dispatch = createGymHandler(cli);
   let buffer = "";
-  let queue: Promise<void> = Promise.resolve();
   process.stdin.setEncoding("utf8");
-  process.stdin.on("data", (chunk: string) => {
-    buffer += chunk;
-    let newline: number;
-    while ((newline = buffer.indexOf("\n")) >= 0) {
-      const line = buffer.slice(0, newline).trim();
-      buffer = buffer.slice(newline + 1);
-      if (!line) continue;
-      queue = queue.then(async () => {
+  if (cli.mode === "antigravity") {
+    const dispatch = createGymHandler(cli);
+    let queue: Promise<void> = Promise.resolve();
+    process.stdin.on("data", (chunk: string) => {
+      buffer += chunk;
+      let newline: number;
+      while ((newline = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, newline).trim();
+        buffer = buffer.slice(newline + 1);
+        if (!line) continue;
+        queue = queue
+          .then(async () => {
+            let message: Rpc;
+            try {
+              message = JSON.parse(line);
+            } catch {
+              process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } })}\n`);
+              return;
+            }
+            const response = await dispatch(message);
+            if (response) process.stdout.write(`${JSON.stringify(response)}\n`);
+          })
+          .catch((error) => {
+            console.error(`gym-mcp: Antigravity stdin handler failed: ${(error as Error)?.message ?? String(error)}`);
+          });
+      }
+    });
+  } else {
+    process.stdin.on("data", async (chunk: string) => {
+      buffer += chunk;
+      let newline: number;
+      while ((newline = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, newline).trim();
+        buffer = buffer.slice(newline + 1);
+        if (!line) continue;
         let message: Rpc;
         try {
           message = JSON.parse(line);
         } catch {
           process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } })}\n`);
-          return;
+          continue;
         }
-        const response = await dispatch(message);
+        const response = await handle(message);
         if (response) process.stdout.write(`${JSON.stringify(response)}\n`);
-      });
-    }
-  });
+      }
+    });
+  }
 }

@@ -18,7 +18,7 @@ import { ownerIn, readTodayThreads } from "./today-threads";
 export const BUBBLE = "0b7c3073-04a4-404f-87d1-50e7f6359ba1";
 /** Codex engine thread id shape. */
 const CODEX_ENGINE = /^[A-Za-z0-9._:-]{1,80}$/;
-/** Antigravity engine thread id shape (`<64-hex profile sha256>/<uuid-v4>`). */
+/** Antigravity engine thread id shape (`<64-hex profile sha256>/<lowercase uuid>`). */
 const ANTIGRAVITY_ENGINE = /^[0-9a-f]{64}\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** What callingChat (hygiene-mcp.ts) and bubbleRefusal accept as an engine stamp. */
