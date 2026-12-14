@@ -1112,7 +1112,8 @@ class ClaudeFailure extends Error {
   readonly status: number | null | undefined;
 }
 
-function errorCategory(error: unknown): string {
+/** A fixed word (failures.ts failureCategory), safe to log where the message is not. */
+export function errorCategory(error: unknown): string {
   return failureCategory(error instanceof ClaudeFailure ? error.status : undefined, String(error));
 }
 

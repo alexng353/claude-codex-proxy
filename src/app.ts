@@ -7,7 +7,7 @@ import { handlePredictionRoute } from "./prediction-route";
 import { accountStatus, usageHeaders } from "./accounts";
 import { withAgentInstructions } from "./agent-identity";
 import { handleAgentNamesRoute } from "./agent-names";
-import { runClaude } from "./claude";
+import { errorCategory, runClaude } from "./claude";
 import { noteBlockedTasks } from "./blocked-tasks";
 import { API_PREFIX, handleHygieneApi } from "./hygiene-api";
 import { gateRequest, handleHygieneRoute } from "./hygiene-gate";
@@ -34,8 +34,8 @@ import type { ProxyOutput, ResponsesRequest } from "./types";
 import { lastZoneCheck } from "./zone-check";
 
 const json = (value: unknown, status = 200) => Response.json(value, { status });
-const error = (message: string, status = 400) =>
-  json({ error: { message, type: "invalid_request_error" } }, status);
+const error = (message: string, status = 400, code?: string) =>
+  json({ error: { message, type: "invalid_request_error", ...(code ? { code } : {}) } }, status);
 
 const modelCatalog = ["opus", "sonnet", "haiku"].map((model, index) => ({
   slug: model,
@@ -269,6 +269,8 @@ export async function handleRequest(request: Request, peer?: string): Promise<Re
       : cause instanceof PerpetualWaitAborted
         ? 503
         : 502;
-    return error(message, status);
+    // The message may be CLI stderr; `code` is a fixed category word a caller can log
+    // (today-daemon's memory summaries, memory-summary-haiku-502).
+    return error(message, status, status === 502 ? errorCategory(cause) : undefined);
   }
 }
