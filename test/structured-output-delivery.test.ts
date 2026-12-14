@@ -3,6 +3,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resetAccountState } from "../src/accounts";
+import { handleRequest } from "../src/app";
 import { closeIdleWorkers, runClaude, systemPrompt } from "../src/claude";
 
 // memory-summary-haiku-502: Haiku answered tool-less memory summaries in prose and
@@ -140,4 +141,17 @@ for await (const _ of createInterface({ input: process.stdin })) {
     }
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("the 502 names its failure category in error.code, a fixed word callers may log", async () => {
+  await withFake(99, async () => {
+    const response = await handleRequest(new Request("http://local/v1/responses", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...summaryRequest(), stream: false }),
+    }));
+    expect(response.status).toBe(502);
+    const body = (await response.json()) as { error: { code?: string } };
+    expect(body.error.code).toBe("invalid_output");
+  });
 });
