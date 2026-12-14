@@ -68,7 +68,8 @@ for await (const line of createInterface({ input: process.stdin })) {
       expect(JSON.stringify(logs)).not.toContain("hello");
       expect(JSON.stringify(logs)).not.toContain("private-diagnostic-marker");
       for (const row of logs) {
-        expect(Object.keys(row).every((key) => ["timestamp", "event", "requestId", "account", "nextAccount", "workerId", "attempt", "category", "status"].includes(key))).toBe(true);
+        // `message` holds only proxy-written text (claude.ts failureMessage).
+        expect(Object.keys(row).every((key) => ["timestamp", "event", "requestId", "account", "nextAccount", "workerId", "attempt", "category", "status", "message"].includes(key))).toBe(true);
         if (mode !== "other") expect(row.category).toBe("authentication");
       }
     } finally {

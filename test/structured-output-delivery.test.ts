@@ -103,3 +103,41 @@ test("a tool-less request's system prompt says plain answers go through Structur
   } as never);
   expect(withTools).not.toContain("Deliver every answer through StructuredOutput");
 });
+
+test("CLI stderr never lands in a failure row's message", async () => {
+  const root = await mkdtemp(join(tmpdir(), "claude-stderr-"));
+  const saved = Object.fromEntries(["CLAUDE_BIN", "CLAUDE_CONFIG_DIR", "PROXY_STATE_DIR"]
+    .map((key) => [key, process.env[key]]));
+  const base = join(root, "base");
+  const state = join(root, "state");
+  const fake = join(root, "fake.mjs");
+  await mkdir(base);
+  await mkdir(state);
+  await writeFile(fake, `#!${process.execPath}
+import { createInterface } from "node:readline";
+for await (const _ of createInterface({ input: process.stdin })) {
+  process.stderr.write("private-stderr-marker\\n");
+  process.exit(1);
+}
+`);
+  await chmod(fake, 0o755);
+  closeIdleWorkers();
+  resetAccountState();
+  process.env.CLAUDE_BIN = fake;
+  process.env.CLAUDE_CONFIG_DIR = base;
+  process.env.PROXY_STATE_DIR = state;
+  try {
+    await expect(runClaude(summaryRequest())).rejects.toThrow("private-stderr-marker");
+    const log = await readFile(join(state, "failures.jsonl"), "utf8");
+    expect(log).toContain("request_failed");
+    expect(log).not.toContain("private-stderr-marker");
+    expect(log).not.toContain("\"message\"");
+  } finally {
+    closeIdleWorkers();
+    resetAccountState();
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});

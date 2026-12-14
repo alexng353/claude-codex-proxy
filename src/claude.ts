@@ -29,6 +29,7 @@ import {
 } from "./accounts";
 import { recordUsage } from "./usage";
 import { failureCategory, recordFailure } from "./failures";
+import { scrubText } from "./scrub.mjs";
 import { normalizeVisualizeReferences } from "./visualize";
 import { repairLiteralNewlines } from "./literal-newlines";
 import {
@@ -99,6 +100,15 @@ const MODEL_ALIASES: Record<string, string> = {
 };
 
 const CODEX_TOOL_SYSTEM_PROMPT = `You are running inside a Codex agent loop. Tools described in <available_tools> are real, available Codex tools even though they are not present in Claude Code's native tool registry. Invoke them by returning their exact name and arguments in the required structured tool_calls output. Never claim that a listed Codex tool is unavailable merely because it is absent from the native registry. When a Codex browser, node_repl, cua_repl, or computer tool is listed, use it for browser requests instead of substituting WebFetch, web search, curl, or another native tool.`;
+
+const TOOLLESS_DELIVERY_PROMPT = `This request has no Codex tools. Deliver every answer through StructuredOutput, even when the task asks for plain text or "just the line": put the answer, exactly as it should be read, in text and leave tool_calls empty. StructuredOutput is available to you; text written outside it never reaches the caller.`;
+
+/**
+ * Sent once when a turn ended in prose with no StructuredOutput call. Claude Code
+ * nudges once itself; Haiku sometimes refuses that nudge (memory-summary-haiku-502),
+ * and the request then failed outright.
+ */
+const DELIVERY_CORRECTION = `<tool_error>\nYour answer was not delivered: text written outside StructuredOutput never reaches the caller, and StructuredOutput is available to you. Call StructuredOutput now with the answer exactly as it should be read in text (and tool_calls, empty unless you are calling a tool). Leave out any remark about tools or this format. If your input looked cut off, answer from what you have.\n</tool_error>`;
 
 /** How many times one answer may be sent back to its worker for correction. */
 const MAX_CORRECTIONS = 2;
@@ -251,7 +261,12 @@ function sessionArgs(session?: SessionLaunch): string[] {
 
 export function systemPrompt(request: ResponsesRequest): string {
   // A named chat's identity line comes first, right after Claude Code's own fixed prefix.
-  return [request.agentIdentity, CODEX_TOOL_SYSTEM_PROMPT, systemContext(request)]
+  // Only tool-less requests (Today's memory summaries and the like) get the delivery
+  // line: with no <available_tools>, Haiku read "output just the line" as plain text
+  // and never called StructuredOutput (memory-summary-haiku-502). Requests with
+  // tools keep their exact prompt, so Codex chats keep their prompt cache.
+  const delivery = (request.tools ?? []).length === 0 ? TOOLLESS_DELIVERY_PROMPT : undefined;
+  return [request.agentIdentity, CODEX_TOOL_SYSTEM_PROMPT, delivery, systemContext(request)]
     .filter(Boolean)
     .join("\n\n");
 }
@@ -1101,6 +1116,33 @@ function errorCategory(error: unknown): string {
   return failureCategory(error instanceof ClaudeFailure ? error.status : undefined, String(error));
 }
 
+/** The turn succeeded but gave no answer the proxy can read (prose only, usually). */
+class InvalidStructuredOutput extends Error {
+  constructor() {
+    super("Claude CLI returned invalid structured output");
+  }
+}
+
+/** Messages the proxy writes itself; anything else may be CLI text or stderr. */
+const PROXY_MESSAGES = [
+  /^Claude CLI returned invalid structured output$/,
+  /^Claude CLI timed out after \d+ms$/,
+  /^Claude CLI exited with code -?\d+$/,
+  /^Claude CLI worker is (closed|already processing a turn)$/,
+  /^Claude CLI requested unavailable tool: /,
+  /^Unable to record the thread's Claude account$/,
+];
+
+/**
+ * The failure row's message: only text the proxy wrote itself, scrubbed and
+ * bounded. CLI results and stderr can hold prompts or credentials and never go in.
+ */
+function failureMessage(error: unknown): string | undefined {
+  if (error instanceof ClaudeFailure || !(error instanceof Error)) return undefined;
+  if (!PROXY_MESSAGES.some((pattern) => pattern.test(error.message))) return undefined;
+  return scrubText(error.message).slice(0, 200);
+}
+
 // Answers that came from a real StructuredOutput call. Everything else (the
 // plain-text JSON fallback, or any future path) counts as fallback, so the native
 // guard never converts it (review r1 F1; allow-list per pntcf r2 Bacon L1).
@@ -1125,9 +1167,31 @@ export function parseStructuredOutput(result: ClaudeResult): StructuredOutput {
     typeof structured.text !== "string" ||
     !Array.isArray(structured.tool_calls)
   )
-    throw new Error("Claude CLI returned invalid structured output");
+    throw new InvalidStructuredOutput();
   if (result.structured_output) viaStructuredOutput.add(structured);
   return structured;
+}
+
+/**
+ * The turn's answer, after one correction on the same worker (it keeps its cache)
+ * when the model answered in prose only. One is enough in practice and bounds the
+ * cost; a second refusal fails the request as before.
+ */
+async function deliveredOutput(
+  worker: ClaudeWorker,
+  turn: TurnContext,
+  result: ClaudeResult,
+  attempt: number,
+): Promise<StructuredOutput> {
+  try {
+    return parseStructuredOutput(result);
+  } catch (error) {
+    if (!(error instanceof InvalidStructuredOutput)) throw error;
+  }
+  console.error(`Claude answered without StructuredOutput (${worker.model}); asking once more`);
+  return parseStructuredOutput(
+    await worker.run([{ type: "text", text: DELIVERY_CORRECTION }], turn, attempt + 1),
+  );
 }
 
 const inFlight = new Map<string, number>();
@@ -1220,7 +1284,7 @@ async function runClaudeRequest(
       if (failoverAccount(requestId, turn.account, errorCategory(error)))
         continue;
       recordFailure({ event: "request_failed", requestId, account: turn.account?.name,
-        category: errorCategory(error) });
+        category: errorCategory(error), message: failureMessage(error) });
       throw error;
     }
     if (threadId && turn.account) {
@@ -1306,7 +1370,8 @@ async function runClaudeTurn(
   let structured: StructuredOutput;
   try {
     let result: ClaudeResult;
-    for (let attempt = 1; ; attempt++) {
+    let attempt = 1;
+    for (; ; attempt++) {
       try {
         result = await worker.run(prepared.content, turn, attempt);
       } catch (error) {
@@ -1357,7 +1422,7 @@ async function runClaudeTurn(
       // Keep the original checkpoint and delta across every rejected account.
       worker = await replayWorker(next);
     }
-    structured = parseStructuredOutput(result);
+    structured = await deliveredOutput(worker, turn, result, attempt);
   } catch (error) {
     worker.close("error");
     throw error;

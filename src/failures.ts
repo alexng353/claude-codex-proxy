@@ -7,6 +7,8 @@ export function failureCategory(status: unknown, message: string): string {
   if (isAuthError(status, message)) return "authentication";
   if (isLimitError(status, message)) return "quota";
   if (/Claude CLI timed out/.test(message)) return "timeout";
+  // The model answered without StructuredOutput, even after a correction.
+  if (/invalid structured output/.test(message)) return "invalid_output";
   return "worker_error";
 }
 
@@ -19,9 +21,12 @@ type Failure = {
   attempt?: number;
   category: string;
   status?: number;
+  /** Proxy-written messages only, scrubbed and bounded (claude.ts failureMessage). */
+  message?: string;
 };
 
-/** Store diagnostic metadata only; CLI errors can contain prompts or credentials. */
+/** Store diagnostic metadata only; CLI errors can contain prompts or credentials,
+ * so `message` is set only for errors the proxy wrote itself. */
 export function recordFailure(failure: Failure): void {
   try {
     mkdirSync(stateDir(), { recursive: true, mode: 0o700 });
