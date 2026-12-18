@@ -362,6 +362,25 @@ test("when the lead account is hard-limited, the classifier falls back to a soft
   expect(tokens).toEqual(["fake-token-default"]);
 });
 
+// Review r1 F5 (Dec 17): off, the classifier is offered exactly main's schema; the pantoprazole
+// kind is offered only while it is wanted.
+test("the schema sent to the classifier names pantoprazole only when it is wanted", async () => {
+  setup(["only"]);
+  const schemas: string[] = [];
+  const reply = [{ type: "result", is_error: false, structured_output: { kind: "teeth", confidence: 0.95, reason: "brushing", reading: "" } }];
+  (Bun as any).spawn = (args: string[], options: any) => {
+    schemas.push(args[args.indexOf("--json-schema") + 1]);
+    const code = `process.stdin.resume();process.stdin.on("end",()=>{console.log(${JSON.stringify(reply.map((l) => JSON.stringify(l)).join("\n"))})})`;
+    return spawn([process.execPath, "-e", code], { ...options, env: { PATH: process.env.PATH } });
+  };
+  await claudeClassifier(image, { kinds: ["teeth", "shower", "creatine"] });
+  await claudeClassifier(image, { kinds: ["pantoprazole" as any, "teeth"] });
+  expect(schemas[0]).toBe(
+    '{"type":"object","properties":{"kind":{"type":"string","enum":["teeth","shower","weight","creatine","walk","penance","none"]},"confidence":{"type":"number"},"reason":{"type":"string"},"reading":{"type":"string"}},"required":["kind","confidence","reason","reading"],"additionalProperties":false}',
+  );
+  expect(JSON.parse(schemas[1]).properties.kind.enum).toEqual(["pantoprazole", "teeth", "shower", "weight", "creatine", "walk", "penance", "none"]);
+});
+
 test("when the only uncapped account hits 429, the same call fails over to a soft-capped account", async () => {
   setup(["work"]);
   writeFileSync(join(process.env.CLAUDE_CONFIG_DIR!, "oauth-token"), "fake-token-default", { mode: 0o600 });

@@ -6,6 +6,7 @@ import {
   addDays,
   candidateSlots,
   classifyTurn,
+  delayNoteText,
   dueToday,
   emptyState,
   localTime,
@@ -13,6 +14,9 @@ import {
   messageKeys,
   outstanding,
   parseMoveText,
+  parseMoveBody,
+  RECURRING_ITEMS,
+  skipItem,
   wantedKinds,
   zonedTime,
   type GateState,
@@ -236,10 +240,57 @@ describe("requirements", () => {
     expect(pill).toContain('- "pantoprazole": a prescription pill bottle with a blue cap');
     expect(pill).toContain("Never require reading the label");
     expect(pill).toContain("images with no person that match none of the kinds above.");
-    for (const word of ["pantoprazole", "pill", "Pill"])
-      expect(parseMoveText(`MOVE ${word} 18:00`)?.items).toEqual(["morning-pantoprazole"]);
-    expect(parseMoveText("MOVE morning 09:00")?.items?.[0]).toBe("morning-pantoprazole");
+    for (const word of ["pantoprazole", "pill", "Pill", "pills"]) {
+      expect(parseMoveText(`MOVE ${word} 18:00`, true)?.items).toEqual(["morning-pantoprazole"]);
+      // Review r1 F1: off, these words are ordinary chat text, as on main.
+      expect(parseMoveText(`MOVE ${word} 18:00`)).toBeNull();
+    }
+    expect(parseMoveText("MOVE morning 09:00", true)?.items?.[0]).toBe("morning-pantoprazole");
+    expect(parseMoveText("MOVE morning 09:00")?.items).toEqual(["morning-teeth", "morning-weight", "morning-creatine", "morning-walk"]);
+    expect(parseMoveBody({ item: "pill", to: "18:00" })).toEqual({
+      error: "item must be teeth, morning teeth, night teeth, shower, weight, creatine, walk, morning, gym or all",
+    });
+    expect("cmd" in parseMoveBody({ item: "pill", to: "18:00" }, true)).toBe(true);
     expect(penanceProofKinds("photo of your pantoprazole bottle")).toEqual(["pantoprazole"]);
+    // Review r1 F5: a generic pill bottle never stands in for a whole penance.
+    expect(penanceProofKinds("a photo of the pill bottle beside a full glass of water")).toEqual([]);
+  });
+
+  test("review r1: off, the item list, skip and DELAY note are main's; on, pantoprazole leads", () => {
+    expect([...RECURRING_ITEMS]).toEqual(["morning-teeth", "night-teeth", "shower", "morning-weight", "morning-creatine", "morning-walk"]);
+    const s = state();
+    const before = JSON.stringify(s);
+    const now = at(DAY, "08:00");
+    expect(skipItem(s, "2026-10-09/morning-pantoprazole", { by: "t", reason: "r" }, now)).toEqual({
+      ok: false,
+      error:
+        "target must be gym/<plan id> or YYYY-MM-DD/<item> with item one of morning-teeth, night-teeth, shower, morning-weight, morning-creatine, morning-walk",
+    });
+    expect(JSON.stringify(s)).toBe(before);
+    s.pantoprazoleStartsAt = new Date(at(DAY, "05:00")).toISOString();
+    expect(skipItem(s, "2026-10-09/morning-pantoprazole", { by: "t", reason: "r" }, now).ok).toBe(true);
+    const until = at(DAY, "09:45");
+    expect(delayNoteText(until)).toContain(
+      "Alex used DELAY to postpone his morning photos (teeth, plus the weigh-in, creatine and outdoor walk when due) until 09:45.",
+    );
+    expect(delayNoteText(until, true)).toContain(
+      "Alex used DELAY to postpone his morning photos (pantoprazole and teeth, plus the weigh-in, creatine and outdoor walk when due) until 09:45.",
+    );
+  });
+
+  test("review r1 F6: moved after teeth, pantoprazole still comes first among the morning rows", () => {
+    const iso = (time: string) => new Date(at(DAY, time)).toISOString();
+    for (const order of [["morning-teeth", "morning-pantoprazole"], ["morning-pantoprazole", "morning-teeth"]]) {
+      const s = state();
+      s.filled["2026-10-07/shower"] = "x";
+      s.filled["2026-10-07/night-teeth"] = "x";
+      s.pantoprazoleStartsAt = iso("05:00");
+      s.moves = order.map((item, i) => ({ slot: `${DAY}/${item}`, from: iso("05:00"), to: iso("09:00"), by: "t", at: iso(`06:0${i}`) }));
+      expect(dueToday(s, at(DAY, "06:30")).map((r) => r.slot).filter((x) => x.includes("/morning-"))).toEqual([
+        `${DAY}/morning-pantoprazole`,
+        `${DAY}/morning-teeth`,
+      ]);
+    }
   });
 
   test("classifier prompt: walk and creatine only when wanted; a matching penance wins", () => {

@@ -851,7 +851,7 @@ describe("DELAY", () => {
     await decide(request([env, user("DELAY")]));
     const first = [env, user("DELAY"), assistant("⏰"), user("summarise the agenda")];
     const one = await decide(request(first));
-    const nag = "Alex used DELAY to postpone his morning photos (teeth, plus the pantoprazole, weigh-in, creatine and outdoor walk when due) until 09:45.";
+    const nag = "Alex used DELAY to postpone his morning photos (teeth, plus the weigh-in, creatine and outdoor walk when due) until 09:45.";
     const firstInput = one.action === "forward" ? (one.request.input as ResponseInputItem[]) : [];
     expect(JSON.stringify(firstInput[3])).toContain(nag);
     expect(JSON.stringify(firstInput[3])).toContain("End your final reply to this message with one short line asking him to send the missing morning photo.");

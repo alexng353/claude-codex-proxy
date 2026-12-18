@@ -78,8 +78,6 @@ describe("hygiene_status", () => {
     expect(s.day).toBe("2026-11-21");
     const by = Object.fromEntries(s.items.map((i: any) => [i.item, i.status]));
     expect(by).toEqual({
-      // Listed for every recurring item, opted in or not, like the weigh-in.
-      "morning-pantoprazole": "not due",
       "morning-teeth": "credited",
       "night-teeth": "due later",
       shower: "not due",
@@ -94,6 +92,43 @@ describe("hygiene_status", () => {
     for (const w of [WORDS, "walrus", "old words here", "phrase", "retired", "penance"]) expect(all).not.toContain(w);
     expect(r.content[0].text).toContain("Bypasses: 31; open debts: 2");
     expect(calls.map((c) => c.route)).toEqual(["status"]);
+  });
+});
+
+// Review r1 (Dec 17): the pantoprazole row and target exist only once the gate reports the opt-in.
+describe("morning pantoprazole", () => {
+  const ON = { ...MAKASSAR, pantoprazoleStartsAt: "2026-11-01T12:00:00.000Z" };
+
+  test("hygiene_status lists it first only when the gate reports pantoprazoleStartsAt", async () => {
+    fake(ON);
+    const r = await call("hygiene_status");
+    expect(r.structuredContent.items.map((i: any) => i.item)).toEqual([
+      "morning-pantoprazole",
+      "morning-teeth",
+      "night-teeth",
+      "shower",
+      "morning-weight",
+      "morning-creatine",
+      "morning-walk",
+    ]);
+  });
+
+  test("a skip of it is refused with main's text while off, and reaches the gate when on", async () => {
+    const off = fake(MAKASSAR);
+    const refused = await call("hygiene_skip", { target: "2026-11-22/morning-pantoprazole", reason: "travel" });
+    expect(refused.isError).toBe(true);
+    expect(refused.content[0].text).toBe(
+      "target must be YYYY-MM-DD/<item> with item one of morning-teeth, night-teeth, shower, morning-weight, morning-creatine, morning-walk (gym plans: gym_plan_skip)",
+    );
+    expect(off.map((c) => c.route)).not.toContain("skip");
+    const byItem = await call("hygiene_skip", { item: "morning-pantoprazole", reason: "travel" });
+    expect(byItem.content[0].text).toBe(
+      "item must be one of morning-teeth, night-teeth, shower, morning-weight, morning-creatine, morning-walk",
+    );
+    expect(off.map((c) => c.route)).not.toContain("skip");
+    const on = fake(ON);
+    expect((await call("hygiene_skip", { item: "morning-pantoprazole", reason: "travel" })).isError).toBe(false);
+    expect(on.at(-1)).toEqual({ route: "skip", body: { target: "2026-11-21/morning-pantoprazole", by: `chat:${THREAD}`, reason: "travel" } });
   });
 });
 
