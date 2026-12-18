@@ -132,7 +132,7 @@ export const HYGIENE_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        item: { type: "string", maxLength: 40, description: "teeth, morning teeth, night teeth, shower, weight, creatine, walk, morning or gym." },
+        item: { type: "string", maxLength: 40, description: "pantoprazole (or pill), teeth, morning teeth, night teeth, shower, weight, creatine, walk, morning or gym." },
         to: { type: "string", maxLength: 40, description: "24-hour HH:MM on the gate's local day (hygiene_status shows its zone), 6:30pm, or ISO 8601 with an offset." },
         reason: { type: "string", description: "Alex's request, in one line; logged." },
       },

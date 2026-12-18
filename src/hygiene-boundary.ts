@@ -43,7 +43,8 @@ export function boundaryValues(state: GateState, now: number): Array<{ kind: Bou
   add("morning", zonedTime(day, MORNING_MINUTE));
   add("morning", zonedTime(addDays(day, 1), MORNING_MINUTE));
   // B-start: the enforcement start dates.
-  for (const value of [state.startsAt, state.weighInStartsAt, state.creatineStartsAt, state.walkStartsAt]) iso("start", value);
+  for (const value of [state.startsAt, state.weighInStartsAt, state.creatineStartsAt, state.walkStartsAt, state.pantoprazoleStartsAt])
+    iso("start", value);
   // B-delay, B-bypass.
   iso("delay", state.delay?.until);
   iso("bypass", state.bypass?.until);

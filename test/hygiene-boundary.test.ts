@@ -133,6 +133,7 @@ const SITES: Record<string, BoundaryKind | "none"> = {
   "cancelledLate: return !!cancel && (ms(cancel.at) >= ms(plan.start) || startedBefore(plan, ms(cancel.at)));": "none",
   "candidateSlots: return minutes >= MORNING_MINUTE && open(slot.weight(day)) && takesPhoto(state, slot.weight(day), now)": "morning",
   "candidateSlots: return minutes >= MORNING_MINUTE && open(slot.creatine(day)) && takesPhoto(state, slot.creatine(day), now)": "morning",
+  "candidateSlots: return minutes >= MORNING_MINUTE && open(slot.pantoprazole(day)) && takesPhoto(state, slot.pantoprazole(day), now)": "morning",
   "candidateSlots: if (minutes < MORNING_MINUTE || !open(slot.walk(day)) || !takesPhoto(state, slot.walk(day), now)) return [];": "morning",
   "chargeBrokenMoves: if (now < end || state.filled[name]) continue;": "lapse",
   'chargeBrokenMoves: (d) => d.source !== "move" && Date.parse(d.at) >= to && Date.parse(d.at) < end && (d.items ?? []).includes(item),': "none",

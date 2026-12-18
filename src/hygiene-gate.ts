@@ -356,7 +356,7 @@ const RETAIN_MS = 400 * 86_400_000;
 // Exhaustive so new schema fields stop being treated as opaque handoff data.
 const stateFields: Record<keyof GateState, true> = {
   asks: true, commands: true, contextualImages: true, version: true, startsAt: true, weighInStartsAt: true, creatineStartsAt: true,
-  walkStartsAt: true, cancellations: true, skips: true, suspensions: true,
+  walkStartsAt: true, pantoprazoleStartsAt: true, cancellations: true, skips: true, suspensions: true,
   images: true, filled: true, bypass: true, delay: true, moves: true, debts: true,
   notes: true, extraGatedTriggers: true, zones: true, gym: true, shieldBypasses: true,
   screenTime: true, settingsLock: true, screenTimePause: true, adultFilter: true, bedtime: true,
@@ -1545,18 +1545,20 @@ async function checkImage(
     return { line: `❌ photo not clear enough to accept: ${verdict.reason || "low confidence"}` };
   }
   const target = slotsFor(verdict.kind as ProofKind)[0];
-  // An everyday outdoor or kitchen photo must not start a walk or count as creatine by accident:
+  // An everyday outdoor or kitchen photo must not start a walk or count as creatine by accident,
+  // and a pill-bottle photo sent to ask about the medicine must not count as pantoprazole:
   // only one sent to unlock the gate, during DELAY, for a requirement Alex moved (MOVE/LATER),
-  // or through Cairn's proof flow counts. One exception: creatine in a chat counts for a slot only
+  // or through Cairn's proof flow counts. One exception: creatine or pantoprazole in a chat counts for a slot only
   // a travel day excuses, so the morning after a flight it can be sent without Cairn (Dec 3). Never
   // a walk: the gate is clear all travel day, and airport and street photos are common then
-  // (review M1); a wrong creatine fill is bounded to one a travel day and never locks.
+  // (review M1); a wrong creatine or pantoprazole fill is bounded to one a travel day and never locks.
+  const pantoprazoleOrCreatine = verdict.kind === "creatine" || verdict.kind === "pantoprazole";
   const meant =
-    (verdict.kind !== "walk" && verdict.kind !== "creatine") ||
+    (verdict.kind !== "walk" && !pantoprazoleOrCreatine) ||
     record.locked ||
     source.thread === "cairn" ||
     delayActive(state, now) ||
-    (verdict.kind === "creatine" && !!target && travelExcused(state, target, now)) ||
+    (pantoprazoleOrCreatine && !!target && travelExcused(state, target, now)) ||
     (!!target && (state.moves ?? []).some((m) => m.slot === target || (target.endsWith("/morning-walk-start") && m.slot === target.replace(/-start$/, ""))));
   if (!target) {
     state.images.push({ ...record, verdict: "unneeded" });
@@ -1942,7 +1944,12 @@ function delayReply(state: GateState, now: number): string {
   const { day, minutes } = localTime(now);
   const due = outstanding(state, now);
   const morningOnly = onlyMorningDue(state, due, now);
-  const single: Record<string, string> = { weight: "weigh-in photo", creatine: "creatine photo", walk: "walk photos" };
+  const single: Record<string, string> = {
+    pantoprazole: "pantoprazole photo",
+    weight: "weigh-in photo",
+    creatine: "creatine photo",
+    walk: "walk photos",
+  };
   const photos = due.length > 1 ? "morning photos" : (single[due[0]?.kind ?? ""] ?? "teeth photo");
   if (delayActive(state, now))
     return `⏰ delay already open until ${clockLabel(Date.parse(state.delay.until!))}. Send the morning photo when you can.`;

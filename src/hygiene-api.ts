@@ -89,6 +89,7 @@ const TARGETS: Record<string, ProofTarget> = {
   teeth_morning: { kind: "teeth" as ProofKind, slot: (s) => s.endsWith("/morning-teeth") },
   weight_morning: { kind: "weight" as ProofKind, slot: (s) => s.endsWith("/morning-weight") },
   creatine_morning: { kind: "creatine" as ProofKind, slot: (s) => s.endsWith("/morning-creatine") },
+  pantoprazole_morning: { kind: "pantoprazole" as ProofKind, slot: (s) => s.endsWith("/morning-pantoprazole") },
   // Either photo of the walk: the first starts it, one 15+ min later finishes it.
   walk_morning: { kind: "walk" as ProofKind, slot: (s) => s.endsWith("/morning-walk-start") || s.endsWith("/morning-walk") },
   // An unpaid penance's photo, judged against its description (Nov 3: Cairn had no way to
@@ -275,7 +276,7 @@ export async function handleHygieneApi(request: Request, url: URL): Promise<Resp
       return json({ error: "body must be JSON" }, 400);
     }
     const target = typeof body.kind === "string" ? TARGETS[body.kind] : undefined;
-    if (!target) return json({ error: "kind must be shower, teeth_night, teeth_morning, weight_morning, creatine_morning, walk_morning or penance" }, 400);
+    if (!target) return json({ error: "kind must be shower, teeth_night, pantoprazole_morning, teeth_morning, weight_morning, creatine_morning, walk_morning or penance" }, 400);
     const image = decodeImage(body);
     if (!image) return json({ error: "image must be base64 or a data: URL" }, 400);
     if (image.bytes.length > MAX_IMAGE_BYTES) return json({ error: "image is larger than 25 MB" }, 413);

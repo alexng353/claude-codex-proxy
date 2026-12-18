@@ -16,6 +16,9 @@ import type { ItemAsk } from "./hygiene-ask";
  *   walk is two outdoor photos at least 15 minutes apart by the time the
  *   gate checked them: chat attachments arrive without EXIF, so the camera
  *   clock can't be used. DELAY postpones every morning requirement.
+ * - Morning pantoprazole (once `pantoprazoleStartsAt` is set) arms at 05:00
+ *   too: one photo of the blue-cap prescription bottle. It is listed first
+ *   among the morning items, and otherwise behaves like creatine.
  * - Night teeth (taken at or after 17:00) and a shower (any time that day)
  *   are due by midnight. If either is missing at 00:00 the gate locks until
  *   it is supplied. That overdue lock is separate from the next morning's
@@ -72,7 +75,7 @@ export const MIN_CONFIDENCE = 0.6;
 /** The outdoor walk's second photo counts this long after the first. */
 export const WALK_MS = 15 * 60 * 1000;
 
-export type ProofKind = "teeth" | "shower" | "weight" | "creatine" | "walk" | "penance";
+export type ProofKind = "pantoprazole" | "teeth" | "shower" | "weight" | "creatine" | "walk" | "penance";
 export type ClassifiedKind = ProofKind | "none";
 
 export type ImageVerdict =
@@ -227,6 +230,8 @@ export type GateState = {
   creatineStartsAt?: string;
   /** First morning outdoor walk to enforce; absent means off. */
   walkStartsAt?: string;
+  /** First morning pantoprazole photo to enforce; absent means off. */
+  pantoprazoleStartsAt?: string;
   cancellations?: Record<string, { at: string; reason: string }>;
   /**
    * Photo requirements excused for one day (gym plans keep theirs on the plan, GymPlan.skipped).
@@ -568,6 +573,7 @@ export type Requirement = {
 };
 
 const slot = {
+  pantoprazole: (day: string) => `${day}/morning-pantoprazole`,
   morning: (day: string) => `${day}/morning-teeth`,
   weight: (day: string) => `${day}/morning-weight`,
   creatine: (day: string) => `${day}/morning-creatine`,
@@ -588,13 +594,14 @@ function armMs(slotName: string): number {
 
 /** Morning requirements added after launch: each is off until its own start field is set. */
 const OPT_IN: Record<string, (state: GateState) => string | undefined> = {
+  "morning-pantoprazole": (state) => state.pantoprazoleStartsAt,
   "morning-weight": (state) => state.weighInStartsAt,
   "morning-creatine": (state) => state.creatineStartsAt,
   "morning-walk": (state) => state.walkStartsAt,
   "morning-walk-start": (state) => state.walkStartsAt,
 };
 
-export const RECURRING_ITEMS = ["morning-teeth", "night-teeth", "shower", "morning-weight", "morning-creatine", "morning-walk"] as const;
+export const RECURRING_ITEMS = ["morning-pantoprazole", "morning-teeth", "night-teeth", "shower", "morning-weight", "morning-creatine", "morning-walk"] as const;
 export function itemKey(slot: string): string {
   if (slot.startsWith("gym/") || slot.startsWith("penance/")) return slot;
   return slot.split("/")[1]?.replace(/-walk-start$/, "-walk") ?? slot;
@@ -903,7 +910,7 @@ function takesPhoto(state: GateState, slotName: string, now: number): boolean {
 
 /** This morning's enforced slots, which DELAY postpones together. */
 function morningSlots(state: GateState, day: string, now: number): string[] {
-  return [slot.morning(day), slot.weight(day), slot.creatine(day), slot.walk(day)].filter((name) =>
+  return [slot.pantoprazole(day), slot.morning(day), slot.weight(day), slot.creatine(day), slot.walk(day)].filter((name) =>
     enforced(state, name, now),
   );
 }
@@ -953,6 +960,7 @@ export function outstanding(state: GateState, now: number, gymResults?: PlanResu
   add(slot.shower(yesterday), "shower", `shower photo${overdue}`);
   add(slot.night(yesterday), "teeth", `night teeth photo${overdue}`);
   if (minutes >= MORNING_MINUTE && !delayActive(state, now)) {
+    add(slot.pantoprazole(day), "pantoprazole", "morning pantoprazole photo (blue-cap pill bottle)");
     add(slot.morning(day), "teeth", "morning teeth photo");
     add(slot.weight(day), "weight", "morning weigh-in photo (scale reading)");
     add(slot.creatine(day), "creatine", "morning creatine photo (scoop or glass)");
@@ -1012,6 +1020,7 @@ export function dueToday(state: GateState, now: number, gymResults?: PlanResult[
     else if (travelExcused(state, name, now))
       result.push({ slot: name, kind, label: `${what} (${minutes < MORNING_MINUTE ? "from 05:00, " : ""}travel day: doesn't lock)` });
   };
+  morning(slot.pantoprazole(day), "pantoprazole", "morning pantoprazole photo");
   morning(slot.morning(day), "teeth", "morning teeth photo");
   morning(slot.weight(day), "weight", "morning weigh-in photo");
   morning(slot.creatine(day), "creatine", "morning creatine photo");
@@ -1169,6 +1178,7 @@ function effectiveDue(state: GateState, slotName: string, now: number): number {
 function slotKind(name: string): ProofKind {
   const item = itemKey(name);
   if (item === "shower") return "shower";
+  if (item === "morning-pantoprazole") return "pantoprazole";
   if (item === "morning-weight") return "weight";
   if (item === "morning-creatine") return "creatine";
   if (item === "morning-walk") return "walk";
@@ -1179,7 +1189,7 @@ function slotKind(name: string): ProofKind {
 export function movableSlots(state: GateState, now: number): string[] {
   const { day } = localTime(now);
   const yesterday = addDays(day, -1);
-  return [slot.shower(yesterday), slot.night(yesterday), slot.morning(day), slot.weight(day), slot.creatine(day), slot.walk(day)].filter(
+  return [slot.shower(yesterday), slot.night(yesterday), slot.pantoprazole(day), slot.morning(day), slot.weight(day), slot.creatine(day), slot.walk(day)].filter(
     (name) => !state.filled[name] && enforced(state, name, now) && !(isOverdueItem(name) && now >= overdueLimit(name)),
   );
 }
@@ -1243,8 +1253,11 @@ export type MoveCommand = {
   otherDay: boolean;
 };
 
-const MORNING_ITEMS = ["morning-teeth", "morning-weight", "morning-creatine", "morning-walk"];
+const MORNING_ITEMS = ["morning-pantoprazole", "morning-teeth", "morning-weight", "morning-creatine", "morning-walk"];
 const ITEM_WORDS: Record<string, string[]> = {
+  pantoprazole: ["morning-pantoprazole"],
+  pill: ["morning-pantoprazole"],
+  pills: ["morning-pantoprazole"],
   teeth: ["morning-teeth", "night-teeth"],
   brush: ["morning-teeth", "night-teeth"],
   shower: ["shower"],
@@ -1286,7 +1299,7 @@ export function parseMoveBody(body: { item?: unknown; to?: unknown } | null | un
   if (typeof body?.to !== "string" || (body.item !== undefined && body.item !== null && typeof body.item !== "string"))
     return { error: "to (string) is required; item is an optional string" };
   const items = parseMoveItems(typeof body.item === "string" ? body.item.trim().split(/\s+/) : []);
-  if (!items) return { error: "item must be teeth, morning teeth, night teeth, shower, weight, creatine, walk, morning, gym or all" };
+  if (!items) return { error: "item must be pantoprazole (or pill), teeth, morning teeth, night teeth, shower, weight, creatine, walk, morning, gym or all" };
   return { cmd: { ...items, time: body.to.slice(0, 40), otherDay: false } };
 }
 
@@ -1443,6 +1456,10 @@ export function candidateSlots(state: GateState, kind: ProofKind, now: number): 
   const yesterday = addDays(day, -1);
   const open = (name: string) => slotOpen(state, name, now);
   if (kind === "penance") return openPenance(state).map((d) => slot.penance(d.id)).filter(open);
+  if (kind === "pantoprazole")
+    return minutes >= MORNING_MINUTE && open(slot.pantoprazole(day)) && takesPhoto(state, slot.pantoprazole(day), now)
+      ? [slot.pantoprazole(day)]
+      : [];
   if (kind === "weight")
     return minutes >= MORNING_MINUTE && open(slot.weight(day)) && takesPhoto(state, slot.weight(day), now)
       ? [slot.weight(day)]
@@ -1473,7 +1490,7 @@ export function candidateSlots(state: GateState, kind: ProofKind, now: number): 
 
 /** Proof kinds worth asking the classifier about right now. */
 export function wantedKinds(state: GateState, now: number): ProofKind[] {
-  return (["teeth", "shower", "weight", "creatine", "walk", "penance"] as const).filter(
+  return (["pantoprazole", "teeth", "shower", "weight", "creatine", "walk", "penance"] as const).filter(
     (kind) => candidateSlots(state, kind, now).length > 0,
   );
 }
@@ -1494,6 +1511,8 @@ export function slotLabel(name: string, state?: GateState): string {
           ? "morning weigh-in"
           : kind === "morning-creatine"
             ? "morning creatine"
+            : kind === "morning-pantoprazole"
+              ? "morning pantoprazole"
             : kind === "morning-walk"
               ? "outdoor walk"
               : kind === "morning-walk-start"
@@ -1992,6 +2011,8 @@ export const hasNote = (item: ResponseInputItem) => partsOf(item).some(isNotePar
 // ---- Rendering ----
 
 const EMOJI: Record<Requirement["kind"], string> = {
+  // A stethoscope: the pill emoji is creatine's.
+  pantoprazole: "🩺",
   teeth: "🪥",
   shower: "🚿",
   weight: "🏋️",
@@ -2059,13 +2080,19 @@ export function imageMarker(record: ImageRecord, state?: GateState): string {
 }
 
 /**
- * Photos of Alex in the bathroom never reach the working model. Outdoor walk
- * and creatine photos are not private, so they reach it unless they are copies.
+ * Photos of Alex in the bathroom never reach the working model. Outdoor walk,
+ * creatine and pill-bottle photos are not bathroom photos, so they reach it
+ * unless they are copies (a bottle photo sent to ask about the medicine stays
+ * readable).
  */
 export const isWithheld = (record: ImageRecord) =>
   !record.manual &&
   (record.verdict === "duplicate" ||
-    (record.kind !== null && record.kind !== "none" && record.kind !== "walk" && record.kind !== "creatine"));
+    (record.kind !== null &&
+      record.kind !== "none" &&
+      record.kind !== "walk" &&
+      record.kind !== "creatine" &&
+      record.kind !== "pantoprazole"));
 
 export function noteText(debt: Debt, baseUrl: string): string {
   const at = Date.parse(debt.at);
@@ -2110,7 +2137,7 @@ export function delayNoteText(until: number): string {
   return [
     `<${NOTE_TAG}>`,
     "Supplied automatically by Alex's hygiene gate; Alex did not type this.",
-    `Alex used DELAY to postpone his morning photos (teeth, plus the weigh-in, creatine and outdoor walk when due) until ${clockLabel(until)}.`,
+    `Alex used DELAY to postpone his morning photos (teeth, plus the pantoprazole, weigh-in, creatine and outdoor walk when due) until ${clockLabel(until)}.`,
     "End your final reply to this message with one short line asking him to send the missing morning photo.",
     `</${NOTE_TAG}>`,
   ].join("\n");

@@ -78,6 +78,8 @@ describe("hygiene_status", () => {
     expect(s.day).toBe("2026-11-21");
     const by = Object.fromEntries(s.items.map((i: any) => [i.item, i.status]));
     expect(by).toEqual({
+      // Listed for every recurring item, opted in or not, like the weigh-in.
+      "morning-pantoprazole": "not due",
       "morning-teeth": "credited",
       "night-teeth": "due later",
       shower: "not due",

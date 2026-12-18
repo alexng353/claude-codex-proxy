@@ -229,6 +229,13 @@ export function classifierPrompt(wanted: { kinds: ProofKind[]; penance?: string 
     "  The toothbrush may be manual or electric. Its head is often inside the mouth, so only the handle shows, and seen end-on that handle can look like a plain stick or cylinder at the lips. A handle held at the lips in a brushing pose, foam, or toothpaste counts as brushing; bristles need not be visible. A thing that is clearly not a toothbrush (a pen, cigarette, vape, straw, cup, spoon or food) does not.",
     '- "shower": a person who has just showered: visibly wet hair, or wet skin with a shower or bathroom background. A shoulders-up selfie is enough.',
   ];
+  // Dec 17: Alex's pantoprazole is a Medicine Shoppe bottle with a blue cap and a translucent
+  // blue body. The photo comes first thing in the morning, so it must pass dim and blurry: the
+  // blue cap and pharmacy-bottle shape decide it, never the label text.
+  if (wanted.kinds.includes("pantoprazole"))
+    lines.push(
+      '- "pantoprazole": a prescription pill bottle with a blue cap (the bottle itself is often translucent blue too), photographed directly, usually with a white pharmacy label, ideally a Medicine Shoppe Pharmacy label reading PANTOPRAZOLE. Never require reading the label, the Rx number or any text: a dim, dark, blurry, tilted or partly cropped morning photo of a blue-capped pharmacy pill bottle counts. The bottle held in a hand, open, or with a pill beside it or in a palm is fine. Not a creatine tub, scoop or powder, not a bottle that is clearly something else (a water bottle, a drink, a supplement tub), and not a screen or printout showing a bottle.',
+    );
   if (wanted.kinds.includes("weight"))
     lines.push(
       '- "weight": a real bathroom scale photographed directly, with a weight reading legible on its display. Bare feet on the scale are fine.',
@@ -248,10 +255,13 @@ export function classifierPrompt(wanted: { kinds: ProofKind[]; penance?: string 
       // Nov 4 01:23: "brushing your teeth before bed" was refused because "nothing visible shows it is before bed".
       "Judge the penance only on what a photo can show. A time or occasion it names (before bed, tonight, after the gym) is not visible in a photo and is checked by the gate from when the photo was sent; never refuse the penance for it.",
     );
-  // Creatine and walk photos have no person in them; only the other kinds need one. A penance
+  // Pantoprazole, creatine and walk photos have no person in them; only the other kinds need one. A penance
   // says what its photo shows, which may have nobody in it (comb, Nov 3).
   const personless =
-    wanted.kinds.includes("creatine") || wanted.kinds.includes("walk") || !!wanted.penance;
+    wanted.kinds.includes("pantoprazole") ||
+    wanted.kinds.includes("creatine") ||
+    wanted.kinds.includes("walk") ||
+    !!wanted.penance;
   lines.push(
     personless
       ? '- "none": anything else, including screenshots, photos of a screen, photos of printed photos, or images with no person that match none of the kinds above.'
@@ -264,6 +274,7 @@ export function classifierPrompt(wanted: { kinds: ProofKind[]; penance?: string 
 
 /** Words in a penance description that name an everyday proof kind. */
 const PENANCE_KIND_WORDS: Array<[ProofKind, RegExp]> = [
+  ["pantoprazole", /\b(pantoprazole|pill bottle)\b/i],
   ["teeth", /\b(teeth|tooth|toothbrush|floss(ing)?)\b/i],
   ["shower", /\b(shower(ing|ed)?|wet hair)\b/i],
   ["weight", /\b(scale|weigh(-| )?in|weigh(ing)? yourself)\b/i],
@@ -304,7 +315,7 @@ export function parseWeightReading(reading: string | null | undefined): number |
 export const VERDICT_SCHEMA = {
   type: "object",
   properties: {
-    kind: { type: "string", enum: ["teeth", "shower", "weight", "creatine", "walk", "penance", "none"] },
+    kind: { type: "string", enum: ["pantoprazole", "teeth", "shower", "weight", "creatine", "walk", "penance", "none"] },
     confidence: { type: "number" },
     reason: { type: "string" },
     reading: { type: "string" },
@@ -315,7 +326,7 @@ export const VERDICT_SCHEMA = {
 
 export function parseVerdict(value: unknown): Verdict {
   const v = value as Partial<Verdict> | null;
-  if (!v || !["teeth", "shower", "weight", "creatine", "walk", "penance", "none"].includes(v.kind as string))
+  if (!v || !["pantoprazole", "teeth", "shower", "weight", "creatine", "walk", "penance", "none"].includes(v.kind as string))
     throw new Error("classifier returned no usable verdict");
   const confidence = typeof v.confidence === "number" && Number.isFinite(v.confidence) ? v.confidence : 0;
   return {
