@@ -274,6 +274,19 @@ describe("travel day through the gate (fake classifier)", () => {
   });
 
   // Review M1 (Zeno, Dec 3): the gate is clear all travel day, so an outdoor photo in a chat must not
+  test("with pantoprazole opted in, a bottle photo sent in a chat counts on a travel day too", async () => {
+    await writeFile(process.env.HYGIENE_GATE_STATE!, JSON.stringify({ ...liveState(), pantoprazoleStartsAt: "2026-11-01T12:00:00.000Z" }));
+    resetGateCache();
+    expect(gateStatus().state).toBe("clear");
+    verdicts.push({ kind: "pantoprazole", confidence: 0.8, reason: "blue-capped pill bottle" } as unknown as Verdict);
+    await gateRequest(request([user("chat-bottle")]));
+    const s = await stored();
+    expect(s.filled[`${TODAY}/morning-pantoprazole`]).toBeTruthy();
+    expect(s.debts).toEqual([]);
+    expect(gateStatus().state).toBe("clear");
+  });
+
+  // Review M1 (Zeno, Dec 3): the gate is clear all travel day, so an outdoor photo in a chat must not
   // start (or finish) a walk; only Cairn's flow, a lock, DELAY or a MOVE make it meant.
   test("with the walk opted in, a chat outdoor photo on a travel day does not start the walk", async () => {
     await writeFile(process.env.HYGIENE_GATE_STATE!, JSON.stringify({ ...liveState(), walkStartsAt: "2026-11-01T12:00:00.000Z" }));

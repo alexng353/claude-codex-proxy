@@ -16,6 +16,7 @@ import {
   wantedKinds,
   zonedTime,
   type GateState,
+  type ProofKind,
 } from "../src/hygiene";
 import { isBypassAttempt } from "../src/bypass-phrase";
 import { parseAsk } from "../src/hygiene-ask";
@@ -189,6 +190,56 @@ describe("requirements", () => {
     ]);
     s.filled[`${DAY}/morning-walk`] = "x";
     expect(wantedKinds(s, at(DAY, "07:00"))).toEqual(["teeth", "shower"]);
+  });
+
+  test("pantoprazole is off by default, arms at 05:00 once enabled, and is listed first", () => {
+    const s = state();
+    s.filled["2026-10-07/shower"] = "x";
+    s.filled["2026-10-07/night-teeth"] = "x";
+    expect(candidateSlots(s, "pantoprazole" as ProofKind, at(DAY, "06:00"))).toEqual([]);
+    expect(slots(s, at(DAY, "05:00"))).toEqual([`${DAY}/morning-teeth`]);
+    (s as GateState & { pantoprazoleStartsAt?: string }).pantoprazoleStartsAt = new Date(at("2026-10-09", "05:00")).toISOString();
+    expect(slots(s, at(DAY, "05:00"))).toEqual([`${DAY}/morning-teeth`]);
+    (s as GateState & { pantoprazoleStartsAt?: string }).pantoprazoleStartsAt = new Date(at(DAY, "05:00")).toISOString();
+    expect(dueToday(s, at(DAY, "04:59")).map((r) => r.slot).filter((x) => x.includes("/morning-"))).toEqual([
+      `${DAY}/morning-pantoprazole`,
+      `${DAY}/morning-teeth`,
+    ]);
+    expect(slots(s, at(DAY, "04:59"))).toEqual([]);
+    expect(slots(s, at(DAY, "05:00"))).toEqual([`${DAY}/morning-pantoprazole`, `${DAY}/morning-teeth`]);
+    expect(wantedKinds(s, at(DAY, "05:00"))).toEqual(["pantoprazole", "teeth", "shower"]);
+    expect(candidateSlots(s, "pantoprazole" as ProofKind, at(DAY, "06:00"))).toEqual([`${DAY}/morning-pantoprazole`]);
+    expect(lockedText(outstanding(s, at(DAY, "05:00")))).toStartWith(
+      "🩺 gate armed: morning pantoprazole photo (blue-cap pill bottle), morning teeth photo",
+    );
+    // With every morning item on, it still comes first.
+    const iso = new Date(at(DAY, "05:00")).toISOString();
+    Object.assign(s, { weighInStartsAt: iso, creatineStartsAt: iso, walkStartsAt: iso });
+    expect(slots(s, at(DAY, "05:00"))).toEqual([
+      `${DAY}/morning-pantoprazole`,
+      `${DAY}/morning-teeth`,
+      `${DAY}/morning-weight`,
+      `${DAY}/morning-creatine`,
+      `${DAY}/morning-walk`,
+    ]);
+    // A missed one does not carry past midnight.
+    expect(slots(s, at("2026-10-09", "01:00"))).not.toContain(`${DAY}/morning-pantoprazole`);
+    s.filled[`${DAY}/morning-pantoprazole`] = "x";
+    expect(wantedKinds(s, at(DAY, "07:00"))).not.toContain("pantoprazole");
+  });
+
+  test("pantoprazole: verdict parser, classifier prompt, MOVE words and penance words", () => {
+    expect(parseVerdict({ kind: "pantoprazole", confidence: 0.8, reason: "blue cap", reading: "" }).kind).toBe("pantoprazole");
+    const plain = classifierPrompt({ kinds: ["teeth", "shower"] });
+    expect(plain).not.toContain('"pantoprazole"');
+    const pill = classifierPrompt({ kinds: ["pantoprazole" as ProofKind, "teeth"] });
+    expect(pill).toContain('- "pantoprazole": a prescription pill bottle with a blue cap');
+    expect(pill).toContain("Never require reading the label");
+    expect(pill).toContain("images with no person that match none of the kinds above.");
+    for (const word of ["pantoprazole", "pill", "Pill"])
+      expect(parseMoveText(`MOVE ${word} 18:00`)?.items).toEqual(["morning-pantoprazole"]);
+    expect(parseMoveText("MOVE morning 09:00")?.items?.[0]).toBe("morning-pantoprazole");
+    expect(penanceProofKinds("photo of your pantoprazole bottle")).toEqual(["pantoprazole"]);
   });
 
   test("classifier prompt: walk and creatine only when wanted; a matching penance wins", () => {

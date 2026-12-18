@@ -728,6 +728,74 @@ describe("creatine and outdoor walk", () => {
   });
 });
 
+describe("morning pantoprazole", () => {
+  const enable = async (from = at(DAY, "05:00"), extra: Record<string, unknown> = {}) => {
+    const path = process.env.HYGIENE_GATE_STATE!;
+    const raw = JSON.parse(await readFile(path, "utf8"));
+    await writeFile(path, JSON.stringify({ ...raw, pantoprazoleStartsAt: new Date(from).toISOString(), ...extra }));
+    resetGateCache();
+  };
+  const send = async (name: string) => {
+    hashes[name] = new Bun.CryptoHasher("sha256").update(name).digest("hex");
+    return decide(request([env, user({ photo: name })]));
+  };
+  const bottle: Verdict = { kind: "pantoprazole" as Verdict["kind"], confidence: 0.85, reason: "blue-capped pharmacy pill bottle, dim" };
+
+  test("off until pantoprazoleStartsAt; then listed first and a chat photo of the bottle fills it", async () => {
+    await enable(at("2026-10-09", "05:00"));
+    expect(text(await decide(request([env, user("hi")])))).toBe(
+      "🪥 gate armed: morning teeth photo\nSend a fresh photo to unlock, or reply BYPASS maple river otter.\nDoing it later today? Reply LATER and a time before midnight, e.g. LATER 21:00 (not a bypass).",
+    );
+    resetGateCache();
+    await enable();
+    expect(text(await decide(request([env, user("hi"), assistant("🪥"), user("hi again")])))).toStartWith(
+      "🩺 gate armed: morning pantoprazole photo (blue-cap pill bottle), morning teeth photo\n",
+    );
+    verdicts.push(bottle);
+    expect(text(await send("bottle"))).toStartWith("✅ morning pantoprazole (Oct 8) photo accepted.\n🪥 gate armed: morning teeth photo");
+    expect(gateStatus().lastProofs.map((p) => p.slot)).toContain(`${DAY}/morning-pantoprazole`);
+    verdicts.push({ kind: "teeth", confidence: 0.95, reason: "brushing" });
+    expect((await send("teeth")).action).toBe("forward");
+    expect(gateStatus().state).toBe("clear");
+  });
+
+  test("it is listed first beside every other morning item", async () => {
+    const iso = new Date(at(DAY, "05:00")).toISOString();
+    await enable(at(DAY, "05:00"), { weighInStartsAt: iso, creatineStartsAt: iso, walkStartsAt: iso });
+    expect(text(await decide(request([env, user("hi")])))).toStartWith(
+      "🩺 gate armed: morning pantoprazole photo (blue-cap pill bottle), morning teeth photo, morning weigh-in photo (scale reading), morning creatine photo (scoop or glass), 15-min outdoor walk",
+    );
+  });
+
+  test("DELAY postpones it with the morning photos, and expiry relocks it", async () => {
+    await enable();
+    const path = process.env.HYGIENE_GATE_STATE!;
+    const raw = JSON.parse(await readFile(path, "utf8"));
+    await writeFile(path, JSON.stringify({ ...raw, filled: { [`${DAY}/morning-teeth`]: new Date(at(DAY, "06:00")).toISOString() } }));
+    resetGateCache();
+    clock = at(DAY, "07:45");
+    expect(text(await decide(request([env, user("hi")])))).toStartWith("🩺 gate armed: morning pantoprazole photo");
+    expect(text(await decide(request([env, user("DELAY")])))).toBe(
+      "⏰ delay: gate open until 09:45. Send the pantoprazole photo before then.",
+    );
+    expect(gateStatus().delay.active).toBe(true);
+    clock = at(DAY, "09:46");
+    expect(text(await decide(request([env, user("later")])))).toStartWith("🩺 gate armed: morning pantoprazole photo");
+  });
+
+  test("a bottle photo sent while BYPASS is open doesn't count; sent again after, it does", async () => {
+    await enable();
+    expect(text(await decide(request([env, user(BYPASS)])))).toStartWith("🚪");
+    verdicts.push(bottle);
+    expect((await send("bottle")).action).toBe("forward");
+    expect(gateStatus().lastProofs.map((p) => p.slot)).not.toContain(`${DAY}/morning-pantoprazole`);
+    clock = at(DAY, "07:05");
+    verdicts.push(bottle);
+    const again = await decide(request([env, user({ photo: "bottle" }), assistant("🩺"), user("again", { photo: "bottle" })]));
+    expect(JSON.stringify(again)).toContain("morning pantoprazole (Oct 8) photo accepted");
+  });
+});
+
 describe("DELAY", () => {
   const morningLocked = async () => {
     clock = at(DAY, "07:45");
@@ -1288,6 +1356,18 @@ describe("Cairn API", () => {
     );
   const submit = (kind: string, name: string, token = "phone") =>
     api("/proofs", { method: "POST", token, body: JSON.stringify({ kind, image: Buffer.from(name).toString("base64") }) });
+
+  test("pantoprazole_morning fills the pantoprazole slot once it is enabled", async () => {
+    verdicts.push({ kind: "pantoprazole" as Verdict["kind"], confidence: 0.9, reason: "blue-capped pill bottle" });
+    expect((await submit("pantoprazole_morning", "off").then((r) => r.json()) as any).result).not.toBe("pass");
+    const path = process.env.HYGIENE_GATE_STATE!;
+    const raw = JSON.parse(await readFile(path, "utf8"));
+    await writeFile(path, JSON.stringify({ ...raw, pantoprazoleStartsAt: new Date(at(DAY, "05:00")).toISOString() }));
+    resetGateCache();
+    verdicts.push({ kind: "pantoprazole" as Verdict["kind"], confidence: 0.9, reason: "blue-capped pill bottle" });
+    const body = (await (await submit("pantoprazole_morning", "on")).json()) as any;
+    expect(body).toMatchObject({ result: "pass", slot: `${DAY}/morning-pantoprazole` });
+  });
 
   test("accepted weight stores durable sync intent and EXIF without a Cairn connection", async () => {
     verdicts.push({ kind: "weight", confidence: 0.99, reason: "scale", reading: "226.9 lb" });
