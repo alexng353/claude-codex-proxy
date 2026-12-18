@@ -81,9 +81,35 @@ function applyUpdate(block, current) {
   return { ...current, entries };
 }
 
-/** Unknown formats, user quotes, tools, and server-side incremental histories
- * pass through. Only developer context in a supplied history is transformed. */
+// Ids this proxy mints for its own answers (src/responses.ts: prefix + 32 hex),
+// including the hygiene gate's replies in GPT chats. OpenAI refuses them as
+// "user-supplied input item IDs" once Codex resends a history that holds them.
+// OpenAI's own ids are longer and Codex's own are dashed UUIDs, so both pass.
+// Reasoning and compaction items are never touched: their ids pair with
+// encrypted content.
+const MINTED_ID = /^(?:msg|fc|ctc|ts|cu)_[0-9a-f]{32}$/;
+
+function dropMintedIds(request) {
+  if (!request || !Array.isArray(request.input)) return request;
+  let changed = false;
+  const input = request.input.map((item) => {
+    if (!item || typeof item.id !== "string" || !MINTED_ID.test(item.id))
+      return item;
+    changed = true;
+    const { id: _minted, ...rest } = item;
+    return rest;
+  });
+  return changed ? { ...request, input } : request;
+}
+
+/** Proxy-minted item ids are dropped from any request. Unknown formats, user
+ * quotes, tools, and server-side incremental histories otherwise pass through.
+ * Only developer context in a supplied history is transformed. */
 export function normalizeContext(request) {
+  return normalizeDeveloperContext(dropMintedIds(request));
+}
+
+function normalizeDeveloperContext(request) {
   if (!request || request.previous_response_id || !Array.isArray(request.input))
     return request;
   let memory;
