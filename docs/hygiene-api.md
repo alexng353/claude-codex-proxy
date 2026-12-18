@@ -120,7 +120,7 @@ Cairn's Hygiene "Move" button: the chat's `MOVE`/`LATER` reply (README, MOVE / L
 { "item": "teeth", "to": "18:30" }
 ```
 
-- **`item`** is optional. Omitted, `null`, `""` or `"all"` moves every photo requirement that locks now. Otherwise one or more words: `pantoprazole` (or `pill`), `teeth`, `morning`, `night`, `shower`, `weight`, `creatine`, `walk` (combine to narrow: `"morning teeth"`, `"night teeth"`), or `gym` for today's next gym plan. A named item that does not lock yet (this morning's photos before 05:00) can move too.
+- **`item`** is optional. Omitted, `null`, `""` or `"all"` moves every photo requirement that locks now. Otherwise one or more words: `pantoprazole` (or `pill`, only once `pantoprazoleStartsAt` is set), `teeth`, `morning`, `night`, `shower`, `weight`, `creatine`, `walk` (combine to narrow: `"morning teeth"`, `"night teeth"`), or `gym` for today's next gym plan. A named item that does not lock yet (this morning's photos before 05:00) can move too.
 - **`to`** is a clock-shaped time on the phone's local day (24-hour `HH:MM`, `6:30pm` or `6pm`), or ISO 8601 with an offset. It must be later than now and than the item's current due time (an open DELAY counts as that time; a gym plan's current start), and before midnight. Last night's overdue shower and night teeth move only to a time before 04:00, and not at all from 04:00; otherwise the error (400) names 04:00.
 - **Limits:** each item moves at most `max_moves_per_day` (2) times per local day. Penances and missed gym plans never move; a gym plan with an open Start at the gym never moves, and one that has started moves only before its start-by time (start + grace).
 - **A move is a promise.** If the day ends with the moved photo still missing (04:00 for last night's overdue photos, which then leave `outstanding`), and no BYPASS of the moved lock already charged it, the gate charges an open debt (`source: "move"`) on the next status read or gated turn, which the model rules on like a BYPASS.
@@ -229,7 +229,7 @@ requires a Cairn client change.
 cancels a recurring item immediately and returns HTTP 200
 `{ok:true,item,at,reason}`. Repeating a cancellation preserves its original time.
 Keys: `morning-teeth`, `night-teeth`, `shower`, `morning-weight`,
-`morning-creatine`, `morning-walk`, `morning-pantoprazole`. Unknown keys return 404; a missing reason
+`morning-creatine`, `morning-walk`, and `morning-pantoprazole` once `pantoprazoleStartsAt` is set. Unknown keys return 404; a missing reason
 returns 422. Cancellation removes existing and future lock text and proof slots;
 old bypass debts remain available for explicit resolution. There is no resume
 endpoint in this change. Gym's deliberate late-cancel rule is unchanged.

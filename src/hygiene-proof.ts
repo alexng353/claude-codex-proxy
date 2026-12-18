@@ -274,7 +274,7 @@ export function classifierPrompt(wanted: { kinds: ProofKind[]; penance?: string 
 
 /** Words in a penance description that name an everyday proof kind. */
 const PENANCE_KIND_WORDS: Array<[ProofKind, RegExp]> = [
-  ["pantoprazole", /\b(pantoprazole|pill bottle)\b/i],
+  ["pantoprazole", /\bpantoprazole\b/i],
   ["teeth", /\b(teeth|tooth|toothbrush|floss(ing)?)\b/i],
   ["shower", /\b(shower(ing|ed)?|wet hair)\b/i],
   ["weight", /\b(scale|weigh(-| )?in|weigh(ing)? yourself)\b/i],
@@ -312,10 +312,11 @@ export function parseWeightReading(reading: string | null | undefined): number |
   return rounded;
 }
 
+const VERDICT_KINDS = ["teeth", "shower", "weight", "creatine", "walk", "penance", "none"];
 export const VERDICT_SCHEMA = {
   type: "object",
   properties: {
-    kind: { type: "string", enum: ["pantoprazole", "teeth", "shower", "weight", "creatine", "walk", "penance", "none"] },
+    kind: { type: "string", enum: VERDICT_KINDS },
     confidence: { type: "number" },
     reason: { type: "string" },
     reading: { type: "string" },
@@ -323,6 +324,18 @@ export const VERDICT_SCHEMA = {
   required: ["kind", "confidence", "reason", "reading"],
   additionalProperties: false,
 };
+
+/**
+ * The schema sent with one photo: main's exactly, plus pantoprazole first only while it is wanted,
+ * so a gate without pantoprazoleStartsAt never offers that kind (review r1 F5).
+ */
+export function verdictSchema(kinds: ProofKind[]) {
+  if (!kinds.includes("pantoprazole")) return VERDICT_SCHEMA;
+  return {
+    ...VERDICT_SCHEMA,
+    properties: { ...VERDICT_SCHEMA.properties, kind: { type: "string", enum: ["pantoprazole", ...VERDICT_KINDS] } },
+  };
+}
 
 export function parseVerdict(value: unknown): Verdict {
   const v = value as Partial<Verdict> | null;
@@ -467,7 +480,7 @@ async function classifyOn(
       "--system-prompt",
       CLASSIFIER_SYSTEM,
       "--json-schema",
-      JSON.stringify(VERDICT_SCHEMA),
+      JSON.stringify(verdictSchema(wanted.kinds)),
     ],
     {
       stdin: "pipe",

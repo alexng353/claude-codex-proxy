@@ -56,7 +56,9 @@ import {
 } from "./hygiene-remote";
 import {
   itemKey,
-  RECURRING_ITEMS,
+  isRecurringItem,
+  pantoprazoleOn,
+  delayCoversPantoprazole,
   skipChoice,
   skipItem,
   skipRuledItems,
@@ -2231,7 +2233,7 @@ function checkingPredicate(
   askText: () => string,
   state: GateState,
 ): boolean {
-  if (turn.images.length || (askIntakeEnabled(deps.now()) && parseAsk(askText())) || isBypassAttempt(turn.own) || isDelayText(turn.own) || parseMoveText(turn.own)) return false;
+  if (turn.images.length || (askIntakeEnabled(deps.now()) && parseAsk(askText())) || isBypassAttempt(turn.own) || isDelayText(turn.own) || parseMoveText(turn.own, pantoprazoleOn(state))) return false;
   const now = deps.now();
   return armed(state, now) && photoChecking(statePath());
 }
@@ -2340,7 +2342,7 @@ async function decideHuman(
     release(state, now, "DELAY");
     return { action: "respond", text };
   }
-  const move = turn.images.length ? null : parseMoveText(turn.own);
+  const move = turn.images.length ? null : parseMoveText(turn.own, pantoprazoleOn(state));
   // An unnamed LATER is a gate reply only while the gate shows a lock, so a clear or bypassed
   // gate never swallows "later 5pm" meant for the chat. A named item (MOVE teeth 08:00) always is.
   if (move && (move.items !== null || move.gym || locked)) {
@@ -2432,7 +2434,7 @@ async function decideHuman(
         thread,
         key: newestKey,
         debtId: `delay:${state.delay.day}`,
-        text: delayNoteText(Date.parse(state.delay.until!)),
+        text: delayNoteText(Date.parse(state.delay.until!), delayCoversPantoprazole(state, now)),
       });
       dirty = true;
     }
@@ -3131,6 +3133,8 @@ export function gateStatus() {
     // dueToday labelled "travel day: doesn't lock"; they take photos but never lock.
     ...(travelEnd !== null ? { travelDayUntil: new Date(travelEnd).toISOString() } : {}),
     startsAt: state.startsAt,
+    // Only once configured (review r1): the MCP lists the pantoprazole row from this.
+    ...(state.pantoprazoleStartsAt ? { pantoprazoleStartsAt: state.pantoprazoleStartsAt } : {}),
     outstanding: due.map(({ slot, kind, label }) => ({ slot, kind, label })),
     dueToday: pending,
     clear_until: gateState === "clear" ? clearUntil(state, now, pending, gymResults) : null,
@@ -3297,7 +3301,7 @@ export async function resolveDebt(
       item = typeof body.item === "string" ? body.item : debt.items?.length === 1 ? debt.items[0] : undefined;
       if (
         !item ||
-        !(RECURRING_ITEMS.some((key) => key === item) ||
+        !(isRecurringItem(state, item) ||
           (item.startsWith("gym/") && state.gym?.plans.some(p => `gym/${p.id}` === item)) ||
           (item.startsWith("penance/") && state.debts.some(d => `penance/${d.id}` === item && (d.penance || d.history?.some(h => h.penance))))) ||
         (debt.itemsComplete !== false && debt.items?.length && !debt.items.includes(item))
@@ -3523,7 +3527,7 @@ export async function handleHygieneRoute(request: Request, url: URL): Promise<Re
     if (refused) return Response.json({ error: refused.error }, { status: refused.statusCode });
     const reason = text(body.reason, 300);
     if (!reason) return Response.json({ error: "a reason is required" }, { status: 400 });
-    const parsed = parseMoveBody(body);
+    const parsed = parseMoveBody(body, pantoprazoleOn(loadState()));
     if ("error" in parsed) return Response.json({ error: parsed.error }, { status: 400 });
     // bubbleRefusal passed, so this is `chat:` and an engine Codex stamps (at most 80 characters).
     const by = body.by as string;
@@ -3586,13 +3590,15 @@ export async function handleHygieneRoute(request: Request, url: URL): Promise<Re
   const cancellation = /^\/hygiene\/items\/([a-z-]+)\/cancel$/.exec(url.pathname);
   if (cancellation && request.method === "POST") {
     const item = cancellation[1];
-    if (!RECURRING_ITEMS.some(key => key === item)) return Response.json({error:"unknown recurring item"},{status:404});
+    // Pantoprazole is an item only once configured; checked again inside the serialized write.
+    if (!isRecurringItem(loadState(), item)) return Response.json({error:"unknown recurring item"},{status:404});
     let body: Record<string, unknown> | null;
     try { body = await request.json(); } catch { return Response.json({error:"body must be JSON"},{status:400}); }
     const reason = text(body?.reason,300);
     if (!reason) return Response.json({error:"reason is required"},{status:422});
     return serialized(async () => {
       const state = structuredClone(loadState());
+      if (!isRecurringItem(state, item)) return Response.json({error:"unknown recurring item"},{status:404});
       (state.cancellations ??= {})[item] ??= {at:new Date(deps.now()).toISOString(),reason};
       saveState(state);
       release(state,deps.now(),"item cancelled");

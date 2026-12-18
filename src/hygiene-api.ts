@@ -10,8 +10,8 @@
 import { weightReviews } from "./weight-worker";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { addDays, localTime, parseMoveBody, type ProofKind } from "./hygiene";
-import { adultFilterBypass, screenTimeReport, bedtimeAction, chargeMoves, refreshFaults, gateDisabled, gateStatus, moveRequest, noteDeviceZone, proofDays, proofFile, screenTimeLockStatus, settingsLockAction, shieldBypass, submitProof, type ProofTarget } from "./hygiene-gate";
+import { addDays, localTime, pantoprazoleOn, parseMoveBody, type ProofKind } from "./hygiene";
+import { adultFilterBypass, screenTimeReport, bedtimeAction, chargeMoves, refreshFaults, gateDisabled, gateStatus, loadState, moveRequest, noteDeviceZone, proofDays, proofFile, screenTimeLockStatus, settingsLockAction, shieldBypass, submitProof, type ProofTarget } from "./hygiene-gate";
 import { parseScreenTime } from "./hygiene-screen-time";
 import { matchesHygieneGateKey, passThrough, remoteGate } from "./hygiene-remote";
 
@@ -260,7 +260,7 @@ export async function handleHygieneApi(request: Request, url: URL): Promise<Resp
     } catch {
       return json({ error: "body must be JSON" }, 400);
     }
-    const parsed = parseMoveBody(body);
+    const parsed = parseMoveBody(body, pantoprazoleOn(loadState()));
     if ("error" in parsed) return json({ error: parsed.error }, 400);
     const result = await moveRequest(parsed.cmd, `cairn:${who.name}`.slice(0, 80));
     if (!result.ok) return json({ error: result.error }, 400);

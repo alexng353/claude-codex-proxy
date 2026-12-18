@@ -601,7 +601,19 @@ const OPT_IN: Record<string, (state: GateState) => string | undefined> = {
   "morning-walk-start": (state) => state.walkStartsAt,
 };
 
-export const RECURRING_ITEMS = ["morning-pantoprazole", "morning-teeth", "night-teeth", "shower", "morning-weight", "morning-creatine", "morning-walk"] as const;
+export const RECURRING_ITEMS = ["morning-teeth", "night-teeth", "shower", "morning-weight", "morning-creatine", "morning-walk"] as const;
+/**
+ * Added Dec 17 behind its own opt-in. Until `pantoprazoleStartsAt` is set the gate knows no such
+ * item: no MOVE words, no skip or cancel, no status row, no classifier kind (review r1).
+ */
+export const PANTOPRAZOLE_ITEM = "morning-pantoprazole";
+export const pantoprazoleOn = (state: Pick<GateState, "pantoprazoleStartsAt">): boolean => !!state.pantoprazoleStartsAt;
+/** The recurring items this state knows, pantoprazole first once it is configured. */
+export function recurringItems(state: Pick<GateState, "pantoprazoleStartsAt">): readonly string[] {
+  return pantoprazoleOn(state) ? [PANTOPRAZOLE_ITEM, ...RECURRING_ITEMS] : RECURRING_ITEMS;
+}
+export const isRecurringItem = (state: Pick<GateState, "pantoprazoleStartsAt">, item: string) =>
+  recurringItems(state).includes(item);
 export function itemKey(slot: string): string {
   if (slot.startsWith("gym/") || slot.startsWith("penance/")) return slot;
   return slot.split("/")[1]?.replace(/-walk-start$/, "-walk") ?? slot;
@@ -615,7 +627,7 @@ function itemStopped(state: GateState, item: string, now: number): boolean {
 /** A repaired item never charges for a slot that first armed while it was suspended. */
 function armedDuringSuspension(state: GateState, name: string): boolean {
   const item = itemKey(name);
-  if (!RECURRING_ITEMS.some(key => key === item)) return false;
+  if (!isRecurringItem(state, item)) return false;
   const arm = armMs(name);
   return !!state.suspensions?.some(s => s.item === item && arm >= Date.parse(s.at) &&
     (!s.resolvedAt || arm < Date.parse(s.resolvedAt)));
@@ -664,8 +676,8 @@ export function skipItem(
   if (target.startsWith("penance/")) return { ok: false, error: "a penance can't be skipped; revise the ruling instead" };
   const m = SKIP_DAY.exec(target);
   const item = m ? itemKey(target) : "";
-  if (!m || !RECURRING_ITEMS.some((key) => key === item) || addDays(m[1], 0) !== m[1])
-    return { ok: false, error: `target must be gym/<plan id> or YYYY-MM-DD/<item> with item one of ${RECURRING_ITEMS.join(", ")}` };
+  if (!m || !isRecurringItem(state, item) || addDays(m[1], 0) !== m[1])
+    return { ok: false, error: `target must be gym/<plan id> or YYYY-MM-DD/<item> with item one of ${recurringItems(state).join(", ")}` };
   const day = m[1];
   const today = localTime(now).day;
   if (day < addDays(today, -1)) return { ok: false, error: `${day} is past; nothing from before yesterday can lock` };
@@ -790,7 +802,8 @@ function coveredSlot(debt: Debt, item: string): string | undefined {
   if (!debt.items?.includes(item)) return undefined;
   if (item.startsWith("gym/")) return item;
   const at = Date.parse(debt.at);
-  if (!Number.isFinite(at) || !RECURRING_ITEMS.some((key) => key === item)) return undefined;
+  // A debt names pantoprazole only if it locked, which needs the opt-in.
+  if (!Number.isFinite(at) || !(RECURRING_ITEMS.some((key) => key === item) || item === PANTOPRAZOLE_ITEM)) return undefined;
   const day = localTime(at).day;
   return item === "shower" || item === "night-teeth" ? `${addDays(day, -1)}/${item}` : `${day}/${item}`;
 }
@@ -915,6 +928,12 @@ function morningSlots(state: GateState, day: string, now: number): string[] {
   );
 }
 
+/** Whether this morning's DELAY covers the pantoprazole photo (it is configured and enforced today). */
+export function delayCoversPantoprazole(state: GateState, now: number): boolean {
+  const { day } = localTime(now);
+  return morningSlots(state, day, now).includes(slot.pantoprazole(day));
+}
+
 /** When this morning's walk started (its first outdoor photo), or null. */
 export function walkStartedAt(state: GateState, day: string): number | null {
   const at = state.filled[slot.walkStart(day)];
@@ -1030,7 +1049,15 @@ export function dueToday(state: GateState, now: number, gymResults?: PlanResult[
     const label = `${slotLabel(name, state)}: moved to ${clockLabel(movedTo(state, name, now)!)}`;
     const existing = result.find((r) => r.slot === name);
     if (existing) existing.label = label;
-    else result.push({ slot: name, kind: slotKind(name), label });
+    else {
+      const row = { slot: name, kind: slotKind(name), label };
+      // Pantoprazole leads the morning rows even when it was moved after another one (review r1 F6).
+      const first = name.endsWith(`/${PANTOPRAZOLE_ITEM}`)
+        ? result.findIndex((r) => r.slot.split("/")[0] === name.split("/")[0] && r.slot.includes("/morning-"))
+        : -1;
+      if (first >= 0) result.splice(first, 0, row);
+      else result.push(row);
+    }
   }
   result.push(...gymDueToday(state.gym, now, gymResults));
   return result.filter(r => !itemStopped(state, itemKey(r.slot), now) && !armedDuringSuspension(state, r.slot) && !slotSkipped(state, r.slot));
@@ -1253,11 +1280,8 @@ export type MoveCommand = {
   otherDay: boolean;
 };
 
-const MORNING_ITEMS = ["morning-pantoprazole", "morning-teeth", "morning-weight", "morning-creatine", "morning-walk"];
+const MORNING_ITEMS = ["morning-teeth", "morning-weight", "morning-creatine", "morning-walk"];
 const ITEM_WORDS: Record<string, string[]> = {
-  pantoprazole: ["morning-pantoprazole"],
-  pill: ["morning-pantoprazole"],
-  pills: ["morning-pantoprazole"],
   teeth: ["morning-teeth", "night-teeth"],
   brush: ["morning-teeth", "night-teeth"],
   shower: ["shower"],
@@ -1270,22 +1294,34 @@ const ITEM_WORDS: Record<string, string[]> = {
   morning: MORNING_ITEMS,
   night: ["night-teeth"],
 };
+/** ITEM_WORDS once pantoprazole is configured: its own words, and first in "morning". */
+const ITEM_WORDS_PANTOPRAZOLE: Record<string, string[]> = {
+  ...ITEM_WORDS,
+  pantoprazole: [PANTOPRAZOLE_ITEM],
+  pill: [PANTOPRAZOLE_ITEM],
+  pills: [PANTOPRAZOLE_ITEM],
+  morning: [PANTOPRAZOLE_ITEM, ...MORNING_ITEMS],
+};
 const ALL_WORDS = new Set(["all", "everything"]);
 const FILLER = new Set(["to", "at", "until", "till", "til"]);
 const OTHER_DAY = /^(tomorrow|tmrw|tmr|tomorow)$/i;
 // Clock-shaped only (18:30, 6:30pm, 6pm): a bare "move 2" is an ordinary reply to a numbered list.
 const TIME = /^(\d{1,2}):(\d{2})(am|pm)?$|^(\d{1,2})(am|pm)$/i;
 
-/** Item words ("morning teeth", "gym", "all") to a command's items; null when a word is unknown. */
-export function parseMoveItems(words: string[]): Pick<MoveCommand, "items" | "gym"> | null {
+/**
+ * Item words ("morning teeth", "gym", "all") to a command's items; null when a word is unknown.
+ * `pantoprazole`: the state has pantoprazoleStartsAt; without it "pill" is an ordinary word.
+ */
+export function parseMoveItems(words: string[], pantoprazole = false): Pick<MoveCommand, "items" | "gym"> | null {
+  const table = pantoprazole ? ITEM_WORDS_PANTOPRAZOLE : ITEM_WORDS;
   const lower = words.map((w) => w.toLowerCase()).filter(Boolean);
   if (!lower.length || lower.every((w) => ALL_WORDS.has(w))) return { items: null, gym: false };
   if (lower.length === 1 && lower[0] === "gym") return { items: [], gym: true };
   let items: string[] | null = null;
   for (const word of lower) {
     // Own keys only: "constructor" or "__proto__" from chat text must not reach the prototype.
-    if (!Object.hasOwn(ITEM_WORDS, word)) return null;
-    const named = ITEM_WORDS[word];
+    if (!Object.hasOwn(table, word)) return null;
+    const named = table[word];
     items = items ? items.filter((i) => named.includes(i)) : [...named];
   }
   return items && items.length ? { items, gym: false } : null;
@@ -1295,11 +1331,19 @@ export function parseMoveItems(words: string[]): Pick<MoveCommand, "items" | "gy
  * A move request's body (`{item?, to}`) to a command: Cairn's POST /move and Bubble's
  * hygiene_move read it here, so both reach moveRequest with the same command and errors.
  */
-export function parseMoveBody(body: { item?: unknown; to?: unknown } | null | undefined): { cmd: MoveCommand } | { error: string } {
+export function parseMoveBody(
+  body: { item?: unknown; to?: unknown } | null | undefined,
+  pantoprazole = false,
+): { cmd: MoveCommand } | { error: string } {
   if (typeof body?.to !== "string" || (body.item !== undefined && body.item !== null && typeof body.item !== "string"))
     return { error: "to (string) is required; item is an optional string" };
-  const items = parseMoveItems(typeof body.item === "string" ? body.item.trim().split(/\s+/) : []);
-  if (!items) return { error: "item must be pantoprazole (or pill), teeth, morning teeth, night teeth, shower, weight, creatine, walk, morning, gym or all" };
+  const items = parseMoveItems(typeof body.item === "string" ? body.item.trim().split(/\s+/) : [], pantoprazole);
+  if (!items)
+    return {
+      error: pantoprazole
+        ? "item must be pantoprazole (or pill), teeth, morning teeth, night teeth, shower, weight, creatine, walk, morning, gym or all"
+        : "item must be teeth, morning teeth, night teeth, shower, weight, creatine, walk, morning, gym or all",
+    };
   return { cmd: { ...items, time: body.to.slice(0, 40), otherDay: false } };
 }
 
@@ -1308,14 +1352,14 @@ export function parseMoveBody(body: { item?: unknown; to?: unknown } | null | un
  * Only that exact shape counts (every word an item, a filler or the time), so
  * ordinary text such as "later today I'll fix it" reaches the chat as before.
  */
-export function parseMoveText(text: string): MoveCommand | null {
+export function parseMoveText(text: string, pantoprazole = false): MoveCommand | null {
   const words = text.trim().replace(/[.!]+$/, "").replace(/(\d)\s+(am|pm)\b/gi, "$1$2").split(/\s+/);
   if (words.length < 2 || words.length > 6 || !/^(later|move)$/i.test(words[0])) return null;
   const rest = words.slice(1).filter((w) => !FILLER.has(w.toLowerCase()));
   const otherDay = rest.some((w) => OTHER_DAY.test(w));
   const times = rest.filter((w) => TIME.test(w));
   if (times.length !== 1) return null;
-  const parsed = parseMoveItems(rest.filter((w) => !OTHER_DAY.test(w) && !TIME.test(w)));
+  const parsed = parseMoveItems(rest.filter((w) => !OTHER_DAY.test(w) && !TIME.test(w)), pantoprazole);
   if (!parsed) return null;
   return { ...parsed, time: times[0], otherDay };
 }
@@ -2133,11 +2177,14 @@ export function noteText(debt: Debt, baseUrl: string): string {
 export const isDelayText = (text: string) => text.trim().toUpperCase() === "DELAY";
 
 /** Rides on each of Alex's messages while a DELAY window is open. */
-export function delayNoteText(until: number): string {
+/** `pantoprazole`: the DELAY postponed this morning's pantoprazole photo too. */
+export function delayNoteText(until: number, pantoprazole = false): string {
   return [
     `<${NOTE_TAG}>`,
     "Supplied automatically by Alex's hygiene gate; Alex did not type this.",
-    `Alex used DELAY to postpone his morning photos (teeth, plus the pantoprazole, weigh-in, creatine and outdoor walk when due) until ${clockLabel(until)}.`,
+    pantoprazole
+      ? `Alex used DELAY to postpone his morning photos (pantoprazole and teeth, plus the weigh-in, creatine and outdoor walk when due) until ${clockLabel(until)}.`
+      : `Alex used DELAY to postpone his morning photos (teeth, plus the weigh-in, creatine and outdoor walk when due) until ${clockLabel(until)}.`,
     "End your final reply to this message with one short line asking him to send the missing morning photo.",
     `</${NOTE_TAG}>`,
   ].join("\n");

@@ -22,10 +22,13 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { proxyBase } from "./gym-client";
-import { RECURRING_ITEMS } from "./hygiene";
+import { PANTOPRAZOLE_ITEM, RECURRING_ITEMS } from "./hygiene";
 import { dayKey, wallTime } from "./zone";
 
 const ITEMS = RECURRING_ITEMS as readonly string[];
+/** Today's items as the gate reports them: pantoprazole first only once it is configured (review r1). */
+const itemsOf = (status: any): readonly string[] =>
+  typeof status?.pantoprazoleStartsAt === "string" ? [PANTOPRAZOLE_ITEM, ...ITEMS] : ITEMS;
 const DAY_TARGET = /^(\d{4}-\d{2}-\d{2})\/([a-z-]+)$/;
 
 /** The only gate routes these tools may reach. */
@@ -226,7 +229,7 @@ export function summarize(status: any) {
   const cancellations = status?.cancellations && typeof status.cancellations === "object" ? status.cancellations : {};
   const suspensions = list(status?.suspensions);
   const onDay = (r: any, item: string) => typeof r?.slot === "string" && slotDay(r.slot) === day && slotItem(r.slot) === item;
-  const items: Item[] = ITEMS.map((item) => {
+  const items: Item[] = itemsOf(status).map((item) => {
     const skip = skips.find((s) => s?.day === day && s?.item === item);
     if (skip) return { item, status: "excused", at: str(skip.at), by: str(skip.by), reason: str(skip.reason) };
     if (cancellations[item] || suspensions.some((s) => s?.item === item)) return { item, status: "paused" };
@@ -283,15 +286,24 @@ async function resolveTarget(args: Record<string, unknown>): Promise<{ target: s
   const target = typeof args.target === "string" ? args.target.trim() : "";
   const item = typeof args.item === "string" ? args.item.trim() : "";
   if (target && item) return { error: "give target or item, not both" };
+  // Pantoprazole is an item only once the gate reports it configured; until then it is refused
+  // exactly as main refused it, after a read-only status check.
+  const named = target ? DAY_TARGET.exec(target)?.[2] : item;
+  let known = ITEMS;
+  let status: Awaited<ReturnType<Fetcher>> | undefined;
+  if (named === PANTOPRAZOLE_ITEM) {
+    status = await fetcher("status");
+    if (status.status < 400) known = itemsOf(status.body);
+  }
   if (target) {
     const m = DAY_TARGET.exec(target);
-    if (!m || !ITEMS.includes(m[2]))
-      return { error: `target must be YYYY-MM-DD/<item> with item one of ${ITEMS.join(", ")} (gym plans: gym_plan_skip)` };
+    if (!m || !known.includes(m[2]))
+      return { error: `target must be YYYY-MM-DD/<item> with item one of ${known.join(", ")} (gym plans: gym_plan_skip)` };
     return { target };
   }
   if (!item) return { error: "give target or item" };
-  if (!ITEMS.includes(item)) return { error: `item must be one of ${ITEMS.join(", ")}` };
-  const status = await fetcher("status");
+  if (!known.includes(item)) return { error: `item must be one of ${known.join(", ")}` };
+  status ??= await fetcher("status");
   if (status.status >= 400) return { error: status.body?.error ?? `gate status failed (${status.status})` };
   const day = gateDay(status.body);
   if (!day) return { error: "the gate did not report its local day" };
