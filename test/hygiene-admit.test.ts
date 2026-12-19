@@ -411,6 +411,25 @@ describe("A6 checking reply", () => {
     expect(JSON.parse(readFileSync(daemonHeldPath(statePath()), "utf8")).held).toEqual([{ thread: T, machine: "forge", key: "cm:d1", since: iso(clock), generation: 0, seq: 1 }]);
     expect(disk().commands).toBeUndefined();
   });
+  test("a text-only message is told another photo is being checked, never 'photo received'", async () => {
+    let answer: { text?: string } = {};
+    await whileChecking(statePath(), async () => {
+      answer = (await admit(body("d1", "https://www.instagram.com/reel/x ???"))) as { text?: string };
+    });
+    expect(answer.text).toBe("📸 another photo is being checked. This message is held; the chat wakes on its own once the gate unlocks.");
+    expect(answer.text).not.toContain("photo received");
+  });
+  test("guard: a message with its own photo goes to the locked decision, never the checking text", async () => {
+    verdict = teeth;
+    let answer: { text?: string; held?: boolean } = {};
+    await whileChecking(statePath(), async () => {
+      answer = (await admit(withImage("d1", "p1", "here it is"))) as { text?: string; held?: boolean };
+    });
+    expect(classified).toBe(1);
+    expect(answer.text ?? "").not.toContain("photo received, checking");
+    expect(answer.text ?? "").not.toContain("being checked");
+    expect(answer).toMatchObject({ outcome: "decision", parts: [{ part: 0, credit: { result: "accepted" } }] });
+  });
 });
 
 describe("I rows: parts and credit (§7)", () => {

@@ -151,6 +151,8 @@ async function decide(req: ResponsesRequest) {
   return gateRequest(req);
 }
 const text = (d: Awaited<ReturnType<typeof gateRequest>>) => (d.action === "respond" ? d.text : null);
+/** The checking reply, written out: every message it answers has no photo of its own. */
+const NO_PHOTO_CHECKING = "📸 another photo is being checked. This message is held; the chat wakes on its own once the gate unlocks.";
 
 /** The tests' BYPASS words, in issue order: a test's first lock gets the first phrase. */
 const PHRASES = ["maple river otter", "cedar comet tulip", "lemon kite swan"];
@@ -1035,6 +1037,41 @@ describe("held messages wake their chat when the gate unlocks", () => {
     expect(wakes[0].text).toContain("still there?");
     // Once the check is done, the next message is gated normally (here: clear).
     expect((await decide(request([env, user("still there?"), assistant("ok"), user("next")]))).action).toBe("forward");
+  });
+
+  test("during a check, a text-only message is told another photo is being checked, never 'photo received'", async () => {
+    let release!: () => void;
+    classifyBlock = new Promise((resolve) => (release = resolve));
+    verdicts.push(teeth);
+    const pending = cairnTeeth("cairn-teeth");
+    while (classified === 0) await Bun.sleep(5);
+    // Alex's case (2026-12-19): a link and "???", no photo of its own.
+    const during = await Promise.race([decide(request([env, user("https://www.instagram.com/reel/x ???")])), Bun.sleep(1000).then(() => null)]);
+    release();
+    expect(during).not.toBeNull();
+    expect(text(during!)).toBe(NO_PHOTO_CHECKING);
+    expect(text(during!)).not.toContain("photo received");
+    expect((await pending).result).toBe("pass");
+    await flushWakes();
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0].text).toContain("instagram.com/reel/x ???");
+  });
+
+  test("guard: during a check, a message with its own photo waits for the gate's lock and never gets the checking text", async () => {
+    let release!: () => void;
+    classifyBlock = new Promise((resolve) => (release = resolve));
+    verdicts.push(teeth);
+    const pending = cairnTeeth("cairn-teeth");
+    while (classified === 0) await Bun.sleep(5);
+    const withPhoto = decide(request([env, user("here it is", { photo: "second-teeth" })], "composer", { prompt_cache_key: OTHER }));
+    const during = await Promise.race([withPhoto, Bun.sleep(200).then(() => null)]);
+    release();
+    expect(during).toBeNull();
+    const answer = text(await withPhoto) ?? "";
+    expect(answer).not.toContain("photo received, checking");
+    expect(answer).not.toContain("being checked");
+    expect((await pending).result).toBe("pass");
+    expect(classified).toBe(2);
   });
 
   test("DELAY with a batched delegation, during a check, waits for the gate instead of being held", async () => {
