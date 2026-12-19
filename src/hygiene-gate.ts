@@ -1133,8 +1133,12 @@ export type GateDecision =
   | { action: "forward"; request: ResponsesRequest; gateUnavailable?: boolean; deliveryTicket?:string }
   | { action: "respond"; text: string; restrictedAsk?: boolean };
 
+/**
+ * The checking reply. Only a message with no photo of its own gets it (checkingPredicate rules
+ * out a turn with images, which waits for the lock), so it names the other photo, not this one.
+ */
 export const CHECKING_TEXT =
-  "📸 photo received, checking. This message is held; the chat wakes on its own once the gate unlocks.";
+  "📸 another photo is being checked. This message is held; the chat wakes on its own once the gate unlocks.";
 
 const forward = (request: ResponsesRequest, gateUnavailable = false): GateDecision =>
   ({ action: "forward", request, ...(gateUnavailable ? { gateUnavailable: true } : {}) });

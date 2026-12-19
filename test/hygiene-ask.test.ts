@@ -818,7 +818,7 @@ test("intake off keeps the base quick reply for ASK-shaped text during a photo c
   writeFileSync(marker, JSON.stringify({ pid: process.pid, until: Date.now() + 60_000 }));
   try {
     const decision = await gateRequest(req(`ASK ${SLOT} excuse: I am ill`));
-    expect(decision).toEqual({ action: "respond", text: "📸 photo received, checking. This message is held; the chat wakes on its own once the gate unlocks." });
+    expect(decision).toEqual({ action: "respond", text: "📸 another photo is being checked. This message is held; the chat wakes on its own once the gate unlocks." });
     expect(disk().asks).toBeUndefined();
     await flushWakes();
   } finally { rmSync(marker, { force: true }); }

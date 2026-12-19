@@ -28,6 +28,11 @@
  * (ff40355, hygiene.ts and gym.ts), which landed on main between 0314ae4 and dhg3 M2. No
  * commit has that wording without the run core, so the clause is masked on both sides
  * (`gymClause`); the rest of each gym row, and whether a refresh ran, is compared.
+ *
+ * A third, not from dhg3: the checking reply (CHECKING_TEXT) was reworded by
+ * hygiene-checking-text-no-photo (2026-12-19), wording only. The exact old string on the
+ * fixture side and the exact new constant on the live side become one placeholder
+ * (`checkingText`); each side must hit at least once, and everything else is compared as is.
  */
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -37,7 +42,7 @@ import { handleRequest } from "../src/app";
 import { setGymFetcher } from "../src/gym-sync";
 import { zonedTime } from "../src/hygiene";
 import { registerAskDenial } from "../src/hygiene-ask-index";
-import { flushWakes, gateRequest, resetGateCache, setGateDeps } from "../src/hygiene-gate";
+import { CHECKING_TEXT, flushWakes, gateRequest, resetGateCache, setGateDeps } from "../src/hygiene-gate";
 import { whileChecking } from "../src/hygiene-wake";
 import type { ResponseInputItem, ResponsesRequest } from "../src/types";
 
@@ -253,6 +258,16 @@ const gymClause = (value: unknown) =>
       .replace(/finish a workout at the gym in Uplifting \([^)]*\)/g, "<gym unlock>"),
   );
 
+/** The checking reply before hygiene-checking-text-no-photo, as the fixture recorded it. */
+const LEGACY_CHECKING_TEXT = "📸 photo received, checking. This message is held; the chat wakes on its own once the gate unlocks.";
+/** One side's checking reply as a placeholder (see the header), counting the hits. */
+const checkingText = (value: unknown, exact: string, hits: { n: number }) => {
+  const needle = JSON.stringify(exact).slice(1, -1);
+  const raw = JSON.stringify(value);
+  hits.n += raw.split(needle).length - 1;
+  return JSON.parse(raw.replaceAll(needle, "<checking reply>"));
+};
+
 test("X-1: decisions, saved state, the held store and the wakes sent match the legacy code on all routes", async () => {
   setGateDeps({
     now: () => clock,
@@ -281,9 +296,16 @@ test("X-1: decisions, saved state, the held store and the wakes sent match the l
   }
   const legacy = JSON.parse(readFileSync(FIXTURE, "utf8"));
   expect(Object.keys(outputs).sort()).toEqual(Object.keys(legacy).sort());
+  const liveHits = { n: 0 };
+  const legacyHits = { n: 0 };
   for (const [permit, results] of [["no permit", outputs], ["permit open", withPermit]] as const)
     for (const key of Object.keys(legacy)) {
       const now = results[key] as { held: string | null };
-      expect(gymClause({ key, permit, ...now, held: heldView(now.held) })).toEqual(gymClause({ key, permit, ...legacy[key], held: heldView(legacy[key].held) }));
+      expect(checkingText(gymClause({ key, permit, ...now, held: heldView(now.held) }), CHECKING_TEXT, liveHits)).toEqual(
+        checkingText(gymClause({ key, permit, ...legacy[key], held: heldView(legacy[key].held) }), LEGACY_CHECKING_TEXT, legacyHits),
+      );
     }
+  // The mask must not pass by masking nothing: both wordings were seen, equally often.
+  expect(legacyHits.n).toBeGreaterThan(0);
+  expect(liveHits.n).toBe(legacyHits.n);
 }, 120_000);

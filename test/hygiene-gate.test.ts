@@ -1017,7 +1017,7 @@ describe("held messages wake their chat when the gate unlocks", () => {
     expect(wakes).toHaveLength(0);
   });
 
-  test("a message while a photo is being checked gets 'photo received, checking', not a re-arm", async () => {
+  test("a message while a photo is being checked gets the checking reply, not a re-arm", async () => {
     let release!: () => void;
     classifyBlock = new Promise((resolve) => (release = resolve));
     verdicts.push(teeth);
@@ -1027,7 +1027,7 @@ describe("held messages wake their chat when the gate unlocks", () => {
     const during = await Promise.race([decide(request([env, user("still there?")])), Bun.sleep(1000).then(() => null)]);
     release();
     expect(during).not.toBeNull();
-    expect(text(during!)).toContain("photo received, checking");
+    expect(text(during!)).toBe(NO_PHOTO_CHECKING);
     expect(text(during!)).not.toContain("gate armed");
     expect((await pending).result).toBe("pass");
     expect(classified).toBe(1);
@@ -1085,7 +1085,7 @@ describe("held messages wake their chat when the gate unlocks", () => {
     const during = await Promise.race([delay, Bun.sleep(200).then(() => null)]);
     release();
     expect(during).toBeNull();
-    expect(text(await delay)).not.toContain("photo received, checking");
+    expect(text(await delay)).not.toBe(NO_PHOTO_CHECKING);
     expect((await pending).result).toBe("pass");
   });
 
@@ -1168,7 +1168,7 @@ describe("held messages wake their chat when the gate unlocks", () => {
       for (let i = 0; i < 200 && !(await Bun.file(`${statePath}.lock`).exists()); i++) await Bun.sleep(5);
       await Bun.sleep(100);
       await writeFile(join(dirname(statePath), "hygiene-checking.json"), JSON.stringify({ pid: other.pid, until: Date.now() + 60_000 }));
-      expect(text(await decide(request([env, user("are you there?")], "composer", { prompt_cache_key: OTHER })))).toContain("photo received, checking");
+      expect(text(await decide(request([env, user("are you there?")], "composer", { prompt_cache_key: OTHER })))).toBe(NO_PHOTO_CHECKING);
       // That copy's photo passed and it released before this hold was written.
       const state = JSON.parse(await readFile(statePath, "utf8"));
       state.filled[`${DAY}/morning-teeth`] = new Date(clock).toISOString();
