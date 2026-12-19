@@ -14,6 +14,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleRequest } from "../src/app";
 import { remoteGateRequest, sendOutageTicket } from "../src/hygiene-remote";
+import { createScrubber, defaultSecretFiles } from "../src/scrub.mjs";
+import { homedir } from "node:os";
+import { writeFileSync } from "node:fs";
 
 const ENV = [
   "NATIVE_ENGINE_KEY",
@@ -138,6 +141,48 @@ describe("native routes take NATIVE_ENGINE_KEY", () => {
     expect((await gate(NATIVE)).status).toBe(200);
     expect((await delivery(NATIVE)).status).toBe(400);
     expect((await gate(OTHER)).status).toBe(403);
+  });
+
+  test("three-key matrix: only the native key opens native routes, and it opens nothing else", async () => {
+    const GATE = "fixture-hygiene-gate-key";
+    process.env.NATIVE_ENGINE_KEY = NATIVE;
+    process.env.HYGIENE_GATE_KEY = GATE;
+    process.env.PROXY_API_KEY = OTHER;
+    for (const [bearer, want] of [[NATIVE, 200], [GATE, 401], [OTHER, 401]] as const)
+      expect((await local("/native/v1/chats/select", { bearer, body: selectBody })).status, bearer).toBe(want);
+    // The native key is not a general credential or a gate-route key.
+    expect((await local("/native/v1/capabilities", { method: "GET", bearer: NATIVE })).status).toBe(401);
+    expect((await local("/hygiene/state", { method: "GET", bearer: NATIVE })).status).toBe(401);
+    expect((await local("/hygiene/gate", { bearer: NATIVE, body: { model: "sonnet", input: "hi" } })).status).toBe(401);
+    expect((await local("/accounts", { method: "GET", bearer: NATIVE })).status).toBe(401);
+    expect((await local("/v1/models", { method: "GET", bearer: NATIVE })).status).toBe(401);
+  });
+});
+
+describe("the scrubber knows the native key", () => {
+  test("defaultSecretFiles lists ~/.config/native-engine/key.env and bare and assigned values are redacted", () => {
+    const defaults = defaultSecretFiles({ ...process.env, SECRET_SCRUB_FILES: undefined } as never);
+    expect(defaults).toContain(join(homedir(), ".config/native-engine/key.env"));
+    const dir = mkdtempSync(join(tmpdir(), "native-key-scrub-"));
+    const file = join(dir, "key.env");
+    const hex = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+    const line = `NATIVE_ENGINE_KEY=${hex}`;
+    writeFileSync(file, `${line}\n`, { mode: 0o600 });
+    const scrubber = createScrubber({ files: [file] });
+    for (const sample of [`bare ${hex} here`, `env ${line}`, `$ cat key.env\n${line}\n`]) {
+      const out = scrubber.scrub(sample);
+      expect(out).not.toContain(hex);
+      expect(out).toContain("[REDACTED:");
+    }
+    const request = scrubber.scrubRequest({
+      model: "sonnet",
+      instructions: `log ${line}`,
+      input: [
+        { role: "user", content: `pasted ${hex}` },
+        { type: "function_call_output", call_id: "c1", output: `stdout: ${line}` },
+      ],
+    });
+    expect(JSON.stringify(request)).not.toContain(hex);
   });
 });
 

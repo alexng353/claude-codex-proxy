@@ -39,6 +39,7 @@ const RELAY_THREAD = "01a0fa23-38a5-7ae3-8afa-ff89f646b836";
 
 const ENV_KEYS = [
   "HYGIENE_GATE_KEY",
+  "NATIVE_ENGINE_KEY",
   "PROXY_API_KEY",
   "PROXY_NATIVE_ENGINE",
   "HYGIENE_GATE_REMOTE",
@@ -101,7 +102,7 @@ beforeAll(() => {
   writeFileSync(
     mockClaude,
     `#!/bin/sh
-if [ "\${HYGIENE_GATE_KEY+set}" = "set" ]; then
+if [ "\${HYGIENE_GATE_KEY+set}" = "set" ] || [ "\${NATIVE_ENGINE_KEY+set}" = "set" ]; then
   printf 'LEAKED\\n' >> '${envCaptureFile}'
 else
   printf 'CLEAN\\n' >> '${envCaptureFile}'
@@ -118,7 +119,7 @@ done
   writeFileSync(
     mockCodex,
     `#!/bin/sh
-if [ "\${HYGIENE_GATE_KEY+set}" = "set" ]; then
+if [ "\${HYGIENE_GATE_KEY+set}" = "set" ] || [ "\${NATIVE_ENGINE_KEY+set}" = "set" ]; then
   printf 'LEAKED\\n' >> '${codexCaptureFile}'
 else
   printf 'CLEAN\\n' >> '${codexCaptureFile}'
@@ -709,11 +710,13 @@ describe("Arch follower hop to Forge with HYGIENE_GATE_KEY", () => {
 describe("proxy child environment isolation and scrubber (F9, F13b, F13e)", () => {
   test("STRIPPED_ENV includes HYGIENE_GATE_KEY", () => {
     expect(STRIPPED_ENV).toContain("HYGIENE_GATE_KEY");
+    expect(STRIPPED_ENV).toContain("NATIVE_ENGINE_KEY");
   });
 
   test("F13e: Claude worker child launched by /v1/responses does not inherit HYGIENE_GATE_KEY", async () => {
     if (existsSync(envCaptureFile)) rmSync(envCaptureFile);
     process.env.HYGIENE_GATE_KEY = GATE_KEY;
+    process.env.NATIVE_ENGINE_KEY = "fixture-native-engine-key";
     const res = await localReq("/v1/responses", {
       body: JSON.stringify({ model: "sonnet", instructions: "env-isolation-check", input: "hello" }),
     });
@@ -726,6 +729,7 @@ describe("proxy child environment isolation and scrubber (F9, F13b, F13e)", () =
   test("F13b: codexRunner does not pass HYGIENE_GATE_KEY to CODEX_BIN", async () => {
     if (existsSync(codexCaptureFile)) rmSync(codexCaptureFile);
     process.env.HYGIENE_GATE_KEY = GATE_KEY;
+    process.env.NATIVE_ENGINE_KEY = "fixture-native-engine-key";
     const session = codexRunner("gpt-6.2")("test-thread");
     const result = await session.ask([{ type: "text", text: "summarize this" }]);
     expect(result.trim()).toBe("summary-ok");
