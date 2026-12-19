@@ -18,6 +18,7 @@ import type { GateDecision } from "./hygiene-gate";
 import { decodeDataUrl, sha256 } from "./hygiene-proof";
 import { tryLock, unlock, withLock } from "./filelock";
 import { issueTicket, acknowledgeTicket } from "./native-delivery";
+import { nativeEngineKey } from "./native-key";
 import { localMachine } from "./hygiene-wake";
 import { stateDir } from "./sessions";
 import type { ResponseInputItem, ResponsesRequest } from "./types";
@@ -54,6 +55,11 @@ export const loopResponse = () =>
 function authorityHeaders(): Record<string, string> {
   const key = process.env.PROXY_API_KEY;
   return { [HOP_HEADER]: "1", ...(key ? { authorization: `Bearer ${key}` } : {}) };
+}
+
+/** Native authority hops (/hygiene/native-gate, /hygiene/native-delivery) carry the native-engine key. */
+function nativeAuthorityHeaders(key: string): Record<string, string> {
+  return { [HOP_HEADER]: "1", authorization: `Bearer ${key}` };
 }
 
 /**
@@ -177,7 +183,8 @@ export async function remoteGateRequest(
 ): Promise<GateDecision | null> {
   try {
     const host = deferDelivery ? nativeAuthorityHost(base) : undefined;
-    if (deferDelivery && (!process.env.PROXY_API_KEY || !host))
+    const nativeKey = deferDelivery ? nativeEngineKey() : undefined;
+    if (deferDelivery && (!nativeKey || !host))
       return {
         action: "respond",
         text: "Native photo delivery requires an authenticated hygiene authority.",
@@ -191,7 +198,7 @@ export async function remoteGateRequest(
         [GATE_ONLY_HEADER]: "1",
         ...(host ? { [DEFER_HEADER]: "1", host } : {}),
         [MACHINE_HEADER]: localMachine(),
-        ...authorityHeaders(),
+        ...(nativeKey ? nativeAuthorityHeaders(nativeKey) : authorityHeaders()),
       },
       body: JSON.stringify(request),
       signal: AbortSignal.timeout(DECISION_TIMEOUT_MS),
@@ -484,13 +491,14 @@ export function receiveOutageTicket(ticket: string, keys: string[]) {
   return acknowledgeTicket(ticket, new Set(keys), markOutageKeys);
 }
 export async function sendOutageTicket(base: string, ticket: string, keys: string[]): Promise<boolean> {
-  if (base !== remoteGate() || !process.env.PROXY_API_KEY) return false;
+  const nativeKey = nativeEngineKey();
+  if (base !== remoteGate() || !nativeKey) return false;
   try {
     const host = nativeAuthorityHost(base);
     if (!host) return false;
     const response = await fetch(`${base}/hygiene/native-delivery`, {
       method: "POST",
-      headers: { "content-type": "application/json", ...authorityHeaders(), host },
+      headers: { "content-type": "application/json", ...nativeAuthorityHeaders(nativeKey), host },
       body: JSON.stringify({ ticket, keys }),
       redirect: "error",
       signal: AbortSignal.timeout(3000),

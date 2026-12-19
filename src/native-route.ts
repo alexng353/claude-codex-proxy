@@ -1,18 +1,14 @@
-import { timingSafeEqual } from "node:crypto";
 import { isUnavailable, listAccounts, pickAccount } from "./accounts";
 import { credentialStatus } from "./auth-health";
+import { nativeEngineAuthorized } from "./native-key";
 import { finish, prepare } from "./native-turns";
 import { scrubText } from "./scrub.mjs";
 import { refuseNonlocal } from "./pins";
 import { claimThreadAccount, threadPin } from "./sessions";
 
-/** The daemon's bearer (PROXY_API_KEY), compared in constant time. */
+/** The daemon's bearer (NATIVE_ENGINE_KEY, see native-key.ts), compared in constant time. */
 export function nativeAuthorized(request: Request): boolean {
-  const key = process.env.PROXY_API_KEY;
-  if (!key) return false;
-  const expected = Buffer.from("Bearer " + key);
-  const actual = Buffer.from(request.headers.get("authorization") ?? "");
-  return actual.length === expected.length && timingSafeEqual(actual, expected);
+  return nativeEngineAuthorized(request.headers.get("authorization"));
 }
 
 function select(thread: string, optIn: boolean, model: unknown) {
