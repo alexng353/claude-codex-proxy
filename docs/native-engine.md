@@ -1,6 +1,20 @@
 # Native Claude control API
 
-The daemon enables these loopback POST routes with `PROXY_NATIVE_ENGINE=1`. Every request requires a configured `PROXY_API_KEY` bearer. The proxy checks the actual socket peer, Host and Origin before reading a request. The Claude CLI does not receive the control bearer.
+The daemon enables these loopback POST routes with `PROXY_NATIVE_ENGINE=1`. Every request requires the native-engine control bearer, `Authorization: Bearer <NATIVE_ENGINE_KEY>` (`src/native-key.ts`, compared in constant time). The proxy checks the actual socket peer, Host and Origin before reading a request. The Claude CLI does not receive the control bearer.
+
+`NATIVE_ENGINE_KEY` is not `PROXY_API_KEY`. Setting `PROXY_API_KEY` also locks `/v1/responses` and the other ordinary routes, which Codex and the router call with no bearer. When `NATIVE_ENGINE_KEY` is present, it decides alone: empty or blank fails closed, with no fallback. When it is unset, the routes use `PROXY_API_KEY` as before, which fails closed while that is unset. A follower's deferred-delivery hops to the authority, `/hygiene/native-gate` and `/hygiene/native-delivery`, send the same key and check it before the general `PROXY_API_KEY` check. A set `PROXY_API_KEY` therefore never turns the key away.
+
+On Forge the key lives in `~/.config/native-engine/key.env`: a `0700` directory holding a `0600` file with one line, `NATIVE_ENGINE_KEY=<64 lowercase hex>`. `deploy/native-engine-key/` holds the drop-ins that load it into the proxy slots and `today-daemon`. Create the file without putting the key in any argv (`printf` is a shell builtin):
+
+```bash
+install -d -m 700 ~/.config/native-engine
+( umask 077; set -o noclobber; k=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n'); printf 'NATIVE_ENGINE_KEY=%s\n' "$k" > ~/.config/native-engine/key.env )
+stat -c '%a %s' ~/.config/native-engine ~/.config/native-engine/key.env   # 700 ..., 600 83
+```
+
+`noclobber` refuses to overwrite an existing key. To rotate, remove the old file, create a new one, then hand off the proxy slots and restart the daemon: both read the key only at start. Agent shells refuse to read the file (Today's secret guard), so check it by its mode and size alone.
+
+Native Claude runs on Forge only, so Arch needs no key. If an Arch proxy ever runs native turns, it would need the same file, because its deferred hops to Forge carry the key.
 
 | Route under `/native/v1/` | Request | Response |
 | --- | --- | --- |
