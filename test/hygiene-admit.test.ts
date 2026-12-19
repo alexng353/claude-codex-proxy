@@ -421,10 +421,28 @@ describe("A6 checking reply", () => {
   });
   test("guard: a message with its own photo goes to the locked decision, never the checking text", async () => {
     verdict = teeth;
-    let answer: { text?: string; held?: boolean } = {};
-    await whileChecking(statePath(), async () => {
-      answer = (await admit(withImage("d1", "p1", "here it is"))) as { text?: string; held?: boolean };
-    });
+    // A real competing check: another copy holds the gate's lock and the check mark.
+    const lock = `${statePath()}.lock`;
+    const mark = join(process.env.PROXY_STATE_DIR!, "hygiene-checking.json");
+    const other = Bun.spawn(["flock", "-x", "-o", lock, "sleep", "10"], { stdout: "ignore", stderr: "ignore" });
+    let pending: Promise<unknown> | undefined;
+    try {
+      for (let i = 0; i < 200 && !existsSync(lock); i++) await Bun.sleep(5);
+      await Bun.sleep(100);
+      writeFileSync(mark, JSON.stringify({ pid: other.pid, until: Date.now() + 60_000 }));
+      pending = admit(withImage("d1", "p1", "here it is"));
+      let settled = false;
+      void pending.finally(() => (settled = true));
+      await Bun.sleep(300);
+      // It waits for the lock: not answered, not classified, while the other check runs.
+      expect(settled).toBe(false);
+      expect(classified).toBe(0);
+    } finally {
+      other.kill();
+      await other.exited;
+      rmSync(mark, { force: true });
+    }
+    const answer = (await pending) as { text?: string; held?: boolean };
     expect(classified).toBe(1);
     expect(answer.text ?? "").not.toContain("photo received, checking");
     expect(answer.text ?? "").not.toContain("being checked");

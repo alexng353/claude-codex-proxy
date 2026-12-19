@@ -8,7 +8,7 @@ import { closeIdleWorkers } from "../src/claude";
 import { isWithheld, zonedTime } from "../src/hygiene";
 import { setAuthenticator } from "../src/hygiene-api";
 import { wakeCommand } from "../src/hygiene-wake";
-import { flushWakes, gateRequest, gateStatus, resetGateCache, setGateDeps, submitProof } from "../src/hygiene-gate";
+import { flushWakes, gateRequest, gateStatus, resetGateCache, setGateDeps, submitProof, testOnlyRunInternals } from "../src/hygiene-gate";
 import { retryUnchecked } from "../src/hygiene-remote";
 import type { Verdict } from "../src/hygiene-proof";
 import type { ResponseInputItem, ResponsesRequest } from "../src/types";
@@ -1063,10 +1063,20 @@ describe("held messages wake their chat when the gate unlocks", () => {
     verdicts.push(teeth);
     const pending = cairnTeeth("cairn-teeth");
     while (classified === 0) await Bun.sleep(5);
+    const before = testOnlyRunInternals.queued();
     const withPhoto = decide(request([env, user("here it is", { photo: "second-teeth" })], "composer", { prompt_cache_key: OTHER }));
-    const during = await Promise.race([withPhoto, Bun.sleep(200).then(() => null)]);
-    release();
-    expect(during).toBeNull();
+    let settled = false;
+    void withPhoto.finally(() => (settled = true));
+    try {
+      // It queued behind the check's lock instead of being answered or classified at once.
+      for (let i = 0; i < 200 && testOnlyRunInternals.queued() <= before; i++) await Bun.sleep(5);
+      expect(testOnlyRunInternals.queued()).toBe(before + 1);
+      await Bun.sleep(100);
+      expect(settled).toBe(false);
+      expect(classified).toBe(1);
+    } finally {
+      release();
+    }
     const answer = text(await withPhoto) ?? "";
     expect(answer).not.toContain("photo received, checking");
     expect(answer).not.toContain("being checked");
