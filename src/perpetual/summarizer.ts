@@ -365,7 +365,7 @@ export function codexRunner(model: string, effort?: string): SummaryRunner {
               stderr: "ignore",
               cwd: directory,
               env: (() => {
-                const { HYGIENE_GATE_KEY: _gateKey, ...env } = process.env;
+                const { HYGIENE_GATE_KEY: _gateKey, NATIVE_ENGINE_KEY: _nativeKey, ...env } = process.env;
                 return { ...env, CODEX_HOME: summaryCodexHome() };
               })(),
             },

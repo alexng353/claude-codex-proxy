@@ -89,7 +89,7 @@ export class PredictionPreparationPool {
       let slot = this.slots.find((slot) => !slot.job);
       if (!slot) {
         if (this.slots.length >= 2) return;
-        const { HYGIENE_GATE_KEY: _gateKey, ...env } = process.env;
+        const { HYGIENE_GATE_KEY: _gateKey, NATIVE_ENGINE_KEY: _nativeKey, ...env } = process.env;
         const child = spawn(process.execPath, [fileURLToPath(this.url)], {
           detached: true,
           env,
@@ -185,7 +185,7 @@ async function remoteExamples(
     process.env.PREDICTION_FORGE_EXPORTER ??
     "/home/alex/.local/share/claude-codex-proxy/scripts/prediction-examples.ts";
   if (!/^\/[a-zA-Z0-9_./-]+$/.test(exporter)) return [];
-  const { HYGIENE_GATE_KEY: _gateKey, ...env } = process.env;
+  const { HYGIENE_GATE_KEY: _gateKey, NATIVE_ENGINE_KEY: _nativeKey, ...env } = process.env;
   const child = Bun.spawn(
     [
       "ssh",

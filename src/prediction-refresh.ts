@@ -25,7 +25,7 @@ export class CorpusRefresh {
 const refresh = new CorpusRefresh(async () => {
   const root = join(homedir(), ".local/state/today");
   mkdirSync(root, { recursive: true, mode: 0o700 });
-  const { HYGIENE_GATE_KEY: _gateKey, ...env } = process.env;
+  const { HYGIENE_GATE_KEY: _gateKey, NATIVE_ENGINE_KEY: _nativeKey, ...env } = process.env;
   const child = Bun.spawn(
     [
       "flock",

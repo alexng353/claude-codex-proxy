@@ -569,6 +569,8 @@ export function defaultSecretFiles(env = process.env) {
     join(home, ".config/today/abliteration.key"),
     // agy-gate-route-key: dedicated bearer key for /native/v1/capabilities and /native/v1/admit*.
     join(home, ".config/hygiene-gate/key.env"),
+    // native-claude-control-key: the daemon's bearer for the native engine routes.
+    join(home, ".config/native-engine/key.env"),
   ];
 }
 

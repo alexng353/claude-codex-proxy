@@ -8,7 +8,7 @@ let commit: string | undefined;
 
 function gitHead(): string {
   try {
-    const { HYGIENE_GATE_KEY: _gateKey, ...env } = process.env;
+    const { HYGIENE_GATE_KEY: _gateKey, NATIVE_ENGINE_KEY: _nativeKey, ...env } = process.env;
     const run = Bun.spawnSync(["git", "rev-parse", "--short", "HEAD"], { cwd: import.meta.dir, env });
     return run.exitCode === 0 ? run.stdout.toString().trim() : "unknown";
   } catch {
