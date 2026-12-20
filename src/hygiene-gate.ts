@@ -80,7 +80,7 @@ import {
   candidateSlots,
   classifyTurn,
   clockLabel,
-  attemptedProof,
+  reportPhotoOutcome,
   delayActive,
   delayNoteText,
   dueToday,
@@ -675,7 +675,7 @@ function noticeEvent(record: ImageRecord, line: string | null, state: GateState,
   }
   // Unneeded, gym-only, an everyday photo sent while BYPASS was open, or one never meant as
   // proof (a screenshot checked because something is due later): nobody needs to hear of it.
-  if (record.gymOnly || record.verdict === "unneeded" || !line || !attemptedProof(record)) return null;
+  if (record.gymOnly || record.verdict === "unneeded" || !line || !reportPhotoOutcome(record)) return null;
   // An outage replay of a photo the gate already credited (the follower lost the reply) is the
   // same photo, not a second try: Bubble was told "credited" and must not hear "rejected".
   if (
@@ -1319,8 +1319,9 @@ async function checkImageRecorded(
   // Refusals nobody needs to read, by that lock. With a photo requirement locked, every refusal
   // shows: the photo may be for it. Under a gym-only lock, "nothing" and "a kind that isn't due"
   // are not the answer (Dec 8 13:42, BYPASS #83); "not clear enough" on a due kind still is.
-  // Otherwise, as before, "no hygiene proof visible" on a photo taken at the gym.
+  // Unlocked chat checks announce credits only. A failed checker still needs a retry.
   const quiet = (r: ImageRecord | undefined) => {
+    if (r && !reportPhotoOutcome(r)) return true;
     if (r?.verdict !== "rejected" || photoLock) return false;
     if (gymOnlyLock) return !r.kind || r.kind === "none" || !kinds.includes(r.kind as ProofKind);
     return !!gym?.atGym && r.kind === "none";
@@ -1332,7 +1333,7 @@ async function checkImageRecorded(
   const event = added && !quiet(added) ? noticeEvent(added, outcome.line, state, only) : null;
   if (event) pendingNotices.set(state, [...(pendingNotices.get(state) ?? []), event]);
   const result = outcome.record || state.images.length === before ? outcome : { ...outcome, record: state.images.at(-1) };
-  if (!gym) return quiet(result.record) && !result.retry ? { ...result, line: null } : result;
+  if (!gym || (!due.length && !gym.recorded)) return quiet(result.record) && !result.retry ? { ...result, line: null } : result;
   // A hygiene photo that counted was not meant for the gym: no "not counted for the gym" line.
   if (!gym.atGym && result.record?.verdict === "accepted") return result;
   let record = result.record;
@@ -2768,12 +2769,13 @@ async function admitHuman(
   const outcomes = new Map<number, ImageOutcome>();
   let decided: { what: "command" | "locked" | "through"; answer?: string } | undefined;
   let parts: AdmitPart[] | undefined;
-  // §7: a part's first evaluation, from any generation of this dispatch (a retry or a re-admission).
+  // §7: replay the first verdict line across generations. A classifier error
+  // has no verdict, and a successful recheck may legitimately have no line.
   const firstCredit = (image: { part: number; sha256: string }) => {
     for (const row of Object.values(before.commands ?? {})) {
       if (row.thread !== t.thread || row.dispatch !== t.dispatch || row.void) continue;
       const credit = row.parts.find((p) => p.part === image.part && p.sha256 === image.sha256)?.credit;
-      if (credit?.line) return credit;
+      if (credit?.line && credit.result !== "retry") return credit;
     }
     return undefined;
   };

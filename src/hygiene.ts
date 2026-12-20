@@ -1571,20 +1571,17 @@ export function slotLabel(name: string, state?: GateState): string {
 export type GateEvent = { key: string; at: string; text: string };
 
 /**
- * A failed photo worth telling the Today chat about: one Alex meant as a
- * proof. Every chat image is checked while anything is due later that day,
- * so an Amazon screenshot is "rejected" too; reporting that reads as a failed
- * check. Intent counts when the photo came through Cairn's proof flow, when
- * the classifier saw teeth, a shower or a penance in it, or when the gate was
- * locked so any photo was a try at unlocking it. Otherwise: silence.
+ * Only an explicit proof or a lock calls for rejection feedback. Older
+ * records lack the lock snapshot, so keep their kind-based reporting.
  */
-export function attemptedProof(r: ImageRecord): boolean {
-  return r.source.thread === "cairn" || (!!r.kind && r.kind !== "none") || r.locked === true;
+export function reportPhotoOutcome(r: ImageRecord): boolean {
+  if (r.verdict === "accepted" || r.source.thread === "cairn") return true;
+  return r.locked ?? (r.verdict === "unneeded" || (!!r.kind && r.kind !== "none"));
 }
 
 /**
  * What the gate decided in (since, until], oldest first: which check, the
- * outcome, and when. Rejections only for attempted proofs (`attemptedProof`).
+ * outcome, and when. Rejections only for attempted proofs.
  * Never image bytes, file paths or the classifier's own description of the
  * photo, which can describe Alex in the shower.
  */
@@ -1595,8 +1592,7 @@ export function gateEvents(state: GateState, since: number, until: number): Gate
     // Hand-seeded records were verified outside the gate; nothing happened now.
     // Gym-only photos were never hygiene proofs; the gym report lists them.
     if (r.manual || r.gymOnly || !within(Date.parse(r.at))) continue;
-    const passed = r.verdict === "accepted" || r.verdict === "unneeded";
-    if (!passed && !attemptedProof(r)) continue;
+    if (!reportPhotoOutcome(r)) continue;
     const what = r.kind && r.kind !== "none" ? `${r.kind} photo` : "photo";
     const text =
       r.verdict === "accepted"

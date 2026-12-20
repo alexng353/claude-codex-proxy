@@ -122,7 +122,7 @@ beforeEach(() => {
       return verdict as never;
     },
     dhash: async () => null,
-    captureTime: async () => null,
+    captureTime: async (bytes) => bytes.equals(bytesOf("stale-screen")) ? clock - 60 * 60_000 : null,
     stripGps: async (image) => image,
     archive: () => "/dev/null",
   });
@@ -510,6 +510,28 @@ describe("opportunistic photo checks", () => {
     expect(await admit(withImage("d1", "early", "", { generation: 1 }))).toMatchObject({
       parts: [{ kind: "withheld", credit: { result: "accepted", line: expect.stringContaining("✅") } }],
     });
+  });
+
+  test("a successful silent recheck clears the earlier classifier warning", async () => {
+    verdict = new Error("classifier down");
+    const first = await admit(withImage("d1", "screen"));
+    expect(first).toHaveProperty("parts.0.credit.line", expect.stringContaining("classifier error"));
+    verdict = { kind: "none", confidence: 0.99, reason: "screenshot" };
+    const second = await admit(withImage("d1", "screen", "", { generation: 1 }));
+    expect(second).toMatchObject({ parts: [{ kind: "original", credit: { result: "rejected" } }] });
+    expect(second).not.toHaveProperty("parts.0.credit.line");
+  });
+
+  test("a stale photo stays silent and a duplicate stays private and silent", async () => {
+    const stale = await admit(withImage("d1", "stale-screen"));
+    expect(stale).toMatchObject({ parts: [{ kind: "original", credit: { result: "stale" } }] });
+    expect(stale).not.toHaveProperty("parts.0.credit.line");
+    verdict = teeth;
+    await admit(withImage("d2", "early"));
+    const copy = await admit(withImage("d3", "early"));
+    expect(copy).toMatchObject({ parts: [{ kind: "withheld", credit: { result: "duplicate" } }] });
+    expect(copy).not.toHaveProperty("parts.0.credit.line");
+    expect(disk().images.map((r: { verdict: string }) => r.verdict)).toEqual(["stale", "accepted", "duplicate"]);
   });
 
   test("admit keeps the ribeye without a not-due card even on retry", async () => {
