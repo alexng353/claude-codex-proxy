@@ -12,7 +12,7 @@ import { handleRequest } from "../src/app";
 import { setGymFetcher } from "../src/gym-sync";
 import { zonedTime } from "../src/hygiene";
 import { admitImage, admitRequest, daemonHeldPath, imageDir, setImageStoreLimitsForTests, type AdmitBody } from "../src/hygiene-admit";
-import { AdmitAmbiguous, CHECKING_TEXT, flushWakes, gateRequest, resetGateCache, setGateDeps } from "../src/hygiene-gate";
+import { AdmitAmbiguous, CHECKING_TEXT, flushWakes, gateRequest, reapply, resetGateCache, setGateDeps } from "../src/hygiene-gate";
 import { setRunTestHooks } from "../src/hygiene-run";
 import { holdDaemon } from "../src/hygiene-daemon-held";
 import { registerAskDenial } from "../src/hygiene-ask-index";
@@ -447,6 +447,58 @@ describe("A6 checking reply", () => {
     expect(answer.text ?? "").not.toContain("photo received, checking");
     expect(answer.text ?? "").not.toContain("being checked");
     expect(answer).toMatchObject({ outcome: "decision", parts: [{ part: 0, credit: { result: "accepted" } }] });
+  });
+});
+
+describe("opportunistic photo checks", () => {
+  beforeEach(() => {
+    clock = at(17, 31);
+    const morning = iso(at(6, 0));
+    put(baseState({
+      weighInStartsAt: iso(at(5, 0)),
+      filled: { [`${DAY}/morning-teeth`]: morning, [`${DAY}/morning-weight`]: morning },
+    }));
+    verdict = { kind: "weight", confidence: 0.95, reason: "Raw steak on a kitchen scale", reading: "259 g" };
+  });
+
+  test("gateRequest and history keep the ribeye when weight isn't due", async () => {
+    const content = [
+      { type: "input_text", text: "Rib eye" },
+      { type: "input_image", image_url: `data:image/jpeg;base64,${bytesOf("steak").toString("base64")}` },
+    ];
+    const request = { model: "opus", prompt_cache_key: T, input: [{ role: "user", content }] } as ResponsesRequest;
+    const decision = await gateRequest(structuredClone(request));
+    expect(disk().images).toMatchObject([{ kind: "weight", verdict: "rejected", locked: false }]);
+    expect(decision).toMatchObject({ action: "forward", request: { input: request.input } });
+    expect(reapply(request, disk()).input).toEqual(request.input);
+  });
+
+  test("admit keeps the ribeye and the not-due credit line on retry", async () => {
+    const turn = withImage("d1", "steak", "Rib eye");
+    for (const answer of [await admit(turn), await admit(turn)]) {
+      expect(disk().images).toMatchObject([{ kind: "weight", verdict: "rejected", locked: false }]);
+      expect(answer).toMatchObject({
+        action: "forward",
+        parts: [{ sha256: shaOf("steak"), kind: "original", credit: { result: "rejected", line: expect.stringContaining("isn't due") } }],
+      });
+      expect(JSON.stringify(answer)).not.toContain("image withheld");
+    }
+  });
+
+  test("an early shower credit is still withheld", async () => {
+    verdict = { kind: "shower", confidence: 0.95, reason: "wet hair" };
+    expect(await admit(withImage("d1", "shower"))).toMatchObject({
+      parts: [{ kind: "withheld", credit: { result: "accepted" } }],
+    });
+    expect(disk().images[0].locked).toBe(false);
+  });
+
+  test("a rejected weight photo with a teeth lock is still withheld", async () => {
+    put(baseState());
+    expect(await admit(withImage("d1", "steak", "Rib eye"))).toMatchObject({
+      parts: [{ kind: "withheld", credit: { result: "rejected" } }],
+    });
+    expect(disk().images[0].locked).toBe(true);
   });
 });
 
