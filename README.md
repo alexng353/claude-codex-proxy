@@ -507,7 +507,7 @@ Only turns Alex types. Codex puts `x-codex-turn-metadata` in the body's `client_
 3. **EXIF.** If the photo has a capture time, it must be within 30 minutes of sending. Mobile uploads have none, and that is not a failure.
 4. **Storage.** Accepted photos are saved byte for byte, with EXIF intact, to `~/Documents/private/hygiene/YYYY/MM/DD/<kind>-<HHMMSS>-<sha8>.<ext>` in Vancouver time. Directories are mode 700 and files 600; override the location with `HYGIENE_PHOTO_DIR`. Rejected photos are never saved. The index in `$PROXY_STATE_DIR/hygiene-gate.json` keeps hashes, times, kind, verdict, requirement slot and saved path for 400 days.
 
-Photos that passed, or that looked like a bathroom photo, never reach the working model. In every request the gate replaces them with a fixed marker such as `[hygiene-gate: photo accepted as morning teeth (Oct 7) proof; image withheld]`. Hidden notes are stored against their message and replayed byte for byte, using the same message key as plate-activity. Both keep the prompt cache intact.
+When the gate checks a photo for early credit while unlocked and rejects it, the original reaches the working model. **Shower and teeth photos stay private even when rejected.** The gate still withholds accepted weigh-ins, shower, teeth and penance proofs, and duplicates. It replaces withheld photos with a fixed marker such as `[hygiene-gate: photo accepted as morning teeth (Oct 7) proof; image withheld]`. Hidden notes are stored against their message and replayed byte for byte, using the same message key as plate-activity. Both keep the prompt cache intact.
 
 ### State, status and operations
 

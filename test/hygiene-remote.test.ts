@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { deliverForOutage, retryUnchecked, wasDelivered } from "../src/hygiene-remote";
+import { deliverForOutage, rememberVerdicts, retryUnchecked, wasDelivered } from "../src/hygiene-remote";
 import { emptyState } from "../src/hygiene";
 import { sha256 } from "../src/hygiene-proof";
 import { gateRequest, reapply } from "../src/hygiene-gate";
@@ -141,6 +141,30 @@ test("backoff starts after a slow failed request finishes", async () => {
     const pending = Object.values(JSON.parse(fs.readFileSync(path(), "utf8")).pending) as Array<{ nextAttemptAt: number }>;
     expect(pending[0].nextAttemptAt).toBeGreaterThanOrEqual(now + 30_000);
   } finally { clock.mockRestore(); }
+});
+
+test("outage replay passes only explicitly unlocked weight rejections", () => {
+  const at = new Date().toISOString();
+  const state = emptyState(at);
+  const record = (key: string) => ({
+    sha256: sha256(Buffer.from(key)),
+    dhash: null,
+    at,
+    source: { thread: "fixture", key },
+    kind: "weight" as const,
+    verdict: "rejected" as const,
+  });
+  state.images.push(
+    { ...record("steak"), locked: false },
+    { ...record("locked"), locked: true },
+    record("legacy"),
+    { ...record("copy"), locked: false, verdict: "duplicate" },
+    { ...record("extra"), locked: false, verdict: "unneeded" },
+  );
+  rememberVerdicts(state);
+  const replay = JSON.stringify(deliverForOutage(request(url("steak"), url("locked"), url("legacy"), url("copy"), url("extra"))));
+  expect(replay).toContain(url("steak"));
+  expect(replay.match(/image withheld/g)).toHaveLength(4);
 });
 
 test("an unchanged corrupt store is not reparsed for every image", () => {

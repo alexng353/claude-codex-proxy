@@ -2124,19 +2124,17 @@ export function imageMarker(record: ImageRecord, state?: GateState): string {
 }
 
 /**
- * Photos of Alex in the bathroom never reach the working model. Outdoor walk,
- * creatine and pill-bottle photos are not bathroom photos, so they reach it
- * unless they are copies (a bottle photo sent to ask about the medicine stays
- * readable).
+ * An opportunistic check can mistake an everyday photo for proof. Keep shower
+ * and teeth photos private even then. Older records lack the lock snapshot,
+ * so only an explicit false can release a rejected photo.
  */
-export const isWithheld = (record: ImageRecord) =>
-  !record.manual &&
-  (record.verdict === "duplicate" ||
-    (record.kind !== null &&
-      record.kind !== "none" &&
-      record.kind !== "walk" &&
-      record.kind !== "creatine" &&
-      record.kind !== "pantoprazole"));
+export function isWithheld(record: ImageRecord): boolean {
+  if (record.manual) return false;
+  const { kind, verdict } = record;
+  if (verdict === "duplicate" || kind === "shower" || kind === "teeth") return true;
+  if (verdict === "rejected" && record.locked === false) return false;
+  return kind !== null && kind !== "none" && kind !== "walk" && kind !== "creatine" && kind !== "pantoprazole";
+}
 
 export function noteText(debt: Debt, baseUrl: string): string {
   const at = Date.parse(debt.at);

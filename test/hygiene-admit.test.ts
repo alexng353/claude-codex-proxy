@@ -454,10 +454,12 @@ describe("opportunistic photo checks", () => {
   beforeEach(() => {
     clock = at(17, 31);
     const morning = iso(at(6, 0));
-    put(baseState({
-      weighInStartsAt: iso(at(5, 0)),
-      filled: { [`${DAY}/morning-teeth`]: morning, [`${DAY}/morning-weight`]: morning },
-    }));
+    put(
+      baseState({
+        weighInStartsAt: iso(at(5, 0)),
+        filled: { [`${DAY}/morning-teeth`]: morning, [`${DAY}/morning-weight`]: morning },
+      }),
+    );
     verdict = { kind: "weight", confidence: 0.95, reason: "Raw steak on a kitchen scale", reading: "259 g" };
   });
 
@@ -470,6 +472,8 @@ describe("opportunistic photo checks", () => {
     const decision = await gateRequest(structuredClone(request));
     expect(disk().images).toMatchObject([{ kind: "weight", verdict: "rejected", locked: false }]);
     expect(decision).toMatchObject({ action: "forward", request: { input: request.input } });
+    const native = await gateRequest(structuredClone(request), { deferOutageDelivery: true });
+    expect(native).toMatchObject({ action: "forward", request: { input: request.input } });
     expect(reapply(request, disk()).input).toEqual(request.input);
   });
 
@@ -484,6 +488,16 @@ describe("opportunistic photo checks", () => {
       expect(JSON.stringify(answer)).not.toContain("image withheld");
     }
   });
+
+  for (const kind of ["shower", "teeth"]) {
+    test(`a rejected ${kind} photo stays private while unlocked`, async () => {
+      verdict = { kind, confidence: 0.1, reason: "unclear" };
+      expect(await admit(withImage("d1", kind, "photo"))).toMatchObject({
+        parts: [{ kind: "withheld", credit: { result: "rejected" } }],
+      });
+      expect(disk().images[0]).toMatchObject({ kind, locked: false });
+    });
+  }
 
   test("an early shower credit is still withheld", async () => {
     verdict = { kind: "shower", confidence: 0.95, reason: "wet hair" };
