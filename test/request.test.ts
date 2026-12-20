@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import {
   COMPUTER_TOOL_NAME,
   deltaRequest,
@@ -106,6 +106,9 @@ describe("Responses request adapter", () => {
       "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVQI12P8z8DAwMDAxMDAwMDAAAANHQEDK+mmyAAAAABJRU5ErkJggg==",
       "base64",
     );
+    const medium = await new Bun.Image(small).resize(1296, 864).png({ compressionLevel: 0 }).buffer();
+    expect(medium.length).toBeGreaterThan(4_400_000);
+    expect(medium.length).toBeLessThan(4_600_000);
     const large = await new Bun.Image(small).resize(1800, 1200).png({ compressionLevel: 0 }).buffer();
     const wide = await new Bun.Image(small).resize(9000, 900).png().buffer();
     expect(large.length).toBeGreaterThan(5_000_000);
@@ -114,16 +117,18 @@ describe("Responses request adapter", () => {
       model: "sonnet",
       input: [{
         role: "user",
-        content: [small, large, wide].map((image) => ({
+        content: [small, medium, large, wide].map((image) => ({
           type: "input_image",
           image_url: "data:image/png;base64," + image.toString("base64"),
         })),
       }],
     });
     const images = prepared.content.filter((block) => block.type === "image");
-    expect(images).toHaveLength(3);
+    expect(images).toHaveLength(4);
+    for (const image of images) expect(image.source.data.length).toBeLessThanOrEqual(5_242_880);
+    expect(images[1].source.media_type).toBe("image/webp");
     expect(images[0].source.data).toBe(small.toString("base64"));
-    for (const [index, ratio] of [1.5, 10].entries()) {
+    for (const [index, ratio] of [1.5, 1.5, 10].entries()) {
       const { data, media_type } = images[index + 1].source;
       const bytes = Buffer.from(data, "base64");
       expect(bytes.length).toBeLessThanOrEqual(5_000_000);
@@ -133,6 +138,28 @@ describe("Responses request adapter", () => {
       expect(width / height).toBeCloseTo(ratio, 1);
     }
     await prepared.cleanup();
+  });
+
+  test("forwards a truncated PNG unchanged and logs one warning", async () => {
+    const data = "iVBORw0KGgoAAAANSUhEUg==";
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const prepared = await prepareClaudePrompt({
+        model: "sonnet",
+        input: [{
+          role: "user",
+          content: [{ type: "input_image", image_url: "data:image/png;base64," + data }],
+        }],
+      });
+      expect(prepared.content).toContainEqual({
+        type: "image",
+        source: { type: "base64", media_type: "image/png", data },
+      });
+      expect(warning).toHaveBeenCalledTimes(1);
+      await prepared.cleanup();
+    } finally {
+      warning.mockRestore();
+    }
   });
 
   test("passes computer screenshots as image blocks without native Read", async () => {

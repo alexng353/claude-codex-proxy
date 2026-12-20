@@ -262,7 +262,7 @@ The dashboard always binds to `127.0.0.1`; `DASHBOARD_PORT` defaults to `3458`. 
 ## Current limitations
 
 - Streaming is protocol-compatible SSE, but Claude's text is emitted after its structured response completes rather than token by token.
-- Browser screenshots and `input_image` parts are forwarded as native image content blocks. Images over 5,000,000 bytes or 8,000 pixels on either side are converted to WebP with Bun.Image for Claude. Smaller images retain their original bytes. File input parts are not implemented.
+- Browser screenshots and `input_image` parts are forwarded as native image content blocks. The proxy converts images to WebP for Claude when their base64 data exceeds 5 MiB or either side exceeds 8,000 pixels. Smaller images retain their original bytes. Images over 100 megapixels are refused. Other codec failures log a warning and forward the original image. File input parts are not implemented.
 - OpenAI-hosted tools are not reimplemented by the proxy. Codex-local tools are passed through. Native Claude tools are disabled.
 - Codex-provided browser, search, app, plugin, and MCP tools remain available through the Responses tool loop.
 - Claude processes are retained after every turn, including final answers and tool searches. A request continues a retained process only when its model, effort, instructions, and base tools match and its input extends exactly the history that process has seen; the process then receives only the new items, so Claude Code's prompt cache keeps hitting. Edited, forked, or compacted histories start a fresh process. Idle processes expire after `CLAUDE_SESSION_IDLE_MS`.
