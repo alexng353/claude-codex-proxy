@@ -321,14 +321,14 @@ describe("hygiene gate events", () => {
       { ...chat, sha256: "s4", at: at(4), kind: "none", verdict: "rejected", locked: true },
       // Through Cairn's proof flow: always an attempt.
       { dhash: null, source: { thread: "cairn", key: "h" }, sha256: "s5", at: at(5), kind: "none", verdict: "rejected", locked: false },
-      // Classified as a shower photo: an attempt, even unlocked.
+      // An unlocked classification alone never earns an activity entry.
       { ...chat, sha256: "s6", at: at(6), kind: "shower", verdict: "rejected", locked: false },
+      { ...chat, sha256: "s7", at: at(7), kind: "teeth", verdict: "unneeded", locked: false },
     );
     const texts = gateEvents(state, Date.parse("2026-10-08T19:00:00Z"), Date.parse("2026-10-08T21:00:00Z")).map((e) => e.text);
     expect(texts).toEqual([
       "photo rejected (no hygiene proof seen)",
       "photo rejected (no hygiene proof seen)",
-      "shower photo rejected (not due, or not clear enough)",
     ]);
     expect(renderBlock([], { hygiene: gateEvents({ ...state, images: state.images.slice(0, 3) }, 0, Date.now()) })).toBeNull();
   });

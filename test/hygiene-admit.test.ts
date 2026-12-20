@@ -12,7 +12,7 @@ import { handleRequest } from "../src/app";
 import { setGymFetcher } from "../src/gym-sync";
 import { zonedTime } from "../src/hygiene";
 import { admitImage, admitRequest, daemonHeldPath, imageDir, setImageStoreLimitsForTests, type AdmitBody } from "../src/hygiene-admit";
-import { AdmitAmbiguous, CHECKING_TEXT, flushWakes, gateRequest, reapply, resetGateCache, setGateDeps } from "../src/hygiene-gate";
+import { AdmitAmbiguous, CHECKING_TEXT, flushWakes, gateRequest, reapply, resetGateCache, setGateDeps, submitProof } from "../src/hygiene-gate";
 import { setRunTestHooks } from "../src/hygiene-run";
 import { holdDaemon } from "../src/hygiene-daemon-held";
 import { registerAskDenial } from "../src/hygiene-ask-index";
@@ -477,14 +477,50 @@ describe("opportunistic photo checks", () => {
     expect(reapply(request, disk()).input).toEqual(request.input);
   });
 
-  test("admit keeps the ribeye and the not-due credit line on retry", async () => {
+  test("a phone chat screenshot passes silently, with the verdict saved", async () => {
+    verdict = { kind: "none", confidence: 0.99, reason: "messaging screenshot" };
+    const answer = await admit(withImage("d1", "screen", "", { origin: { client: "phone", kind: "window" } }));
+    expect(answer).toMatchObject({ action: "forward", parts: [{ kind: "original", credit: { result: "rejected" } }] });
+    expect(answer).not.toHaveProperty("parts.0.credit.line");
+    expect(disk().images).toMatchObject([{ locked: false, kind: "none", source: { thread: T }, verdict: "rejected" }]);
+  });
+
+  test("a locked screenshot still explains the rejection", async () => {
+    put(baseState());
+    verdict = { kind: "none", confidence: 0.99, reason: "messaging screenshot" };
+    expect(await admit(withImage("d1", "screen"))).toMatchObject({
+      action: "respond", text: expect.stringContaining("photo not accepted: messaging screenshot"),
+      parts: [{ credit: { line: expect.stringContaining("photo not accepted") } }],
+    });
+  });
+
+  test("an explicit Cairn proof still explains the rejection while unlocked", async () => {
+    verdict = { kind: "none", confidence: 0.99, reason: "messaging screenshot" };
+    const result = await submitProof({ mediaType: "image/jpeg", bytes: bytesOf("screen") }, { kind: "shower", slot: () => true });
+    expect(result.message).toContain("photo not accepted: messaging screenshot");
+    expect(disk().images).toMatchObject([{ locked: false, source: { thread: "cairn" } }]);
+  });
+
+  test("an unlocked classifier outage keeps the photo unchecked and retryable", async () => {
+    verdict = new Error("classifier down");
+    const first = await admit(withImage("d1", "early"));
+    expect(first).toMatchObject({ action: "forward", parts: [{ kind: "unchecked", credit: { result: "retry" } }] });
+    expect(disk().images).toEqual([]);
+    verdict = teeth;
+    expect(await admit(withImage("d1", "early", "", { generation: 1 }))).toMatchObject({
+      parts: [{ kind: "withheld", credit: { result: "accepted", line: expect.stringContaining("✅") } }],
+    });
+  });
+
+  test("admit keeps the ribeye without a not-due card even on retry", async () => {
     const turn = withImage("d1", "steak", "Rib eye");
     for (const answer of [await admit(turn), await admit(turn)]) {
       expect(disk().images).toMatchObject([{ kind: "weight", verdict: "rejected", locked: false }]);
       expect(answer).toMatchObject({
         action: "forward",
-        parts: [{ sha256: shaOf("steak"), kind: "original", credit: { result: "rejected", line: expect.stringContaining("isn't due") } }],
+        parts: [{ sha256: shaOf("steak"), kind: "original", credit: { result: "rejected" } }],
       });
+      expect(answer).not.toHaveProperty("parts.0.credit.line");
       expect(JSON.stringify(answer)).not.toContain("image withheld");
     }
   });
@@ -492,7 +528,9 @@ describe("opportunistic photo checks", () => {
   for (const kind of ["shower", "teeth"]) {
     test(`a rejected ${kind} photo stays private while unlocked`, async () => {
       verdict = { kind, confidence: 0.1, reason: "unclear" };
-      expect(await admit(withImage("d1", kind, "photo"))).toMatchObject({
+      const answer = await admit(withImage("d1", kind, "photo"));
+      expect(answer).not.toHaveProperty("parts.0.credit.line");
+      expect(answer).toMatchObject({
         parts: [{ kind: "withheld", credit: { result: "rejected" } }],
       });
       expect(disk().images[0]).toMatchObject({ kind, locked: false });
@@ -502,7 +540,7 @@ describe("opportunistic photo checks", () => {
   test("an early shower credit is still withheld", async () => {
     verdict = { kind: "shower", confidence: 0.95, reason: "wet hair" };
     expect(await admit(withImage("d1", "shower"))).toMatchObject({
-      parts: [{ kind: "withheld", credit: { result: "accepted" } }],
+      parts: [{ kind: "withheld", credit: { result: "accepted", line: expect.stringContaining("✅") } }],
     });
     expect(disk().images[0].locked).toBe(false);
   });

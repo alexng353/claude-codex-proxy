@@ -2436,6 +2436,10 @@ describe("photo notices to Bubble (Alex, 2026-11-05)", () => {
     clock = at(DAY, "12:00");
     const later = request([env, user({ photo: "teeth-1" }), assistant("ok"), user({ photo: "screenshot" })]);
     expect((await decide(later)).action).toBe("forward");
+    verdicts.push({ kind: "shower", confidence: 0.1, reason: "unclear" });
+    const native = await gateRequest(request([env, user({ photo: "blur" })]), { deferOutageDelivery: true });
+    expect(native.action).toBe("forward");
+    expect(JSON.stringify(native)).not.toContain("not clear enough");
     clock += minutes(5);
     await flushWakes();
     expect(notices).toHaveLength(1);

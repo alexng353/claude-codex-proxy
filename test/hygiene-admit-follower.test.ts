@@ -108,6 +108,14 @@ describe("admit through the follower (§15.2)", () => {
     expect(seen[0].headers.get("x-hygiene-gate-machine")).toBe("arch");
     expect(JSON.parse(new TextDecoder().decode(seen[0].body))).toMatchObject({ thread: T, dispatch: "d1", human: { text: "hi" } });
   });
+  test("the follower forwards a silent photo verdict without adding a card", async () => {
+    const sha256 = "a".repeat(64);
+    const parts = [{ part: 0, sha256, kind: "original", credit: { result: "rejected" } }];
+    answer = () => Response.json({ ...decision, action: "forward", text: undefined, parts });
+    const reply = await json("/native/v1/admit", body("d1", { human: { text: "", images: [{ part: 0, sha256 }] } }));
+    expect((await reply.json()).parts).toEqual(parts);
+  });
+
   test("a forwarded answer gets this machine's plate; plate never hops", async () => {
     const file = join(process.env.PROXY_STATE_DIR!, "plate.json");
     writeFileSync(file, JSON.stringify({ threads: [T], plateUrl: "http://127.0.0.1:9" }));
