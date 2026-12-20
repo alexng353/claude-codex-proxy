@@ -725,13 +725,50 @@ function viewBlocks(item: ResponseInputItem): ClaudeInputBlock[] {
   });
 }
 
-async function imageBlock(url: string): Promise<ClaudeInputBlock> {
-  const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s.exec(url);
-  if (match)
+const MAX_IMAGE_BYTES = 5_000_000;
+const MAX_IMAGE_EDGE = 8000;
+
+// Codex resizes by pixel count, but a detailed PNG can still exceed the byte limit.
+// Only change the Claude block, never the request used for history or deduplication.
+async function claudeImage(
+  bytes: Buffer,
+  media_type: string,
+  original?: string,
+): Promise<ClaudeInputBlock> {
+  const metadata = await new Bun.Image(bytes).metadata().catch((error) => {
+    // Preserve the existing passthrough for unrecognized formats, but never
+    // mistake a decoder's pixel-limit refusal for a small image.
+    if (error.code === "ERR_IMAGE_UNKNOWN_FORMAT") return null;
+    throw error;
+  });
+  if (
+    bytes.length <= MAX_IMAGE_BYTES &&
+    (!metadata || Math.max(metadata.width, metadata.height) <= MAX_IMAGE_EDGE)
+  ) {
     return {
       type: "image",
-      source: { type: "base64", media_type: match[1], data: match[2] },
+      source: { type: "base64", media_type, data: original ?? bytes.toString("base64") },
     };
+  }
+
+  // WebP keeps transparency. Retry from the original for noisy images.
+  for (const edge of [4096, 2048, 1024]) {
+    const output = await new Bun.Image(bytes, { maxPixels: 100_000_000 })
+      .resize(edge, edge, { fit: "inside", withoutEnlargement: true })
+      .webp({ quality: 90 })
+      .buffer();
+    if (output.length <= MAX_IMAGE_BYTES)
+      return {
+        type: "image",
+        source: { type: "base64", media_type: "image/webp", data: output.toString("base64") },
+      };
+  }
+  throw new Error("Unable to fit image within Claude's image limit");
+}
+
+async function imageBlock(url: string): Promise<ClaudeInputBlock> {
+  const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s.exec(url);
+  if (match) return claudeImage(Buffer.from(match[2], "base64"), match[1], match[2]);
   const response = await fetch(url);
   if (!response.ok)
     throw new Error(`Unable to fetch image: HTTP ${response.status}`);
@@ -742,14 +779,7 @@ async function imageBlock(url: string): Promise<ClaudeInputBlock> {
     !["image/png", "image/jpeg", "image/webp", "image/gif"].includes(media_type)
   )
     throw new Error("Unsupported image content type");
-  return {
-    type: "image",
-    source: {
-      type: "base64",
-      media_type,
-      data: Buffer.from(await response.arrayBuffer()).toString("base64"),
-    },
-  };
+  return claudeImage(Buffer.from(await response.arrayBuffer()), media_type);
 }
 
 export async function prepareClaudePrompt(

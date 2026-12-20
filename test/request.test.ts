@@ -101,6 +101,40 @@ describe("Responses request adapter", () => {
     ]);
   });
 
+  test("bounds Claude image bytes and dimensions while preserving small images", async () => {
+    const small = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVQI12P8z8DAwMDAxMDAwMDAAAANHQEDK+mmyAAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    const large = await new Bun.Image(small).resize(1800, 1200).png({ compressionLevel: 0 }).buffer();
+    const wide = await new Bun.Image(small).resize(9000, 900).png().buffer();
+    expect(large.length).toBeGreaterThan(5_000_000);
+    expect(wide.length).toBeLessThan(5_000_000);
+    const prepared = await prepareClaudePrompt({
+      model: "sonnet",
+      input: [{
+        role: "user",
+        content: [small, large, wide].map((image) => ({
+          type: "input_image",
+          image_url: "data:image/png;base64," + image.toString("base64"),
+        })),
+      }],
+    });
+    const images = prepared.content.filter((block) => block.type === "image");
+    expect(images).toHaveLength(3);
+    expect(images[0].source.data).toBe(small.toString("base64"));
+    for (const [index, ratio] of [1.5, 10].entries()) {
+      const { data, media_type } = images[index + 1].source;
+      const bytes = Buffer.from(data, "base64");
+      expect(bytes.length).toBeLessThanOrEqual(5_000_000);
+      const { width, height, format } = await new Bun.Image(bytes).metadata();
+      expect(media_type).toBe("image/" + format);
+      expect(Math.max(width, height)).toBeLessThanOrEqual(8000);
+      expect(width / height).toBeCloseTo(ratio, 1);
+    }
+    await prepared.cleanup();
+  });
+
   test("passes computer screenshots as image blocks without native Read", async () => {
     const prepared = await prepareClaudePrompt({
       model: "sonnet",

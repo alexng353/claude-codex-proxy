@@ -7,7 +7,7 @@ not work around a failed prerequisite.
 ## 1. Check prerequisites
 
 ```bash
-bun --version            # needs 1.2 or newer
+bun --version            # needs 1.4 or newer
 claude --version
 claude auth status       # must show a logged-in subscription account
 codex --version || true  # Codex CLI or Codex Desktop must be installed
