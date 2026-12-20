@@ -713,9 +713,9 @@ describe("post_is_never_alex_in_the_gate", () => {
 
   test("the fixture is the one Today checks", () => {
     expect(createHash("sha256").update(raw).digest("hex")).toBe(
-      "d23492d1154f2ce43abdcfa472b18cc021f85c443bb1387d1be86353fa772f08",
+      "79296374e4576abb883b213574e3c1bd1910245cf7d23511d9ffe32831a1bf0b",
     );
-    expect(gate.cases.length).toBe(34);
+    expect(gate.cases.length).toBe(35);
   });
 
   for (const { name, relay } of gate.cases) {
