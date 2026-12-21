@@ -140,7 +140,7 @@ describe("pantoprazoleStartsAt set", () => {
     expect(next.action).toBe("forward");
     const sent = JSON.stringify(next.action === "forward" ? next.request.input : []);
     expect(sent).toContain(
-      "Alex used DELAY to postpone his morning photos (pantoprazole and teeth, plus the weigh-in, creatine and outdoor walk when due) until 09:45.",
+      "Alex used DELAY to postpone his morning photos (pantoprazole and teeth) until 09:45.",
     );
   });
 

@@ -51,7 +51,7 @@ export type Route = keyof typeof ROUTES;
 
 const TARGET_PROPS = {
   target: { type: "string", description: `"YYYY-MM-DD/<item>" for a given gate-local day. Give target or item, not both.` },
-  item: { type: "string", enum: [...RECURRING_ITEMS], description: "An item for today (the gate's local day, in the phone's zone)." },
+  item: { type: "string", enum: [...RECURRING_ITEMS, PANTOPRAZOLE_ITEM], description: "An item for today (the gate's local day, in the phone's zone)." },
 } as const;
 
 export const HYGIENE_TOOLS = [
@@ -225,7 +225,8 @@ export function summarize(status: any) {
   const outstanding = list(status?.outstanding);
   const dueToday = list(status?.dueToday);
   const skips = list(status?.skips);
-  const proofs = list(status?.lastProofs);
+  // Older proxies supply recent history only.
+  const proofs = list(status?.creditsToday ?? status?.lastProofs);
   const cancellations = status?.cancellations && typeof status.cancellations === "object" ? status.cancellations : {};
   const suspensions = list(status?.suspensions);
   const onDay = (r: any, item: string) => typeof r?.slot === "string" && slotDay(r.slot) === day && slotItem(r.slot) === item;
@@ -237,7 +238,6 @@ export function summarize(status: any) {
     if (now) return { item, status: "outstanding", label: str(now.label) };
     const later = dueToday.find((r) => onDay(r, item));
     if (later) return { item, status: "due later", label: str(later.label) };
-    // lastProofs keeps the newest five accepted photos, so an older credit reads as "not due".
     const proof = [...proofs].reverse().find((p) => onDay(p, item));
     if (proof) return { item, status: "credited", at: str(proof.at) };
     return { item, status: "not due" };

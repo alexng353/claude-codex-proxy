@@ -10,8 +10,8 @@
 import { weightReviews } from "./weight-worker";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { addDays, localTime, pantoprazoleOn, parseMoveBody, type ProofKind } from "./hygiene";
-import { adultFilterBypass, screenTimeReport, bedtimeAction, chargeMoves, refreshFaults, gateDisabled, gateStatus, loadState, moveRequest, noteDeviceZone, proofDays, proofFile, screenTimeLockStatus, settingsLockAction, shieldBypass, submitProof, type ProofTarget } from "./hygiene-gate";
+import { addDays, localTime, type ProofKind } from "./hygiene";
+import { adultFilterBypass, screenTimeReport, bedtimeAction, chargeMoves, refreshFaults, gateDisabled, gateStatus, loadState, moveRequest, noteDeviceZone, proofDays, proofFile, proofTargetEnabled, screenTimeLockStatus, settingsLockAction, shieldBypass, submitProof, type ProofTarget } from "./hygiene-gate";
 import { parseScreenTime } from "./hygiene-screen-time";
 import { matchesHygieneGateKey, passThrough, remoteGate } from "./hygiene-remote";
 
@@ -260,9 +260,7 @@ export async function handleHygieneApi(request: Request, url: URL): Promise<Resp
     } catch {
       return json({ error: "body must be JSON" }, 400);
     }
-    const parsed = parseMoveBody(body, pantoprazoleOn(loadState()));
-    if ("error" in parsed) return json({ error: parsed.error }, 400);
-    const result = await moveRequest(parsed.cmd, `cairn:${who.name}`.slice(0, 80));
+    const result = await moveRequest({ body }, `cairn:${who.name}`.slice(0, 80));
     if (!result.ok) return json({ error: result.error }, 400);
     return json({ ok: true, message: result.message, moved: result.moved, ...(result.plan ? { plan: result.plan } : {}), gate: status(who) });
   }
@@ -277,6 +275,7 @@ export async function handleHygieneApi(request: Request, url: URL): Promise<Resp
     }
     const target = typeof body.kind === "string" ? TARGETS[body.kind] : undefined;
     if (!target) return json({ error: "kind must be shower, teeth_night, pantoprazole_morning, teeth_morning, weight_morning, creatine_morning, walk_morning or penance" }, 400);
+    if (!proofTargetEnabled(loadState(), target)) return json({ error: "proof kind is disabled" }, 400);
     const image = decodeImage(body);
     if (!image) return json({ error: "image must be base64 or a data: URL" }, 400);
     if (image.bytes.length > MAX_IMAGE_BYTES) return json({ error: "image is larger than 25 MB" }, 413);
@@ -288,6 +287,7 @@ export async function handleHygieneApi(request: Request, url: URL): Promise<Resp
         return json({ error: "sent_at must be an ISO time with Z or an offset, or epoch milliseconds as a number" }, 400);
     }
     const result = await submitProof(image, target, sentAt);
+    if (result.disabledTarget) return json({ error: result.message }, 400);
     return json({ ...result, gate: status(who) });
   }
 

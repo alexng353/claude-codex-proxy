@@ -57,8 +57,8 @@ import {
 import {
   itemKey,
   isRecurringItem,
+  recurringItems,
   pantoprazoleOn,
-  delayCoversPantoprazole,
   skipChoice,
   skipItem,
   skipRuledItems,
@@ -1455,6 +1455,10 @@ async function checkImage(
   const previous = state.images.find(
     (r) => r.sha256 === hash && r.source.thread === source.thread && r.source.key === source.key,
   );
+  if (previous?.verdict === "accepted" && only &&
+      (previous.kind !== only.kind || !previous.slot || !only.slot(previous.slot))) {
+    return { line: "❌ this photo was accepted for a different requirement." };
+  }
   if (previous) return { line: null, record: previous };
   const slotsFor = (kind: ProofKind) =>
     candidateSlots(state, kind, now).filter((name) => !only || (kind === only.kind && only.slot(name)));
@@ -1969,6 +1973,12 @@ function delayReply(state: GateState, now: number): string {
   state.delay.until = new Date(now + DELAY_MS).toISOString();
   state.delay.day = day;
   state.delay.history.push(day);
+  // With only teeth configured the original record already identifies the whole set.
+  if (pantoprazoleOn(state) || state.weighInStartsAt || state.creatineStartsAt || state.walkStartsAt) {
+    state.delay.labels = due.map(({ slot }) => slotLabel(slot).replace(/ \([^()]*\)$/, ""));
+  } else {
+    delete state.delay.labels;
+  }
   // The gate opens for the delay; when it relocks, that's a new lock with new words.
   retire(state.bypass);
   return `⏰ delay: gate open until ${clockLabel(now + DELAY_MS)}. Send the ${photos} before then.`;
@@ -2096,9 +2106,17 @@ function moveReply(state: GateState, now: number, cmd: MoveCommand, by: string):
  * under an open BYPASS: a photo that locks is Alex's to move. Checked on the state the move
  * changes, inside the gate's lock.
  */
-export async function moveRequest(cmd: MoveCommand, by: string, opts: { onlyWhenClear?: boolean } = {}): Promise<MoveOutcome> {
+export async function moveRequest(
+  request: MoveCommand | { body: Parameters<typeof parseMoveBody>[0] },
+  by: string,
+  opts: { onlyWhenClear?: boolean } = {},
+): Promise<MoveOutcome> {
   return serialized(async () => {
     const state = structuredClone(loadState());
+    // Expand group names against the same opt-ins that applyMove will see.
+    const parsed = "body" in request ? parseMoveBody(request.body, pantoprazoleOn(state)) : { cmd: request };
+    if ("error" in parsed) return { ok: false, error: parsed.error };
+    const { cmd } = parsed;
     const now = deps.now();
     const charged = chargeBrokenMoves(state, now).length > 0;
     const due = opts.onlyWhenClear ? outstanding(state, now) : [];
@@ -2439,7 +2457,7 @@ async function decideHuman(
         thread,
         key: newestKey,
         debtId: `delay:${state.delay.day}`,
-        text: delayNoteText(Date.parse(state.delay.until!), delayCoversPantoprazole(state, now)),
+        text: delayNoteText(Date.parse(state.delay.until!), state.delay.labels),
       });
       dirty = true;
     }
@@ -3122,6 +3140,7 @@ export function gateStatus() {
   const gateState = disabled ? "disabled" : due.length === 0 ? "clear" : bypass ? "bypassed" : "armed";
   const travelEnd = travelDayEnd(now);
   const pending = timedDueToday(state, now, gymResults);
+  const { day } = localTime(now);
   return {
     screen_time: screenTimeView(state, now),
     bedtime_free: bedtimeFreeStatus(state, now),
@@ -3161,6 +3180,12 @@ export function gateStatus() {
     openDebts: state.debts
       .filter((d) => d.status === "open" || d.status === "penance")
       .map(({ id, at, skipped, status, penance, source, kind }) => ({ id, at, skipped, status, penance, source: source ?? "bypass", ...(kind ? { kind } : {}) })),
+    // A full morning alone can take six photos. Today's credits outlive the recent history.
+    creditsToday: recurringItems(state).flatMap((item) => {
+      const slot = `${day}/${item}`;
+      const at = state.filled[slot];
+      return at ? [{ slot, at }] : [];
+    }),
     lastProofs: state.images
       .filter((r) => r.verdict === "accepted")
       .slice(-5)
@@ -3533,11 +3558,9 @@ export async function handleHygieneRoute(request: Request, url: URL): Promise<Re
     if (refused) return Response.json({ error: refused.error }, { status: refused.statusCode });
     const reason = text(body.reason, 300);
     if (!reason) return Response.json({ error: "a reason is required" }, { status: 400 });
-    const parsed = parseMoveBody(body, pantoprazoleOn(loadState()));
-    if ("error" in parsed) return Response.json({ error: parsed.error }, { status: 400 });
     // bubbleRefusal passed, so this is `chat:` and an engine Codex stamps (at most 80 characters).
     const by = body.by as string;
-    const result = await moveRequest(parsed.cmd, by, { onlyWhenClear: true });
+    const result = await moveRequest({ body }, by, { onlyWhenClear: true });
     console.error(`hygiene-gate: move ${JSON.stringify(body.item ?? "all").slice(0, 60)} to ${JSON.stringify(body.to).slice(0, 60)} by ${by}: ${result.ok ? "moved" : `refused (${result.error.slice(0, 120)})`}; ${reason.slice(0, 120)}`);
     if (!result.ok) return Response.json({ error: result.error }, { status: result.statusCode ?? 400 });
     return Response.json({ ok: true, message: result.message, moved: result.moved, ...(result.plan ? { plan: result.plan } : {}), gate: gateStatus() });
@@ -3682,7 +3705,14 @@ export async function handleHygieneRoute(request: Request, url: URL): Promise<Re
 
 // ---- Direct submissions (Cairn) ----
 
+export function proofTargetEnabled(state: GateState, target: ProofTarget): boolean {
+  if (target.kind === "pantoprazole") return pantoprazoleOn(state);
+  if (target.kind === "creatine") return !!state.creatineStartsAt;
+  return true;
+}
+
 export type SubmitResult = {
+  disabledTarget?: true;
   result: "pass" | "fail";
   /** One line for the UI, same wording the chat lock uses. */
   message: string;
@@ -3697,7 +3727,7 @@ export type SubmitResult = {
 
 /**
  * Runs the chat checks (reuse, EXIF age, classifier) on a photo sent outside
- * a chat. Resending the same bytes returns the first verdict.
+ * a chat. Resending the same bytes for the same target returns the first verdict.
  * `sentAt`: when Alex pressed send (Cairn's queue may deliver it later); see `sendTime`.
  */
 export async function submitProof(
@@ -3709,6 +3739,12 @@ export async function submitProof(
     const state = structuredClone(loadState());
     const now = deps.now();
     const hash = sha256(image.bytes);
+    if (!proofTargetEnabled(state, target)) {
+      return {
+        disabledTarget: true, result: "fail", message: "proof kind is disabled",
+        verdict: "not_due", slot: null, sha256: hash,
+      };
+    }
     const url = `data:${image.mediaType};base64,${image.bytes.toString("base64")}`;
     const outcome = await checkImageRecorded(state, url, { thread: "cairn", key: hash }, now, target, sendTime(sentAt, now));
     if (JSON.stringify(state) !== JSON.stringify(loadState())) saveState(state);

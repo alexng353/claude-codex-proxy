@@ -777,8 +777,18 @@ describe("morning pantoprazole", () => {
     clock = at(DAY, "07:45");
     await decide(request([env, user("DELAY")]));
     const note = JSON.stringify(await decide(request([env, user("agenda")])));
-    expect(note).toContain("Alex used DELAY");
+    expect(note).toContain("Alex used DELAY to postpone his morning photos (teeth) until 09:45.");
     expect(note).not.toContain("pantoprazole");
+  });
+
+  test("a later credit does not rewrite the items in the DELAY note", async () => {
+    await enable();
+    await decide(request([env, user("DELAY")]));
+    verdicts.push(bottle);
+    await send("bottle-during-delay");
+    expect(loadState().filled[`${DAY}/morning-pantoprazole`]).toBeDefined();
+    const note = JSON.stringify(await decide(request([env, user("agenda")])));
+    expect(note).toContain("Alex used DELAY to postpone his morning photos (pantoprazole and teeth)");
   });
 
   test("DELAY ledger keeps the bottle-only delay after the bottle is filled", async () => {

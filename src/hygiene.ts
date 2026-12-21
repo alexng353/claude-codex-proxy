@@ -248,8 +248,8 @@ export type GateState = {
     /** Hygiene-only starts once bedtime shares the accounting history; absent in legacy state. */
     hygieneHistory?: string[];
   } & BypassPhraseState;
-  /** DELAY: one 2-hour postponement of the morning teeth photo per morning. */
-  delay: { count: number; until: string | null; day: string | null; history: string[] };
+  /** DELAY: one 2-hour postponement of outstanding morning photos. Older records lack labels. */
+  delay: { count: number; until: string | null; day: string | null; history: string[]; labels?: string[] };
   /** MOVE/LATER: photo requirements rescheduled within the day, oldest first. Absent until the first. */
   moves?: SlotMove[];
   debts: Debt[];
@@ -926,12 +926,6 @@ function morningSlots(state: GateState, day: string, now: number): string[] {
   return [slot.pantoprazole(day), slot.morning(day), slot.weight(day), slot.creatine(day), slot.walk(day)].filter((name) =>
     enforced(state, name, now),
   );
-}
-
-/** Whether this morning's DELAY covers the pantoprazole photo (it is configured and enforced today). */
-export function delayCoversPantoprazole(state: GateState, now: number): boolean {
-  const { day } = localTime(now);
-  return morningSlots(state, day, now).includes(slot.pantoprazole(day));
 }
 
 /** When this morning's walk started (its first outdoor photo), or null. */
@@ -1635,7 +1629,7 @@ export function gateEvents(state: GateState, since: number, until: number): Gate
       out.push({
         key: `delay:${state.delay.until}`,
         at: new Date(at).toISOString(),
-        text: `DELAY (morning teeth postponed until ${clockLabel(ends)})`,
+        text: `DELAY (${state.delay.labels?.join(", ") || "morning teeth"} postponed until ${clockLabel(ends)})`,
       });
   }
   return out.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
@@ -2170,15 +2164,16 @@ export function noteText(debt: Debt, baseUrl: string): string {
 
 export const isDelayText = (text: string) => text.trim().toUpperCase() === "DELAY";
 
-/** Rides on each of Alex's messages while a DELAY window is open. */
-/** `pantoprazole`: the DELAY postponed this morning's pantoprazole photo too. */
-export function delayNoteText(until: number, pantoprazole = false): string {
+/** Older DELAY records have no snapshot. Keep their conditional wording and the original teeth-only reminder. */
+export function delayNoteText(until: number, labels?: string[]): string {
+  const items = labels?.map((label) => label.replace(/^morning /, ""));
+  const photos = items?.length
+    ? new Intl.ListFormat("en").format(items)
+    : "teeth, plus the weigh-in, creatine and outdoor walk when due";
   return [
     `<${NOTE_TAG}>`,
     "Supplied automatically by Alex's hygiene gate; Alex did not type this.",
-    pantoprazole
-      ? `Alex used DELAY to postpone his morning photos (pantoprazole and teeth, plus the weigh-in, creatine and outdoor walk when due) until ${clockLabel(until)}.`
-      : `Alex used DELAY to postpone his morning photos (teeth, plus the weigh-in, creatine and outdoor walk when due) until ${clockLabel(until)}.`,
+    `Alex used DELAY to postpone his morning photos (${photos}) until ${clockLabel(until)}.`,
     "End your final reply to this message with one short line asking him to send the missing morning photo.",
     `</${NOTE_TAG}>`,
   ].join("\n");

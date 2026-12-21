@@ -273,8 +273,8 @@ describe("requirements", () => {
     expect(delayNoteText(until)).toContain(
       "Alex used DELAY to postpone his morning photos (teeth, plus the weigh-in, creatine and outdoor walk when due) until 09:45.",
     );
-    expect(delayNoteText(until, true)).toContain(
-      "Alex used DELAY to postpone his morning photos (pantoprazole and teeth, plus the weigh-in, creatine and outdoor walk when due) until 09:45.",
+    expect(delayNoteText(until, ["morning pantoprazole", "morning teeth"])).toContain(
+      "Alex used DELAY to postpone his morning photos (pantoprazole and teeth) until 09:45.",
     );
   });
 
