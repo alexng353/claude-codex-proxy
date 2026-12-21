@@ -3,6 +3,7 @@
  * (scripts/gym.ts) and the MCP server (gym-mcp.ts). Talks to the local proxy,
  * which forwards to the gate's authority when it is a follower.
  */
+import { describeTagPatterns } from "./gym";
 import { knownZone, zonedTime } from "./hygiene";
 import { offsetAt } from "./zone";
 
@@ -70,7 +71,7 @@ export function describeReport(report: any): string {
   );
   lines.push(`Defaults: grace ${report.settings.graceMin} min, at least ${report.settings.minMinutes} min and ${report.settings.minSets} sets, within ${report.settings.gym.radiusM} m of ${report.settings.gym.name}`);
   if (report.settings.proof === "workout-tag")
-    lines.push(`Proof: a synced Uplifting workout tagged with a gym containing "${report.settings.tagPattern}" (no check-ins needed)`);
+    lines.push(`Proof: a synced Uplifting workout tagged with a gym containing ${describeTagPatterns(report.settings.tagPattern)} (no check-ins needed)`);
   for (const p of report.pauses ?? [])
     if (Date.parse(p.to) > Date.parse(report.now)) lines.push(`Paused ${p.from} to ${p.to}: ${p.reason} (${p.id})`);
   // Plans cancelled before their start no longer matter; a late cancel shows as missed.

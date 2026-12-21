@@ -341,6 +341,7 @@ describe("Uplifting feed", () => {
     test("the report lists both default gym tags", () => {
       const settings = { ...DEFAULT_GYM_SETTINGS, proof: "workout-tag" };
       expect(describeReport({ settings })).toContain('containing "gold" or "anytime"');
+      expect(describeReport({ settings: { ...settings, tagPattern: "Gold" } })).toContain('containing "Gold" or "anytime"');
     });
 
     test("a workout tagged at Gold's keeps the plan with no check-ins", () => {

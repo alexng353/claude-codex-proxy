@@ -20,6 +20,7 @@
  *                                           (workout-tag: a synced workout tagged at the gym counts; for
  *                                            Uplifting builds that send no check-ins)
  */
+import { describeTagPatterns } from "../src/gym";
 import { describeReport, gymCall, startArg } from "../src/gym-client";
 import { addDays } from "../src/hygiene";
 
@@ -111,7 +112,7 @@ async function main() {
       if (mode !== "checkins" && mode !== "workout-tag") fail("proof needs checkins or workout-tag");
       const r = await gymCall("/settings", { proof: mode, ...(named.tag ? { tag_pattern: named.tag } : {}) });
       if (r.status >= 400) fail(r.body?.error ?? `failed (${r.status})`);
-      return console.log(`proof is now ${r.body.settings.proof} (tag must contain "${r.body.settings.tagPattern}")`);
+      return console.log(`proof is now ${r.body.settings.proof} (tag must contain ${describeTagPatterns(r.body.settings.tagPattern)})`);
     }
     default:
       fail("usage: gym.ts status | add WHEN | move ID WHEN | cancel ID | grace MIN | sync | credit --start --end --reason --by");

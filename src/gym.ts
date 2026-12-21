@@ -341,8 +341,20 @@ export function checkSession(
   return { session, qualifies: true };
 }
 
-export const tagMatches = (s: GymSettings, tag: string | undefined) =>
-  !!tag && !!s.tagPattern && tag.toLowerCase().includes(s.tagPattern.toLowerCase());
+// Existing plans store the original default as "gold". Expand it on read
+// so they accept both gyms without changing custom tags or rewriting plans.
+function tagPatterns(pattern: string): string[] {
+  return pattern.toLowerCase() === "gold" ? [pattern, "anytime"] : [pattern];
+}
+
+export const describeTagPatterns = (pattern: string) =>
+  tagPatterns(pattern).map((p) => `"${p}"`).join(" or ");
+
+export function tagMatches(s: GymSettings, tag: string | undefined): boolean {
+  if (!tag || !s.tagPattern) return false;
+  const name = tag.toLowerCase();
+  return tagPatterns(s.tagPattern).some((pattern) => name.includes(pattern.toLowerCase()));
+}
 
 function checkinFor(gym: GymState, clientId: string, kind: "start" | "finish"): GymCheckin | undefined {
   return gym.checkins.find((c) => c.clientId === clientId && c.kind === kind);
