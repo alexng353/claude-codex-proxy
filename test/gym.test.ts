@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { describeReport } from "../src/gym-client";
 import {
   DEFAULT_GYM_SETTINGS,
   addPause,
@@ -314,6 +315,33 @@ describe("Uplifting feed", () => {
       gym_location: tag,
     });
     const tagMode = () => planned(30, { proof: "workout-tag" }).gym;
+
+    test("Anytime Fitness Fraser keeps a plan with no check-ins", () => {
+      const gym = tagMode();
+      feed(gym, at(DAY, "19:10"), { workouts: [tagged("Anytime Fitness Fraser")] });
+      expect(evaluateGym(gym, at(DAY, "19:10"))[0]).toMatchObject({ status: "kept", sessionId: "w1" });
+    });
+
+    test("a saved gold stamp accepts Anytime even after the default changes", () => {
+      const gym = tagMode();
+      gym.plans[0].tagPattern = "gold";
+      gym.settings = { ...gym.settings, tagPattern: "home" };
+      feed(gym, at(DAY, "19:10"), { workouts: [tagged("Fraser ANYTIME Fitness")] });
+      expect(statusAt(gym, at(DAY, "19:10"))).toEqual(["kept"]);
+    });
+
+    test("unrelated gyms and custom tag mismatches still miss", () => {
+      for (const [tagPattern, tag] of [["gold", "Random Fitness Fraser"], ["home", "Anytime Fitness Fraser"]]) {
+        const { gym } = planned(30, { proof: "workout-tag", tagPattern });
+        feed(gym, at(DAY, "22:31"), { workouts: [tagged(tag)] });
+        expect(statusAt(gym, at(DAY, "22:31"))).toEqual(["missed"]);
+      }
+    });
+
+    test("the report lists both default gym tags", () => {
+      const settings = { ...DEFAULT_GYM_SETTINGS, proof: "workout-tag" };
+      expect(describeReport({ settings })).toContain('containing "gold" or "anytime"');
+    });
 
     test("a workout tagged at Gold's keeps the plan with no check-ins", () => {
       const gym = tagMode();
