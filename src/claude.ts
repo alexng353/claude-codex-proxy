@@ -136,9 +136,11 @@ export function resolveModel(model: string): string {
 
 // Exact desktop models whose picker offers effort, so an unset effort means the picker default.
 const MEDIUM_DEFAULT_MODELS = new Set([
+  "claude-opus-5-6",
   "claude-opus-5-5",
   "claude-fable-5-1",
   "claude-fable-5-2",
+  "claude-sonnet-5-6",
   "claude-sonnet-5-5",
 ]);
 
