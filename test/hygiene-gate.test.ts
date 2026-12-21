@@ -5,10 +5,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { handleRequest } from "../src/app";
 import { closeIdleWorkers } from "../src/claude";
-import { isWithheld, zonedTime } from "../src/hygiene";
+import { summarize } from "../src/hygiene-mcp";
+import { gateEvents, isWithheld, zonedTime } from "../src/hygiene";
 import { setAuthenticator } from "../src/hygiene-api";
 import { wakeCommand } from "../src/hygiene-wake";
-import { flushWakes, gateRequest, gateStatus, resetGateCache, setGateDeps, submitProof, testOnlyRunInternals } from "../src/hygiene-gate";
+import { flushWakes, loadState, gateRequest, gateStatus, resetGateCache, setGateDeps, submitProof, testOnlyRunInternals } from "../src/hygiene-gate";
 import { retryUnchecked } from "../src/hygiene-remote";
 import type { Verdict } from "../src/hygiene-proof";
 import type { ResponseInputItem, ResponsesRequest } from "../src/types";
@@ -769,6 +770,26 @@ describe("morning pantoprazole", () => {
     );
   });
 
+  test("DELAY note excludes a bottle filled before the delay", async () => {
+    await enable();
+    verdicts.push(bottle);
+    await send("done");
+    clock = at(DAY, "07:45");
+    await decide(request([env, user("DELAY")]));
+    const note = JSON.stringify(await decide(request([env, user("agenda")])));
+    expect(note).toContain("Alex used DELAY");
+    expect(note).not.toContain("pantoprazole");
+  });
+
+  test("DELAY ledger keeps the bottle-only delay after the bottle is filled", async () => {
+    await enable(at(DAY, "05:00"), { filled: { [`${DAY}/morning-teeth`]: new Date(clock).toISOString() } });
+    clock = at(DAY, "07:45");
+    await decide(request([env, user("DELAY")]));
+    verdicts.push(bottle);
+    await send("later-bottle");
+    expect(gateEvents(loadState(), 0, clock).map((e) => e.text)).toContain("DELAY (morning pantoprazole postponed until 09:45)");
+  });
+
   test("DELAY postpones it with the morning photos, and expiry relocks it", async () => {
     await enable();
     const path = process.env.HYGIENE_GATE_STATE!;
@@ -1404,9 +1425,77 @@ describe("Cairn API", () => {
   const submit = (kind: string, name: string, token = "phone") =>
     api("/proofs", { method: "POST", token, body: JSON.stringify({ kind, image: Buffer.from(name).toString("base64") }) });
 
+  const switchDuring = async (enabled: boolean, start: () => Promise<Response>) => {
+    const change = testOnlyRunInternals.serialized(async () => {
+      for (let i = 0; i < 500 && testOnlyRunInternals.queued() < 2; i++) await Bun.sleep(1);
+      expect(testOnlyRunInternals.queued()).toBeGreaterThanOrEqual(2);
+      const state = structuredClone(loadState());
+      if (enabled) state.pantoprazoleStartsAt = state.startsAt;
+      else delete state.pantoprazoleStartsAt;
+      testOnlyRunInternals.saveState(state);
+    });
+    const response = start();
+    await change;
+    return response;
+  };
+
+  test("queued morning MOVE includes a slot enabled before the move runs", async () => {
+    clock = at(DAY, "04:45");
+    const response = await switchDuring(true, () =>
+      api("/move", { method: "POST", token: "phone", body: JSON.stringify({ item: "morning", to: "09:00" }) }));
+    expect(response.status).toBe(200);
+    expect(loadState().moves?.map((m) => m.slot)).toContain(`${DAY}/morning-pantoprazole`);
+  });
+
+  test("queued proof rechecks the switch before replaying accepted bytes", async () => {
+    verdicts.push({ kind: "teeth", confidence: 0.95, reason: "brushing" });
+    expect((await (await submit("teeth_morning", "same")).json()).result).toBe("pass");
+    await testOnlyRunInternals.serialized(async () => {
+      const state = structuredClone(loadState());
+      state.pantoprazoleStartsAt = state.startsAt;
+      testOnlyRunInternals.saveState(state);
+    });
+    expect((await switchDuring(false, () => submit("pantoprazole_morning", "same"))).status).toBe(400);
+  });
+
+  for (const kind of ["pantoprazole_morning", "creatine_morning"]) {
+    test(`disabled ${kind} refuses replay of accepted teeth bytes`, async () => {
+      verdicts.push({ kind: "teeth", confidence: 0.95, reason: "brushing" });
+      expect((await (await submit("teeth_morning", "same")).json()).result).toBe("pass");
+      expect((await submit(kind, "same")).status).toBe(400);
+      expect(classified).toBe(1);
+    });
+  }
+
+  test("enabled targets only replay an acceptance for the matching slot", async () => {
+    verdicts.push({ kind: "teeth", confidence: 0.95, reason: "brushing" });
+    const replay = async (kind: string) => (await (await submit(kind, "same")).json()).result;
+    expect(await replay("teeth_morning")).toBe("pass");
+    expect(await replay("teeth_morning")).toBe("pass");
+    expect(await replay("teeth_night")).toBe("fail");
+  });
+
+  test("MCP retains all morning credits after both walk photos", async () => {
+    const path = process.env.HYGIENE_GATE_STATE!;
+    const raw = JSON.parse(await readFile(path, "utf8"));
+    const iso = raw.startsAt;
+    await writeFile(path, JSON.stringify({ ...raw, pantoprazoleStartsAt: iso, weighInStartsAt: iso, creatineStartsAt: iso, walkStartsAt: iso }));
+    resetGateCache();
+    for (const kind of ["pantoprazole", "teeth", "weight", "creatine", "walk", "walk"] as const) {
+      const name = kind + clock;
+      hashes[name] = new Bun.CryptoHasher("sha256").update(name).digest("hex");
+      verdicts.push({ kind, confidence: 0.98, reason: kind });
+      expect((await (await submit(kind + "_morning", name)).json()).result).toBe("pass");
+      clock += 16 * 60_000;
+    }
+    const status = gateStatus();
+    expect(status.lastProofs).toHaveLength(5);
+    expect(summarize(status).items.filter((i) => i.status === "credited")).toHaveLength(5);
+  });
+
   test("pantoprazole_morning fills the pantoprazole slot once it is enabled", async () => {
     verdicts.push({ kind: "pantoprazole" as Verdict["kind"], confidence: 0.9, reason: "blue-capped pill bottle" });
-    expect((await submit("pantoprazole_morning", "off").then((r) => r.json()) as any).result).not.toBe("pass");
+    expect((await submit("pantoprazole_morning", "off")).status).toBe(400);
     const path = process.env.HYGIENE_GATE_STATE!;
     const raw = JSON.parse(await readFile(path, "utf8"));
     await writeFile(path, JSON.stringify({ ...raw, pantoprazoleStartsAt: new Date(at(DAY, "05:00")).toISOString() }));

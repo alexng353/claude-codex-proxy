@@ -95,6 +95,14 @@ describe("hygiene_status", () => {
   });
 });
 
+test("published skip and unskip schemas include the optional pantoprazole item", async () => {
+  const response = await handle({ jsonrpc: "2.0", id: 1, method: "tools/list" }) as any;
+  for (const name of ["hygiene_skip", "hygiene_unskip"]) {
+    const tool = response.result.tools.find((t: any) => t.name === name);
+    expect(tool.inputSchema.properties.item.enum).toContain("morning-pantoprazole");
+  }
+});
+
 // Review r1 (Dec 17): the pantoprazole row and target exist only once the gate reports the opt-in.
 describe("morning pantoprazole", () => {
   const ON = { ...MAKASSAR, pantoprazoleStartsAt: "2026-11-01T12:00:00.000Z" };
