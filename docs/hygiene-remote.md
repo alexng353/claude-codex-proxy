@@ -81,7 +81,7 @@ Forge now holds the only gate. Any other proxy follows it:
 
 Keep Forge as the sole proof authority. Arch could run the classifier, but it
 cannot safely award proof credit from a stale gate snapshot. Outstanding slots,
-accepted hashes, near-duplicate checks, bypasses and penances can change on Forge
+accepted hashes, near-duplicate checks, and bypasses can change on Forge
 while the link is down. Merging independent verdicts would need a reconciliation
 protocol to prevent conflicting decisions or duplicate credit. That is larger
 than this delivery fix. Arch therefore delivers immediately and queues the

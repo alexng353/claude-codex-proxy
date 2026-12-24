@@ -210,11 +210,6 @@ describe("notSkippedWhy", () => {
     await expectShieldWhy(await call(`debt/${DAY}-shield-1/resolve`, { verdict: "justified", reason: "airport", skip: ["shower", "night-teeth"] }));
   });
 
-  test("revise on a shield debt with a skip list names shield-debt and the exact skip target", async () => {
-    shieldDebt({ status: "penance", ruledAt: iso(now - 3_600_000), reason: "no excuse", penance: { description: "walk", setAt: iso(now - 3_600_000) } });
-    await expectShieldWhy(await call(`debt/${DAY}-shield-1/revise`, { verdict: "justified", reason: "airport", skip: ["shower", "night-teeth"] }));
-  });
-
   test("a bypass debt whose item was already done says already-done", async () => {
     const r = await call(`debt/${DAY}-29/resolve`, { verdict: "justified", reason: "late", skip: ["night-teeth"] });
     expect(r.status).toBe(200);
@@ -350,13 +345,11 @@ test("a skip list must name the debt's own items", async () => {
   expect(read().debts.find((d) => d.id === `${DAY}-30`)!.status).toBe("open");
 });
 
-test("an unjustified ruling skips nothing; revising it to justified does", async () => {
+test("an unjustified ruling skips nothing", async () => {
   expect((await call(`debt/${DAY}-30/resolve`, { verdict: "unjustified", reason: "x", penance: "photo of a walk" })).status).toBe(200);
   expect(read().gym!.plans[0].skipped).toBeUndefined();
-  expect((await call(`debt/${DAY}-30/revise`, { verdict: "justified", reason: "turns out he has a fever" })).status).toBe(200);
-  expect(read().gym!.plans[0].skipped).toMatchObject({ debtId: `${DAY}-30` });
   advance(at(16 * 60 + 1));
-  expect(due()).toEqual([]);
+  expect(due()).toContain(`gym/${DAY}-1`);
 });
 
 test("an agent skips a plan ahead of time: never due, logged with who and why, undoable", async () => {

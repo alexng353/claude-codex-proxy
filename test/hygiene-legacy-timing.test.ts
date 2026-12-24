@@ -44,7 +44,7 @@ const put = (state: unknown) => {
   resetGateCache();
 };
 const baseState = () => ({ version: 1, startsAt: iso(at("05:00")), images: [], filled: {}, bypass: { count: 0, until: null, history: [] }, debts: [] as unknown[], notes: [], extraGatedTriggers: [] });
-const penance = (id = "p") => ({ id, at: iso(clock - 60_000), skipped: [], items: [], status: "penance", ruledAt: iso(clock - 60_000), penance: { description: "x", setAt: iso(clock - 60_000) } });
+const markerDebt = (id = "p") => ({ id, at: iso(clock - 60_000), skipped: [], items: [], status: "justified", ruledAt: iso(clock - 60_000) });
 const SHA = "c".repeat(64);
 const openPermit = (ttlMs: number, shas: string[] = []): Permit => {
   const permit: Permit = { id: `p-${ttlMs}-${Math.random()}`, kind: "release", shas, boot: self.boot, grantedAtMono: monoMs() - (PERMIT_MS - ttlMs), grantedAtWall: Date.now(), by: { ...self } };
@@ -200,7 +200,7 @@ async function hold(ttlMs: number, withhold = false): Promise<{ done: Promise<vo
   const image = { sha256: SHA, kind: "teeth", verdict: "credited", at: iso(clock - 60_000), slot: `${DAY}/night-teeth` };
   const done = testOnlyRunInternals.serialized(async () => {
     const state = loadState() as GateState;
-    testOnlyRunInternals.saveState((withhold ? { ...state, images: [...state.images, image as never] } : { ...state, debts: [...state.debts, penance() as never] }) as GateState);
+    testOnlyRunInternals.saveState((withhold ? { ...state, images: [...state.images, image as never] } : { ...state, startsAt: iso(at("00:00")), debts: [...state.debts, markerDebt() as never] }) as GateState);
   });
   const end = Date.now() + 3_000;
   while (!(existsSync(permitsPath(statePath())) && permitFile().hold)) {
@@ -291,21 +291,22 @@ describe("T-2, T-3: with a release permit open, saves that make nothing worse ne
     });
 });
 
-test("T-4: a ruling that opens a penance (W1) is answered once its permit closes; with the commit lost, by grant + ttl + 0.5 s", async () => {
-  put({ ...baseState(), debts: [{ id: "a", at: iso(at("04:00")), skipped: ["morning teeth"], items: ["morning-teeth"], status: "open" }] });
+test("T-4: an unskip that arms the gate (W1) is answered once its permit closes; with the commit lost, by grant + ttl + 0.5 s", async () => {
+  clock = at("05:30");
+  put({ ...baseState(), skips: [{ day: DAY, item: "morning-teeth", by: "test", reason: "ill", at: iso(clock) }] });
   openPermit(1_000);
   const started = Date.now();
-  const response = await route("debt/a/resolve", { verdict: "unjustified", reason: "skipped it", penance: "brush twice" });
+  const response = await route("unskip", { target: `${DAY}/morning-teeth`, by: "test" });
   const took = Date.now() - started;
   expect(response.status).toBe(200);
   expect(took).toBeGreaterThanOrEqual(900);
   expect(took).toBeLessThanOrEqual(1_500);
-  expect(disk().debts[0].status).toBe("penance");
+  expect(disk().skips).toHaveLength(0);
 });
 
 test("T-5: a Codex decision and a BYPASS queued behind a hold are each answered within the remaining hold + 0.5 s, unchanged", async () => {
-  // The baseline is the same decision on the state the hold commits (the penance is on).
-  put({ ...baseState(), debts: [penance()] });
+  // The baseline is the same decision on the state the hold commits (last night’s photos are overdue).
+  put({ ...baseState(), startsAt: iso(at("00:00")), debts: [markerDebt()] });
   const baseline = JSON.stringify(await say(B, "hi"));
   put(baseState());
   const h = await hold(1_000);
@@ -327,7 +328,7 @@ test("T-6: a chain: permit requests every 100 ms, an arming save, 5 queued decis
   const poller = startPoller();
   const t0 = Date.now();
   const decisions = Array.from({ length: 5 }, (_, i) => say(i % 2 ? A : B, `hello ${i}`).then(() => Date.now() - t0));
-  const second = testOnlyRunInternals.serialized(async () => testOnlyRunInternals.saveState({ ...(loadState() as GateState), debts: [...loadState().debts, penance("p2") as never] } as GateState)).then(() => Date.now() - t0);
+  const second = testOnlyRunInternals.serialized(async () => testOnlyRunInternals.saveState({ ...(loadState() as GateState), startsAt: iso(at("00:00")), debts: [...loadState().debts, markerDebt("p2") as never] } as GateState)).then(() => Date.now() - t0);
   // The hold, 5 decisions and the second save are queued; the barrier goes after them.
   const barrier = await chainBarrier(7);
   await barrier.reached();
@@ -413,7 +414,7 @@ test("T-7: T-6 with the Codex decisions sent by a follower through /hygiene/nati
     const follow = (thread: string, text: string) =>
       remoteGateRequest(auth.base, { model: "opus", prompt_cache_key: thread, client_metadata: meta, input: [env, user(text)] } as ResponsesRequest, true);
     const decisions = Array.from({ length: 5 }, (_, i) => follow(i % 2 ? A : B, `hello ${i}`).then((d) => [d, Date.now() - t0] as const));
-    const second = testOnlyRunInternals.serialized(async () => testOnlyRunInternals.saveState({ ...(loadState() as GateState), debts: [...loadState().debts, penance("p2") as never] } as GateState)).then(() => Date.now() - t0);
+    const second = testOnlyRunInternals.serialized(async () => testOnlyRunInternals.saveState({ ...(loadState() as GateState), startsAt: iso(at("00:00")), debts: [...loadState().debts, markerDebt("p2") as never] } as GateState)).then(() => Date.now() - t0);
     // The follower's decisions reach this authority over HTTP; the barrier goes after all of them.
     const barrier = await chainBarrier(7);
     await barrier.reached();

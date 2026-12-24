@@ -15,7 +15,7 @@ export function isAskSideRequest(request: ResponsesRequest): boolean {
 
 export const ASK_OWNER = "0b7c3073-04a4-404f-87d1-50e7f6359ba1";
 export const ASK_HEADER = "x-hygiene-ask-reservation";
-export const APPROVED_ASK_PROMPT_SHA256 = "f4e38aa1aea63f4c56729c2b12fb6e2f15a7b6494cf307edd025e683a8af50b2";
+export const APPROVED_ASK_PROMPT_SHA256 = "3022a3d39f273e12853375486664f722ca940562fae465ca7124f5276e430370";
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const iso = (at: number) => new Date(at).toISOString();
 const ID = /^[a-zA-Z0-9_-]{1,96}$/;
@@ -86,16 +86,10 @@ function occurrence(state: GateState, slot: string): string {
     const plan = state.gym?.plans.find(p => `gym/${p.id}` === slot);
     return hash(JSON.stringify(plan && { id: plan.id, start: plan.start, createdAt: plan.createdAt, log: plan.log }));
   }
-  if (slot.startsWith("penance/")) return state.debts.find(d => `penance/${d.id}` === slot)?.ruledAt ?? "";
   const moves = (state.moves ?? []).filter(move => move.slot === slot);
   return moves.length ? `${slot}/${hash(JSON.stringify(moves))}` : slot;
 }
 export function askEligibility(state: GateState, slot: string, now: number): string | null {
-  if (slot.startsWith("penance/")) {
-    const debt = state.debts.find(d => `penance/${d.id}` === slot);
-    const ruled = Date.parse(debt?.ruledAt ?? "");
-    if (!debt || debt.status !== "penance" || debt.penance?.paidAt || !Number.isFinite(ruled) || now - ruled > 12 * 3_600_000) return "A penance ask requires an unpaid penance within 12 hours of its ruling; no ask allowance used.";
-  }
   return outstanding(state, now).some(s => s.slot === slot) ? null : "That exact occurrence is not outstanding; no ask allowance used.";
 }
 function newDelivery(ask: Pick<ItemAsk, "id" | "generation">, now: number): AskDelivery {

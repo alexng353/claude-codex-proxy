@@ -24,8 +24,7 @@ import type { ItemAsk } from "./hygiene-ask";
  *   it is supplied. That overdue lock is separate from the next morning's
  *   teeth requirement: one photo fills one requirement.
  * - "BYPASS" plus the lock's three words (bypass-phrase.ts) opens the gate for
- *   an hour and opens a debt, which the model rules on and may turn into a
- *   penance photo requirement.
+ *   an hour and opens a debt for a ruling.
  * - "LATER 18:30" or "MOVE teeth 21:00" reschedules a photo requirement to
  *   later the same day: no bypass, no debt, at most twice per item per day.
  *   A move not kept by its deadline (midnight; 04:00 for last night's overdue
@@ -75,7 +74,7 @@ export const MIN_CONFIDENCE = 0.6;
 /** The outdoor walk's second photo counts this long after the first. */
 export const WALK_MS = 15 * 60 * 1000;
 
-export type ProofKind = "pantoprazole" | "teeth" | "shower" | "weight" | "creatine" | "walk" | "penance";
+export type ProofKind = "pantoprazole" | "teeth" | "shower" | "weight" | "creatine" | "walk";
 export type ClassifiedKind = ProofKind | "none";
 
 export type ImageVerdict =
@@ -108,7 +107,7 @@ export type ImageRecord = {
   annulled?: { by: string; reason: string; at: string };
   /** The message the image arrived in; a replay of that message reuses this record. */
   source: { thread: string; key: string };
-  kind: ClassifiedKind | null;
+  kind: ClassifiedKind | "penance" | null; // Historical records retain their original kind.
   verdict: ImageVerdict;
   slot?: string;
   reason?: string;
@@ -118,9 +117,7 @@ export type ImageRecord = {
    */
   manual?: { verifier: string };
   /**
-   * Paid an open penance from its stored verdict after the gate refused it by mistake
-   * (POST /hygiene/images/:sha/credit-penance). Unlike `manual`, the photo stays withheld
-   * from chats: its bytes may still be in a thread's history.
+   * Historical credits stay withheld from chats, unlike manually seeded photos.
    */
   credited?: { by: string; reason: string; at: string };
   /** The classifier's probability for `kind`, when one ran. */
@@ -168,7 +165,7 @@ export type Debt = {
   chargedAt?: string;
   /** Move debts: the moved time the skip ran from (to `at`, the midnight that ended it). */
   moveTo?: string;
-  status: "open" | "justified" | "penance" | "paid";
+  status: "open" | "justified" | "unjustified" | "penance" | "paid";
   /** What a justified ruling skipped (gym/<plan> or <day>/<item>), so it can't re-arm. */
   skippedItems?: string[];
   /** Penances (penance/<debt id>) a justified ruling with skip retired, so they can't re-arm. */
@@ -176,13 +173,14 @@ export type Debt = {
   reason?: string;
   ruledAt?: string;
   penance?: { description: string; setAt: string; paidAt?: string };
-  /** Earlier verdicts a revision replaced, oldest first (POST /hygiene/debt/:id/revise). */
+  /** Earlier verdicts retained for audit. */
   history?: Array<{
     status: Debt["status"];
     reasonClass?: Debt["reasonClass"];
     reason?: string;
     ruledAt?: string;
     penance?: { description: string; setAt: string; paidAt?: string };
+    note?: string;
     revisedAt: string;
   }>;
 };
@@ -566,8 +564,6 @@ export type Requirement = {
   /** A photo kind, or "gym": filled by an Uplifting session, never a photo. */
   kind: ProofKind | "gym";
   label: string;
-  /** Penance only: what the photo must show. */
-  description?: string;
   /** Gym only: what clears it (gym.ts makeUpText). */
   unlock?: string;
 };
@@ -582,7 +578,6 @@ const slot = {
   walkStart: (day: string) => `${day}/morning-walk-start`,
   night: (day: string) => `${day}/night-teeth`,
   shower: (day: string) => `${day}/shower`,
-  penance: (id: string) => `penance/${id}`,
 };
 
 /** The instant a slot starts to lock the gate. */
@@ -615,7 +610,7 @@ export function recurringItems(state: Pick<GateState, "pantoprazoleStartsAt">): 
 export const isRecurringItem = (state: Pick<GateState, "pantoprazoleStartsAt">, item: string) =>
   recurringItems(state).includes(item);
 export function itemKey(slot: string): string {
-  if (slot.startsWith("gym/") || slot.startsWith("penance/")) return slot;
+  if (slot.startsWith("gym/")) return slot;
   return slot.split("/")[1]?.replace(/-walk-start$/, "-walk") ?? slot;
 }
 function itemStopped(state: GateState, item: string, now: number): boolean {
@@ -648,7 +643,7 @@ const SKIP_DAY = /^(\d{4}-\d{2}-\d{2})\/([a-z-]+)$/;
 const SKIP_AHEAD_DAYS = 31;
 
 function slotSkipped(state: GateState, name: string): boolean {
-  if (!state.skips?.length || name.startsWith("gym/") || name.startsWith("penance/")) return false;
+  if (!state.skips?.length || name.startsWith("gym/")) return false;
   const day = name.split("/")[0];
   const item = itemKey(name);
   return state.skips.some((s) => s.day === day && s.item === item);
@@ -656,8 +651,7 @@ function slotSkipped(state: GateState, name: string): boolean {
 
 /**
  * Skips one requirement: a gym plan (never a miss) or one day's photo (never due).
- * `by` and `reason` are required and kept. Idempotent. Penances never skip: an
- * unjustified ruling is revised (POST /hygiene/debt/:id/revise), not skipped.
+ * `by` and `reason` are required and kept. Idempotent.
  */
 export function skipItem(
   state: GateState,
@@ -673,7 +667,6 @@ export function skipItem(
     const r = skipPlan(state.gym, target.slice(4), { by, reason, debtId: input.debtId }, now);
     return r.ok ? { ok: true, target, message: r.message } : r;
   }
-  if (target.startsWith("penance/")) return { ok: false, error: "a penance can't be skipped; revise the ruling instead" };
   const m = SKIP_DAY.exec(target);
   const item = m ? itemKey(target) : "";
   if (!m || !isRecurringItem(state, item) || addDays(m[1], 0) !== m[1])
@@ -732,54 +725,9 @@ export function skipChoice(debt: Debt, skip: unknown, faultItem?: string): strin
       : items.filter((i) => i.startsWith("gym/"));
   if (skip === false) return [];
   if (skip === true) return items.filter((i) => !i.startsWith("penance/"));
-  // A listed penance is retired, not skipped (penanceChoice, retirePenances).
   if (Array.isArray(skip) && skip.every((i) => typeof i === "string" && items.includes(i)))
     return (skip as string[]).filter((i) => !i.startsWith("penance/"));
   return { error: `skip must be true, false, or a list of this debt's items (${items.join(", ") || "none"})` };
-}
-
-/**
- * The penances (penance/<debt id>) a justified ruling's skip covers: with `"skip":true` every
- * penance the BYPASS captured as locking, or the ones a skip list names. Like ruledSlot, never
- * a shield debt's inferred items or a move debt's. Nov 28: bypasses #53 and #54 over the walk
- * penance of debt bedtime-1795801383756-52 were ruled justified with skip, the penance stayed
- * unpaid, and the gate re-armed on it when each bypass ended.
- */
-export function penanceChoice(debt: Debt, skip: unknown): string[] {
-  if (debt.source === "move" || debt.itemsComplete === false) return [];
-  const items = (debt.items ?? []).filter((i) => i.startsWith("penance/"));
-  if (skip === true) return items;
-  if (Array.isArray(skip)) return items.filter((i) => skip.includes(i));
-  return [];
-}
-
-/**
- * Retires unpaid penances a justified ruling covered, as POST /hygiene/debt/:id/revise would:
- * the penance debt becomes justified and keeps its old verdict in `history`. No 12 h window:
- * this is a new ruling on the bypass, not a revision of the old one. Returns what it retired.
- */
-export function retirePenances(state: GateState, items: string[], by: string, reason: string, now: number): string[] {
-  const retired: string[] = [];
-  for (const item of items) {
-    const debt = state.debts.find((d) => `penance/${d.id}` === item);
-    if (!debt || debt.status !== "penance" || !debt.penance || debt.penance.paidAt) continue;
-    const revisedAt = new Date(now).toISOString();
-    (debt.history ??= []).push({
-      status: debt.status,
-      reasonClass: debt.reasonClass,
-      reason: debt.reason,
-      ruledAt: debt.ruledAt,
-      penance: debt.penance,
-      revisedAt,
-    });
-    debt.status = "justified";
-    debt.reasonClass = "other";
-    debt.reason = `retired by ${by}${reason ? `: ${reason}` : ""}`.slice(0, 300);
-    debt.ruledAt = revisedAt;
-    delete debt.penance;
-    retired.push(item);
-  }
-  return retired;
 }
 
 /**
@@ -979,13 +927,6 @@ export function outstanding(state: GateState, now: number, gymResults?: PlanResu
     add(slot.creatine(day), "creatine", "morning creatine photo (scoop or glass)");
     add(slot.walk(day), "walk", walkLabel(state, day));
   }
-  for (const debt of openPenance(state))
-    result.push({
-      slot: slot.penance(debt.id),
-      kind: "penance",
-      label: `penance photo: ${debt.penance!.description}`,
-      description: debt.penance!.description,
-    });
   result.push(...gymOutstanding(state.gym, now, gymResults));
   // A slot moved to later today locks from its new time instead.
   return result.filter((r) => slotOpen(state, r.slot, now) && !movedAway(state, r.slot, now));
@@ -1120,8 +1061,8 @@ export function timedDueToday(state: GateState, now: number, gymResults = evalua
  * per day, every move logged (from, to, by, at). A move is a promise: if the
  * day ends with the photo missing (04:00 for last night's overdue photos,
  * OVERDUE_MOVE_LIMIT_MINUTE), it is charged as an open debt
- * (chargeBrokenMoves), so moving to 23:59 is never a free skip. Penances and
- * gym misses never move; gym plans move through gym.ts reschedulePlan.
+ * (chargeBrokenMoves), so moving to 23:59 is never a free skip.
+ * Gym misses never move; gym plans move through gym.ts reschedulePlan.
  */
 export const MAX_MOVES_PER_DAY = 2;
 
@@ -1480,10 +1421,6 @@ export function supersedeMoveDebts(state: GateState, items: string[], at: number
   }
 }
 
-export function openPenance(state: GateState): Debt[] {
-  return state.debts.filter((d) => d.status === "penance" && d.penance && !d.penance.paidAt);
-}
-
 /**
  * Slots a photo of `kind` taken now could fill, best first: overdue
  * requirements, then this morning, then tonight's. This morning's slots take
@@ -1493,7 +1430,6 @@ export function candidateSlots(state: GateState, kind: ProofKind, now: number): 
   const { day, minutes } = localTime(now);
   const yesterday = addDays(day, -1);
   const open = (name: string) => slotOpen(state, name, now);
-  if (kind === "penance") return openPenance(state).map((d) => slot.penance(d.id)).filter(open);
   if (kind === "pantoprazole")
     return minutes >= MORNING_MINUTE && open(slot.pantoprazole(day)) && takesPhoto(state, slot.pantoprazole(day), now)
       ? [slot.pantoprazole(day)]
@@ -1528,17 +1464,14 @@ export function candidateSlots(state: GateState, kind: ProofKind, now: number): 
 
 /** Proof kinds worth asking the classifier about right now. */
 export function wantedKinds(state: GateState, now: number): ProofKind[] {
-  return (["pantoprazole", "teeth", "shower", "weight", "creatine", "walk", "penance"] as const).filter(
+  return (["pantoprazole", "teeth", "shower", "weight", "creatine", "walk"] as const).filter(
     (kind) => candidateSlots(state, kind, now).length > 0,
   );
 }
 
 export function slotLabel(name: string, state?: GateState): string {
+  if (name.startsWith("penance/")) return "penance"; // Historical photos have no calendar day.
   if (name.startsWith("gym/")) return `gym session (${name.slice(4)})`;
-  if (name.startsWith("penance/")) {
-    const debt = state?.debts.find((d) => `penance/${d.id}` === name);
-    return debt?.penance ? `penance (${debt.penance.description})` : "penance";
-  }
   const [day, kind] = name.split("/");
   const what =
     kind === "morning-teeth"
@@ -2052,7 +1985,6 @@ const EMOJI: Record<Requirement["kind"], string> = {
   weight: "🏋️",
   creatine: "💊",
   walk: "🚶",
-  penance: "⚖️",
   gym: "💪",
 };
 
@@ -2082,13 +2014,13 @@ const LATER_HINT = "Doing it later today? Reply LATER and a time before midnight
 
 /**
  * The lock's LATER line, or null when nothing in it can move. MOVE/LATER only
- * shifts photo requirements (a penance or a gym miss never moves). Last night's
+ * shifts photo requirements (a gym miss never moves). Last night's
  * overdue photos move only before 04:00, so when they are all that can move the
  * line offers the small hours, with an example at least LATER_LEAD_MINUTES
  * ahead of `now` (time to type it), and no line once no such time is left.
  */
 function laterHint(requirements: Requirement[], now?: number): string | null {
-  const photos = requirements.filter((r) => r.kind !== "gym" && r.kind !== "penance");
+  const photos = requirements.filter((r) => r.kind !== "gym");
   if (!photos.length) return null;
   if (!photos.every((r) => isOverdueItem(r.slot))) return LATER_HINT;
   if (now === undefined) return null;
@@ -2126,22 +2058,28 @@ export function isWithheld(record: ImageRecord): boolean {
   return kind !== null && kind !== "none" && kind !== "walk" && kind !== "creatine" && kind !== "pantoprazole";
 }
 
+export function skippedLabels(debt: Debt): string[] {
+  return debt.skipped.filter(label => !/^(at report: )?penance photo:/.test(label));
+}
+
 export function noteText(debt: Debt, baseUrl: string): string {
   const at = Date.parse(debt.at);
   const endpoint = `${baseUrl}/hygiene/debt/${debt.id}/resolve`;
   const phoneBypass = debt.bedtime || debt.kind === "adult-filter";
   const shield = !phoneBypass && debt.source !== "move" && debt.itemsComplete === false;
-  const penances = penanceChoice(debt, true);
+  // Pre-removal bypasses can still be waiting for a ruling.
+  const skipped = skippedLabels(debt);
+  const items = debt.items?.filter(item => !item.startsWith("penance/"));
   const what =
     debt.kind === "adult-filter"
       ? `At ${clockLabel(at)} on ${dayLabel(localTime(at).day)} Alex used a 15-minute phone filter bypass.`
       : debt.bedtime
       ? `At ${clockLabel(at)} on ${dayLabel(localTime(at).day)} Alex unlocked his phone at bedtime.`
       : debt.source === "move"
-      ? `Alex had moved a photo with MOVE/LATER and did not send it by ${clockLabel(at)} on ${dayLabel(localTime(at).day)}, which counts as a skip: ${debt.skipped.join(", ")}.`
+      ? `Alex had moved a photo with MOVE/LATER and did not send it by ${clockLabel(at)} on ${dayLabel(localTime(at).day)}, which counts as a skip: ${skipped.join(", ") || "a retired item"}.`
       : shield
       ? `At ${clockLabel(at)} on ${dayLabel(localTime(at).day)} Alex used an Emergency tap on his phone shield.`
-      : `At ${clockLabel(at)} on ${dayLabel(localTime(at).day)} Alex replied BYPASS to skip: ${debt.skipped.join(", ")}.`;
+      : `At ${clockLabel(at)} on ${dayLabel(localTime(at).day)} Alex replied BYPASS to skip: ${skipped.join(", ") || "a retired item"}.`;
   return [
     `<${NOTE_TAG}>`,
     "Supplied automatically by Alex's hygiene gate; Alex did not type this.",
@@ -2149,15 +2087,10 @@ export function noteText(debt: Debt, baseUrl: string): string {
     `Ask him briefly why the ${debt.source === "move" ? "skip" : "bypass"} was necessary and judge the answer honestly. Keep helping with his request meanwhile.`,
     "Once he answers, record your ruling with exactly one call:",
     `- justified: curl -s -X POST ${endpoint} -H 'content-type: application/json' -d '{"verdict":"justified","reason":"<one line>"}'`,
-    `- unjustified: curl -s -X POST ${endpoint} -H 'content-type: application/json' -d '{"verdict":"unjustified","reason":"<one line>","penance":"<a short, safe, doable photo task, e.g. photo of you on a walk outside>"}'`,
-    phoneBypass ? `Use reasonClass:"other" for this phone bypass. This debt covers no hygiene item, so do not supply item, fixRef or gate_fault. Report a phone shield fault separately.` : `Use reasonClass:"gate_fault" for a broken gate, or "other" otherwise. A justified gate_fault requires item (one of the bypassed item keys: ${(debt.items ?? []).join(", ") || "legacy debt: identify the faulty item"}) and fixRef: {"kind":"q","id":"<existing open queue item>"} or {"kind":"chat","id":"<chat UUID with an open task-ledger record>","eta":"<future ISO time with offset>","task":<ledger record number if the chat has multiple open tasks>}. Create or identify the repair first; do not merely repeat a gate-fault justification. A second fault for the same item within 24 h suspends it until the repair closes.`,
-    "An unjustified ruling locks the gate until Alex sends the penance photo.",
-    phoneBypass ? "A justified phone bypass ruling excuses no hygiene requirement." : shield ? `A ruling skips nothing for this Emergency-tap debt: its items were inferred when the tap was reported. If you judge an item still locking excused, GET ${baseUrl}/hygiene/status names its slot; for a non-penance slot only, POST ${baseUrl}/hygiene/skip {"target":"<that slot>","by":"<who>","reason":"<why>"} excuses it. A penance slot (penance/<debt id>) cannot be skipped: it clears when Alex sends its accepted penance photo, or with POST ${baseUrl}/hygiene/debt/<debt id>/revise {"verdict":"justified","reason":"<why>"} if it is still unpaid and in penance status, within 12 h of that penance's ruling.` : `A justified ruling also excuses the gym plans the bypass covered: they never lock again, so judge the session too. Excuse it for a sound reason not to train (sick, injured, an emergency); if the bypass was needed but the session should still be made up, add "skip":false. Bypassed photos stay due later today unless you add "skip":true (every bypassed item) or a list of item keys. A gate_fault ruling excuses only its faulty item by default.`,
-    ...(penances.length
-      ? [
-          `This bypass covered ${penances.join(", ")}: each is the unpaid penance of debt ${penances.map((p) => p.slice("penance/".length)).join(", ")}. A justified ruling with "skip":true (or a list naming it) retires that penance too; without skip it stays due and locks again when the bypass ends.`,
-        ]
-      : []),
+    `- unjustified: curl -s -X POST ${endpoint} -H 'content-type: application/json' -d '{"verdict":"unjustified","reason":"<one line>"}'`,
+    phoneBypass ? `Use reasonClass:"other" for this phone bypass. This debt covers no hygiene item, so do not supply item, fixRef or gate_fault. Report a phone shield fault separately.` : `Use reasonClass:"gate_fault" for a broken gate, or "other" otherwise. A justified gate_fault requires item (one of the bypassed item keys: ${(items ?? []).join(", ") || "legacy debt: identify the faulty item"}) and fixRef: {"kind":"q","id":"<existing open queue item>"} or {"kind":"chat","id":"<chat UUID with an open task-ledger record>","eta":"<future ISO time with offset>","task":<ledger record number if the chat has multiple open tasks>}. Create or identify the repair first; do not merely repeat a gate-fault justification. A second fault for the same item within 24 h suspends it until the repair closes.`,
+    "An unjustified ruling records the reason and skips nothing.",
+    phoneBypass ? "A justified phone bypass ruling excuses no hygiene requirement." : shield ? `A ruling skips nothing for this Emergency-tap debt: its items were inferred when the tap was reported. If you judge an item still locking excused, GET ${baseUrl}/hygiene/status names its slot; POST ${baseUrl}/hygiene/skip {"target":"<that slot>","by":"<who>","reason":"<why>"} excuses it.` : `A justified ruling also excuses the gym plans the bypass covered: they never lock again, so judge the session too. Excuse it for a sound reason not to train (sick, injured, an emergency); if the bypass was needed but the session should still be made up, add "skip":false. Bypassed photos stay due later today unless you add "skip":true (every bypassed item) or a list of item keys. A gate_fault ruling excuses only its faulty item by default.`,
     `</${NOTE_TAG}>`,
   ].join("\n");
 }

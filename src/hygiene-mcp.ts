@@ -131,7 +131,7 @@ export const HYGIENE_TOOLS = [
   {
     name: "hygiene_move",
     description:
-      "Bubble only, at Alex's request: move one of today's hygiene photo requirements (or today's gym plan) to later today, exactly like his Cairn Move button or a LATER reply. Same limits: each item moves at most twice a day, counting his own moves; the time must be later than now and than the item's current due time, before midnight (last night's shower and night teeth: before 04:00); penances and missed gym plans never move. Only while the gate is clear: a photo that locks now, or an open BYPASS, is Alex's. Never a bypass: a move not kept by its deadline is charged as a debt. Logged with your chat and reason.",
+      "Bubble only, at Alex's request: move one of today's hygiene photo requirements (or today's gym plan) to later today, exactly like his Cairn Move button or a LATER reply. Same limits: each item moves at most twice a day, counting his own moves; the time must be later than now and than the item's current due time, before midnight (last night's shower and night teeth: before 04:00); missed gym plans never move. Only while the gate is clear: a photo that locks now, or an open BYPASS, is Alex's. Never a bypass: a move not kept by its deadline is charged as a debt. Logged with your chat and reason.",
     inputSchema: {
       type: "object",
       properties: {

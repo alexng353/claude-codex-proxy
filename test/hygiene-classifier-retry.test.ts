@@ -376,9 +376,9 @@ test("the schema sent to the classifier names pantoprazole only when it is wante
   await claudeClassifier(image, { kinds: ["teeth", "shower", "creatine"] });
   await claudeClassifier(image, { kinds: ["pantoprazole" as any, "teeth"] });
   expect(schemas[0]).toBe(
-    '{"type":"object","properties":{"kind":{"type":"string","enum":["teeth","shower","weight","creatine","walk","penance","none"]},"confidence":{"type":"number"},"reason":{"type":"string"},"reading":{"type":"string"}},"required":["kind","confidence","reason","reading"],"additionalProperties":false}',
+    '{"type":"object","properties":{"kind":{"type":"string","enum":["teeth","shower","weight","creatine","walk","none"]},"confidence":{"type":"number"},"reason":{"type":"string"},"reading":{"type":"string"}},"required":["kind","confidence","reason","reading"],"additionalProperties":false}',
   );
-  expect(JSON.parse(schemas[1]).properties.kind.enum).toEqual(["pantoprazole", "teeth", "shower", "weight", "creatine", "walk", "penance", "none"]);
+  expect(JSON.parse(schemas[1]).properties.kind.enum).toEqual(["pantoprazole", "teeth", "shower", "weight", "creatine", "walk", "none"]);
 });
 
 test("when the only uncapped account hits 429, the same call fails over to a soft-capped account", async () => {

@@ -24,7 +24,7 @@ import {
 } from "../src/hygiene";
 import { isBypassAttempt } from "../src/bypass-phrase";
 import { parseAsk } from "../src/hygiene-ask";
-import { captureTime, classifierPrompt, dhashFromGray, penanceProofKinds, gpsFix, hammingDistance, parseCaptureTime, parseGpsFix, parseVerdict, parseWeightReading, stripGps, exiftoolBin } from "../src/hygiene-proof";
+import { captureTime, classifierPrompt, dhashFromGray, gpsFix, hammingDistance, parseCaptureTime, parseGpsFix, parseVerdict, parseWeightReading, stripGps, exiftoolBin } from "../src/hygiene-proof";
 import type { ResponseInputItem, ResponsesRequest } from "../src/types";
 
 /** Vancouver wall time on a given day, e.g. at("2026-10-08", "05:00"). */
@@ -124,21 +124,6 @@ describe("requirements", () => {
     expect(candidateSlots(s, "teeth", at(DAY, "18:00"))).toEqual([`${DAY}/night-teeth`]);
   });
 
-  test("penance locks until paid", () => {
-    const s = state();
-    s.filled["2026-10-07/shower"] = "x";
-    s.filled["2026-10-07/night-teeth"] = "x";
-    s.debts.push({
-      id: "d1",
-      at: new Date(at(DAY, "01:00")).toISOString(),
-      skipped: ["x"],
-      status: "penance",
-      penance: { description: "spoon balanced on your head", setAt: "x" },
-    });
-    expect(outstanding(s, at(DAY, "02:00")).map((r) => r.label)).toEqual(["penance photo: spoon balanced on your head"]);
-    expect(wantedKinds(s, at(DAY, "02:00"))).toContain("penance");
-  });
-
   test("locked text names what is needed", () => {
     const s = state();
     s.filled["2026-10-07/shower"] = "x";
@@ -232,7 +217,7 @@ describe("requirements", () => {
     expect(wantedKinds(s, at(DAY, "07:00"))).not.toContain("pantoprazole");
   });
 
-  test("pantoprazole: verdict parser, classifier prompt, MOVE words and penance words", () => {
+  test("pantoprazole: verdict parser, classifier prompt and MOVE words", () => {
     expect(parseVerdict({ kind: "pantoprazole", confidence: 0.8, reason: "blue cap", reading: "" }).kind).toBe("pantoprazole");
     const plain = classifierPrompt({ kinds: ["teeth", "shower"] });
     expect(plain).not.toContain('"pantoprazole"');
@@ -251,9 +236,6 @@ describe("requirements", () => {
       error: "item must be teeth, morning teeth, night teeth, shower, weight, creatine, walk, morning, gym or all",
     });
     expect("cmd" in parseMoveBody({ item: "pill", to: "18:00" }, true)).toBe(true);
-    expect(penanceProofKinds("photo of your pantoprazole bottle")).toEqual(["pantoprazole"]);
-    // Review r1 F5: a generic pill bottle never stands in for a whole penance.
-    expect(penanceProofKinds("a photo of the pill bottle beside a full glass of water")).toEqual([]);
   });
 
   test("review r1: off, the item list, skip and DELAY note are main's; on, pantoprazole leads", () => {
@@ -293,7 +275,7 @@ describe("requirements", () => {
     }
   });
 
-  test("classifier prompt: walk and creatine only when wanted; a matching penance wins", () => {
+  test("classifier prompt: walk and creatine only when wanted", () => {
     const plain = classifierPrompt({ kinds: ["teeth", "shower"] });
     expect(plain).not.toContain('"walk"');
     // Nov 19: a brush seen end-on, head in the mouth, read as "a white cylinder" and was refused.
@@ -301,21 +283,10 @@ describe("requirements", () => {
     expect(plain).toContain("bristles need not be visible");
     expect(plain).toContain("vape");
     expect(plain).toContain("or images with no person.");
-    const both = classifierPrompt({ kinds: ["walk", "creatine", "penance"], penance: "photo of you on a walk outside" });
+    const both = classifierPrompt({ kinds: ["walk", "creatine"] });
     expect(both).toContain('- "walk": a photo taken outdoors');
     expect(both).toContain('- "creatine": creatine being taken');
-    expect(both).toContain('answer "penance" even when it also matches another kind');
     expect(both).toContain("images with no person that match none of the kinds above.");
-    const penanceOnly = classifierPrompt({ kinds: ["penance"], penance: "a photo of the sunrise" });
-    expect(penanceOnly).toContain("images with no person that match none of the kinds above.");
-    expect(penanceOnly).not.toContain("or images with no person.");
-    // A time in the penance can't be seen in a photo; the classifier must not refuse it for that (Nov 4).
-    expect(penanceOnly).toContain("never refuse the penance for it");
-    expect(plain).not.toContain("never refuse the penance");
-    expect(penanceProofKinds("Photo of you brushing your teeth before bed")).toEqual(["teeth"]);
-    expect(penanceProofKinds("photo of you on a walk outside")).toEqual(["walk"]);
-    expect(penanceProofKinds("a photo of the sunrise")).toEqual([]);
-    expect(penanceProofKinds(undefined)).toEqual([]);
     expect(parseVerdict({ kind: "walk", confidence: 0.8, reason: "street", reading: "" }).kind).toBe("walk");
   });
 });

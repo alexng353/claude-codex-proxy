@@ -59,6 +59,7 @@ import {
   isRecurringItem,
   recurringItems,
   pantoprazoleOn,
+  skippedLabels,
   skipChoice,
   skipItem,
   skipRuledItems,
@@ -126,8 +127,6 @@ import {
   parseMoveText,
   parseMoveBody,
   resolveMoveTime,
-  penanceChoice,
-  retirePenances,
   supersedeMoveDebts,
   type MoveCommand,
   type SlotMove,
@@ -153,7 +152,6 @@ import {
   dhash,
   hammingDistance,
   parseWeightReading,
-  penanceProofKinds,
   sha256,
   type Classifier,
   type DecodedImage,
@@ -309,9 +307,46 @@ export function loadState(): GateState {
     return repairView(cache.state);
   }
   const state = mtimeMs < 0 ? emptyState(defaultStartsAt(deps.now())) : normalize(JSON.parse(readFileSync(path, "utf8")));
+  if (state.debts.some(unpaidLegacyDebt)) {
+    // Never persist a stale read over a handoff peer. A busy peer will release the
+    // lock before the next serialized load. Until then return an uncached clear view.
+    const lock = `${path}.lock`;
+    if (!tryLock(lock).held) {
+      clearLegacyDebts(state);
+      setZoneHistory(state.zones);
+      return repairView(state);
+    }
+    try {
+      const fresh = normalize(JSON.parse(readFileSync(path, "utf8")));
+      if (clearLegacyDebts(fresh)) writeStateFile(fresh);
+      setZoneHistory(fresh.zones);
+      return repairView(fresh);
+    } finally {
+      unlock(lock);
+    }
+  }
   cache = { path, mtimeMs, state };
   setZoneHistory(state.zones);
   return repairView(state);
+}
+
+function unpaidLegacyDebt(debt: Debt): boolean {
+  return debt.status === "penance" && !debt.penance?.paidAt;
+}
+
+function clearLegacyDebts(state: GateState): boolean {
+  const unpaid = state.debts.filter(unpaidLegacyDebt);
+  for (const debt of unpaid) {
+    const { status, reasonClass, reason, ruledAt, penance } = debt;
+    (debt.history ??= []).push({
+      status, reasonClass, reason, ruledAt, penance,
+      revisedAt: new Date(deps.now()).toISOString(),
+      note: "penance system removed Dec 24 (Alex)",
+    });
+    debt.status = "unjustified";
+    delete debt.penance;
+  }
+  return unpaid.length > 0;
 }
 
 function normalize(raw: Partial<GateState> | null): GateState {
@@ -337,7 +372,9 @@ function normalize(raw: Partial<GateState> | null): GateState {
 export function readStateUncached(): GateState {
   const path = statePath();
   if (!existsSync(path)) return emptyState(defaultStartsAt(deps.now()));
-  return repairView(normalize(JSON.parse(readFileSync(path, "utf8"))));
+  const state = normalize(JSON.parse(readFileSync(path, "utf8")));
+  clearLegacyDebts(state);
+  return repairView(state);
 }
 
 // Read closure on every decision; the retry timer persists it without delaying a newly repaired gate.
@@ -1484,8 +1521,7 @@ async function checkImage(
   if (contextual && !only && !exact && !near) {
     if (state.contextualImages?.some(r => r.sha256 === hash && r.source.thread === source.thread && r.source.key === source.key)) return { line: null };
     try {
-      const penance = state.debts.find(d => `penance/${d.id}` === slotsFor("penance")[0]);
-      contextualVerdict = await deps.classify(decoded, { kinds, penance: kinds.includes("penance") ? penance?.penance?.description : undefined });
+      contextualVerdict = await deps.classify(decoded, { kinds });
     } catch (error) {
       console.error("hygiene-gate: classifier failed:", (error as Error).message);
       return { line: "⚠️ couldn't check the photo (classifier error). Send it again.", retry: true };
@@ -1509,14 +1545,9 @@ async function checkImage(
     return { line: `❌ photo rejected: its camera timestamp is ${minutes} minutes old (limit 30).` };
   }
   // Classification and credit must refer to the same eligible (possibly explicitly targeted) debt.
-  const penanceSlot = slotsFor("penance")[0];
-  const penance = state.debts.find(d => `penance/${d.id}` === penanceSlot);
   let verdict;
   try {
-    verdict = contextualVerdict ?? await deps.classify(decoded, {
-      kinds,
-      penance: kinds.includes("penance") ? penance?.penance?.description : undefined,
-    });
+    verdict = contextualVerdict ?? await deps.classify(decoded, { kinds });
   } catch (error) {
     // Not recorded: the same photo can be retried once the checker works.
     console.error("hygiene-gate: classifier failed:", (error as Error).message);
@@ -1526,20 +1557,6 @@ async function checkImage(
   record.reason = verdict.reason;
   // Kept so a later credit can tell "the wrong kind" from "not clear enough".
   if (Number.isFinite(verdict.confidence)) record.confidence = verdict.confidence;
-  // A penance that asks for an everyday kind ("brushing your teeth before bed") takes that
-  // kind's verdict when the kind itself isn't due, instead of refusing the very photo it asked
-  // for as "not due" (Nov 4 01:23).
-  if (
-    kinds.includes("penance") &&
-    verdict.kind !== "penance" &&
-    verdict.kind !== "none" &&
-    !kinds.includes(verdict.kind as ProofKind) &&
-    penanceProofKinds(penance?.penance?.description).includes(verdict.kind as ProofKind)
-  ) {
-    verdict = { ...verdict, kind: "penance", reason: `${verdict.reason} (counts as the penance)` } as typeof verdict;
-    record.kind = verdict.kind;
-    record.reason = verdict.reason;
-  }
   if (verdict.kind === "none" || !kinds.includes(verdict.kind as ProofKind)) {
     await keepRefused(record, decoded, now);
     state.images.push(record);
@@ -1593,13 +1610,6 @@ async function checkImage(
     }
   }
   state.filled[target] = record.at;
-  if (target.startsWith("penance/")) {
-    const debt = state.debts.find((d) => `penance/${d.id}` === target);
-    if (debt?.penance) {
-      debt.penance.paidAt = record.at;
-      debt.status = "paid";
-    }
-  }
   let file: string | undefined;
   try {
     // The keepsake never holds a location: every photo is saved with its location tags removed, or not at all.
@@ -2044,7 +2054,7 @@ function applyMove(state: GateState, now: number, cmd: MoveCommand, by: string):
       return {
         ok: false,
         error: locking.length
-          ? "only photo requirements can move; a penance or a missed gym session can't"
+          ? "only photo requirements can move; a missed gym session can't"
           : "nothing locks now, so there is nothing to move. To move a photo before it is due, name it: MOVE teeth 08:00",
       };
   } else {
@@ -2068,14 +2078,14 @@ function applyMove(state: GateState, now: number, cmd: MoveCommand, by: string):
   // Last night's photos also hold back the phone's whole-phone lock. The sentence names the hold
   // as it now stands (the earliest, capped at 01:00), and only to a Cairn that keeps it. "too"
   // only when this move changed it; "once your other photos are in" only while another owed photo
-  // still locks the gate (not a penance or gym, and not under a bypass still open at the hold).
+  // still locks the gate (not gym, and not under a bypass still open at the hold).
   const hold = names.some(isOverdueItem) && phoneKeepsBedtimeHold(state, now) ? bedtimeHold(state, now) : undefined;
   let phone = "";
   if (hold) {
     const latest = hold.capped ? " (the latest it waits)" : "";
     const setByThisMove = holdBefore?.at !== hold.at;
     const bypassCoversHold = bypassActive(state, now) && Date.parse(state.bypass.until!) >= hold.at;
-    const otherPhotos = !bypassCoversHold && outstanding(state, now).some((r) => r.kind !== "penance" && r.kind !== "gym");
+    const otherPhotos = !bypassCoversHold && outstanding(state, now).some((r) => r.kind !== "gym");
     const until = setByThisMove
       ? `waits until ${clockLabel(hold.at)}${otherPhotos ? latest : ` too${latest}`}`
       : `still waits only until ${clockLabel(hold.at)}`;
@@ -3173,13 +3183,16 @@ export function gateStatus() {
     // each item moves at most MAX_MOVES_PER_DAY times a day.
     moves: allMoves(state).filter((m) => localTime(Date.parse(m.at)).day === localTime(now).day),
     maxMovesPerDay: MAX_MOVES_PER_DAY,
-    suspensions: (state.suspensions ?? []).filter(s => !s.resolvedAt),
+    suspensions: (state.suspensions ?? []).filter(s => !s.resolvedAt && !s.item.startsWith("penance/")),
     cancellations: state.cancellations ?? {},
     // Requirements excused from yesterday on: gym plans and photo days, with who, why and any debt.
     skips: skipsView(state, now),
     openDebts: state.debts
-      .filter((d) => d.status === "open" || d.status === "penance")
-      .map(({ id, at, skipped, status, penance, source, kind }) => ({ id, at, skipped, status, penance, source: source ?? "bypass", ...(kind ? { kind } : {}) })),
+      .filter((d) => d.status === "open")
+      .map(debt => {
+        const { id, at, status, source, kind } = debt;
+        return { id, at, skipped: skippedLabels(debt), status, source: source ?? "bypass", ...(kind ? { kind } : {}) };
+      }),
     // A full morning alone can take six photos. Today's credits outlive the recent history.
     creditsToday: recurringItems(state).flatMap((item) => {
       const slot = `${day}/${item}`;
@@ -3187,76 +3200,11 @@ export function gateStatus() {
       return at ? [{ slot, at }] : [];
     }),
     lastProofs: state.images
-      .filter((r) => r.verdict === "accepted")
+      .filter(r => r.verdict === "accepted" && r.kind !== "penance" && !r.slot?.startsWith("penance/"))
       .slice(-5)
       .map(({ at, kind, slot, reading }) => ({ at, kind, slot, ...(reading ? { reading } : {}) })),
     killSwitch: killSwitchPath(),
   };
-}
-
-/** A refused photo can be credited for the penance up to this long after it was sent. */
-const PENANCE_CREDIT_MAX_AGE_MS = 24 * 3_600_000;
-
-/**
- * Pays the open penance with a photo the gate already checked and refused, when that
- * refusal was the gate's own bug (Nov 4 01:23: a teeth photo for a teeth penance was
- * refused as "teeth isn't due"). Only the gate's stored verdict decides: the photo must
- * have been classified as the penance or as a kind the penance asks for, sent after the
- * penance was set, within 24 h, and never counted before. Rejected photos' bytes are not
- * kept, so this credits the record, not a re-run of the classifier. Logged on the record.
- */
-export async function creditPenancePhoto(
-  sha: string,
-  body: Record<string, unknown>,
-): Promise<{ status: number; body: Record<string, unknown> }> {
-  const by = typeof body.by === "string" ? body.by.trim().slice(0, 80) : "";
-  const reason = typeof body.reason === "string" ? body.reason.trim().slice(0, 300) : "";
-  if (!by || !reason) return { status: 400, body: { error: "by and reason are required" } };
-  return serialized(async () => {
-    const state = structuredClone(loadState());
-    const now = deps.now();
-    const debt = state.debts.find((d) => d.status === "penance" && d.penance && !d.penance.paidAt);
-    if (!debt?.penance) return { status: 409, body: { error: "no unpaid penance" } };
-    if (state.images.some((r) => r.sha256 === sha && r.verdict === "accepted"))
-      return { status: 409, body: { error: "that photo already counted for something" } };
-    const record = [...state.images].reverse().find((r) => r.sha256 === sha && r.verdict === "rejected");
-    if (!record) return { status: 404, body: { error: "no refused photo with that hash" } };
-    const sent = Date.parse(record.at);
-    if (!Number.isFinite(sent)) return { status: 409, body: { error: "that photo's record has no usable timestamp" } };
-    if (now - sent > PENANCE_CREDIT_MAX_AGE_MS)
-      return { status: 409, body: { error: "the photo is more than 24 hours old" } };
-    if (sent < Date.parse(debt.penance.setAt))
-      return { status: 409, body: { error: "the photo was sent before the penance was set" } };
-    const fits =
-      record.kind === "penance" || penanceProofKinds(debt.penance.description).includes(record.kind as ProofKind);
-    if (!fits)
-      return {
-        status: 409,
-        body: { error: `the photo was classified as ${record.kind ?? "nothing"}, which this penance does not ask for` },
-      };
-    // A photo refused as "not clear enough" was judged on its merits, not by the matcher bug.
-    // Records from before confidences were stored can't show that, so they can't be credited.
-    if (!((record.confidence ?? 0) >= MIN_CONFIDENCE))
-      return { status: 409, body: { error: "the gate refused that photo as not clear enough (or kept no confidence), not as the wrong kind" } };
-    const slot = `penance/${debt.id}`;
-    const atNow = new Date(now).toISOString();
-    record.verdict = "accepted";
-    record.slot = slot;
-    // Not `manual`: that would un-withhold the photo from any chat it was sent in.
-    record.credited = { by, reason, at: atNow };
-    // Paid now, not at the photo's time, so a shield tap made while the penance locked the gate
-    // is still charged (shieldTapFree reads both).
-    state.filled[slot] = atNow;
-    debt.penance.paidAt = atNow;
-    debt.status = "paid";
-    // A photo first told to Bubble as rejected must be told as credited too.
-    const credited = noticeEvent(record, null, state);
-    if (credited) pendingNotices.set(state, [...(pendingNotices.get(state) ?? []), { ...credited, text: `${credited.text}, credited by ${by.slice(0, 40)}` }]);
-    saveState(state);
-    console.error(`hygiene-gate: penance ${debt.id} credited from photo ${sha.slice(0, 12)} by ${by}: ${reason.slice(0, 120)}`);
-    release(state, now, "photo accepted");
-    return { status: 200, body: { ok: true, debt: debt.id, slot, gate: gateStatus() } };
-  });
 }
 
 export async function resolveDebt(
@@ -3274,7 +3222,7 @@ export async function resolveDebt(
   return serialized(async () => {
     const state = structuredClone(loadState());
     const debt = state.debts.find((d) => d.id === id);
-    if (!debt) return { status: 404, body: { error: noSuchDebt(id) } };
+    if (!debt) return { status: 404, body: { error: `no such debt ${id}: /hygiene/status open_debts lists the ids` } };
     if (debt.status !== "open") return { status: 409, body: { error: `debt already ${debt.status}` } };
     if (body.reasonClass !== undefined && body.reasonClass !== "gate_fault" && body.reasonClass !== "other")
       return { status: 422, body: { error: "reasonClass must be gate_fault or other" } };
@@ -3333,8 +3281,7 @@ export async function resolveDebt(
       if (
         !item ||
         !(isRecurringItem(state, item) ||
-          (item.startsWith("gym/") && state.gym?.plans.some(p => `gym/${p.id}` === item)) ||
-          (item.startsWith("penance/") && state.debts.some(d => `penance/${d.id}` === item && (d.penance || d.history?.some(h => h.penance))))) ||
+          (item.startsWith("gym/") && state.gym?.plans.some(p => `gym/${p.id}` === item))) ||
         (debt.itemsComplete !== false && debt.items?.length && !debt.items.includes(item))
       )
         return { status: 422, body: { error: "gate_fault requires item: a stable key from this debt's items" } };
@@ -3360,23 +3307,16 @@ export async function resolveDebt(
       if (settled.skipped.length) debt.skippedItems = settled.skipped;
       notSkipped = settled.notSkipped;
       notSkippedWhy = settled.notSkippedWhy;
-      const retired = retirePenances(state, penanceChoice(debt, body.skip), `justified ruling on ${id}`, reason ?? "", deps.now());
-      if (retired.length) {
-        debt.retiredPenances = retired;
-        console.error(`hygiene-gate: ruling ${id} retired ${retired.join(", ")}`);
-      }
     } else if (body.verdict === "unjustified") {
-      const penance = typeof body.penance === "string" ? body.penance.trim() : "";
-      if (!penance || penance.length > 200)
-        return { status: 400, body: { error: "unjustified needs a penance description (1-200 chars)" } };
       Object.assign(debt, {
-        status: "penance",
+        status: "unjustified",
         reason,
         reasonClass: body.reasonClass,
         ruledAt: now,
-        penance: { description: penance, setAt: now },
       });
     } else return { status: 400, body: { error: 'verdict must be "justified" or "unjustified"' } };
+    if (Object.hasOwn(body, "penance")) console.error(`hygiene-gate: ruling ${id} ignored obsolete penance field`);
+    if (body.verdict === "unjustified") console.error(`hygiene-gate: ruling ${id} unjustified`);
     if (
       fixRef &&
       item &&
@@ -3445,78 +3385,6 @@ function queueFaults(state: GateState): void {
       }
     }
   }
-}
-
-/** A ruling can be revised toward leniency for this long after it was made. */
-export const REVISE_WINDOW_MS = 12 * 3_600_000;
-
-/**
- * A penance slot `penance/<debt id>` names its debt: the id is everything after `penance/`
- * (e.g. penance/bedtime-1795801383756-52 is debt bedtime-1795801383756-52), not the bypass
- * number. Nov 28: Bubble guessed 2026-11-28-52 for that slot and got a bare "no such debt".
- */
-function noSuchDebt(id: string): string {
-  return `no such debt ${id}: a penance slot penance/<id> is debt <id> (the part after "penance/"); /hygiene/status open_debts lists the ids`;
-}
-
-/**
- * Revise a ruling toward leniency only: an unpaid penance becomes justified, within 12 h of
- * the ruling, with a reason. The old verdict is kept in `history`, and the gate opens if the
- * penance was what held it. Nov 3: a ruling was withdrawn after new facts (sunrise 08:03, a
- * cough) but resolve refuses a ruled debt, so Alex stayed locked under it.
- */
-function reviseDebtInState(state: GateState, id: string, body: { verdict?: unknown; reason?: unknown; skip?: unknown }, now: number): { status: number; body: any } {
-    const debt = state.debts.find((d) => d.id === id);
-    if (!debt) return { status: 404, body: { error: noSuchDebt(id) } };
-    if (body.verdict !== "justified")
-      return { status: 400, body: { error: 'a revision can only be toward leniency: verdict must be "justified"' } };
-    const reason = typeof body.reason === "string" ? body.reason.trim() : "";
-    if (!reason || reason.length > 300) return { status: 400, body: { error: "a revision needs a reason (1-300 chars)" } };
-    if (debt.status !== "penance") return { status: 409, body: { error: `only a penance can be revised; debt is ${debt.status}` } };
-    if (debt.penance?.paidAt) return { status: 409, body: { error: "the penance is already paid" } };
-    const skipItems = skipChoice(debt, body.skip);
-    if (!Array.isArray(skipItems)) return { status: 422, body: skipItems };
-    const ruled = Date.parse(debt.ruledAt ?? "");
-    if (!Number.isFinite(ruled) || now - ruled > REVISE_WINDOW_MS)
-      return { status: 409, body: { error: "a ruling can only be revised within 12 h of it" } };
-    const revisedAt = new Date(now).toISOString();
-    (debt.history ??= []).push({
-      status: debt.status,
-      reasonClass: debt.reasonClass,
-      reason: debt.reason,
-      ruledAt: debt.ruledAt,
-      penance: debt.penance,
-      revisedAt,
-    });
-    debt.status = "justified";
-    // A leniency revision is not a tracked fault ruling; do not inherit its prior classification.
-    debt.reasonClass = "other";
-    debt.reason = reason;
-    debt.ruledAt = revisedAt;
-    delete debt.penance;
-    const settled = skipRuledItems(state, debt, skipItems, `revision of ${id}`, reason, now);
-    if (settled.skipped.length) debt.skippedItems = [...new Set([...(debt.skippedItems ?? []), ...settled.skipped])];
-    const retired = retirePenances(state, penanceChoice(debt, body.skip), `revision of ${id}`, reason, now);
-    if (retired.length) {
-      debt.retiredPenances = [...new Set([...(debt.retiredPenances ?? []), ...retired])];
-      console.error(`hygiene-gate: revision of ${id} retired ${retired.join(", ")}`);
-    }
-    return { status: 200, body: { ok: true, debt, ...(settled.notSkipped.length ? { notSkipped: settled.notSkipped, notSkippedWhy: settled.notSkippedWhy } : {}) } };
-}
-
-export async function reviseDebt(
-  id: string,
-  body: { verdict?: unknown; reason?: unknown; skip?: unknown },
-): Promise<{ status: number; body: unknown }> {
-  return serialized(async () => {
-    const state = structuredClone(loadState());
-    const now = deps.now();
-    const result = reviseDebtInState(state, id, body, now);
-    if (result.status !== 200) return result;
-    saveState(state);
-    release(state, now, "ruling revised");
-    return result;
-  });
 }
 
 /** /hygiene/* routes. Returns null for paths that are not ours. */
@@ -3635,19 +3503,6 @@ export async function handleHygieneRoute(request: Request, url: URL): Promise<Re
     });
   }
   const ruling = /^\/hygiene\/debt\/([A-Za-z0-9-]+)\/resolve$/.exec(url.pathname);
-  // Pays the open penance with a photo the gate already saw and wrongly refused. Local route,
-  // like /hygiene/debt; logged on the photo's record.
-  const credit = /^\/hygiene\/images\/([0-9a-f]{64})\/credit-penance$/.exec(url.pathname);
-  if (credit && request.method === "POST") {
-    let body: Record<string, unknown> = {};
-    try {
-      body = (await request.json()) as Record<string, unknown>;
-    } catch {
-      return Response.json({ error: "body must be JSON" }, { status: 400 });
-    }
-    const result = await creditPenancePhoto(credit[1], body);
-    return Response.json(result.body, { status: result.status });
-  }
   if (ruling && request.method === "POST") {
     let body: Record<string, unknown> = {};
     try {
@@ -3657,19 +3512,6 @@ export async function handleHygieneRoute(request: Request, url: URL): Promise<Re
     }
     if (!body || typeof body !== "object" || Array.isArray(body)) return Response.json({error:"body must be a JSON object"},{status:400});
     const result = await resolveDebt(ruling[1], body);
-    return Response.json(result.body, { status: result.status });
-  }
-  const revision = /^\/hygiene\/debt\/([A-Za-z0-9-]+)\/revise$/.exec(url.pathname);
-  if (revision && request.method === "POST") {
-    let body: Record<string, unknown> = {};
-    try {
-      body = (await request.json()) as Record<string, unknown>;
-    } catch {
-      return Response.json({ error: "body must be JSON" }, { status: 400 });
-    }
-    if (!body || typeof body !== "object" || Array.isArray(body))
-      return Response.json({ error: "body must be a JSON object" }, { status: 400 });
-    const result = await reviseDebt(revision[1], body);
     return Response.json(result.body, { status: result.status });
   }
   // Skip a requirement ahead of time or after the fact: {target: "gym/<plan id>" or
@@ -3935,10 +3777,7 @@ function applyAskRuling(state: GateState, ask: ItemAsk, body: any, now: number):
   if (!["excuse", "refuse"].includes(verdict) || !reason || reason.length > 300 || body.id !== ask.id) return { status: 422, body: { error: "An exact ask id, excuse/refuse and reason (1–300 characters) are required" } };
   if (askEligibility(state, ask.slot, now)) return { status: 409, body: { error: "Ask occurrence is no longer eligible" } };
   if (verdict === "excuse") {
-    if (ask.slot.startsWith("penance/")) {
-      const revision = reviseDebtInState(state, ask.slot.slice("penance/".length), { verdict: "justified", reason, skip: false }, now);
-      if (revision.status !== 200) return revision;
-    } else if (ask.slot.startsWith("gym/")) {
+    if (ask.slot.startsWith("gym/")) {
       const skipped = skipPlan(state.gym!, ask.slot.slice(4), { by: `chat:${ASK_OWNER}`, reason }, now);
       if (!skipped.ok) return { status: 409, body: { error: skipped.error } };
     } else {

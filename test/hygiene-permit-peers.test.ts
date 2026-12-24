@@ -40,7 +40,7 @@ const children: Array<ReturnType<typeof Bun.spawn>> = [];
 const statePath = () => process.env.HYGIENE_GATE_STATE!;
 const disk = (): GateState & Record<string, any> => JSON.parse(readFileSync(statePath(), "utf8"));
 const permitFile = (): PermitFile => JSON.parse(readFileSync(permitsPath(statePath()), "utf8"));
-const penance = (id: string) => ({ id, at: iso(clock - 60_000), skipped: [], items: [], status: "penance", ruledAt: iso(clock - 60_000), penance: { description: "x", setAt: iso(clock - 60_000) } });
+const markerDebt = (id: string) => ({ id, at: iso(clock - 60_000), skipped: [], items: [], status: "justified", ruledAt: iso(clock - 60_000) });
 /** A release permit granted by this copy, open for `ttlMs` more. */
 const openPermit = (ttlMs: number): Permit => {
   const permit: Permit = { id: `p-${ttlMs}`, kind: "release", shas: [], boot: self.boot, grantedAtMono: monoMs() - (PERMIT_MS - ttlMs), grantedAtWall: Date.now(), by: { ...self } };
@@ -173,7 +173,7 @@ for (const saves of [1, 2])
     openPermit(1_500);
     // A: an arming save staged behind the open permit (epoch E1 starts).
     const epochStart = Date.now();
-    const a = testOnlyRunInternals.serialized(async () => testOnlyRunInternals.saveState({ ...(loadState() as GateState), debts: [penance("a1") as never] }));
+    const a = testOnlyRunInternals.serialized(async () => testOnlyRunInternals.saveState({ ...(loadState() as GateState), startsAt: iso(at("00:00")), debts: [markerDebt("a1") as never] }));
     await until(() => permitFile().hold?.pid === process.pid, 5_000, "A's marker");
     const markerId = permitFile().hold!.id;
     // B: queues its runs; the first fails tryLock on the state lock, so B registers.
@@ -201,7 +201,7 @@ test("P-16b R: B's queue X, R (a follower's /hygiene/native-gate decision), Y is
   openPermit(1_500);
   // A: an arming save staged behind the open permit (epoch E1 starts).
   const epochStart = Date.now();
-  const a = testOnlyRunInternals.serialized(async () => testOnlyRunInternals.saveState({ ...(loadState() as GateState), debts: [penance("a1") as never] }));
+  const a = testOnlyRunInternals.serialized(async () => testOnlyRunInternals.saveState({ ...(loadState() as GateState), startsAt: iso(at("00:00")), debts: [markerDebt("a1") as never] }));
   await until(() => permitFile().hold?.pid === process.pid, 5_000, "A's marker");
   const markerId = permitFile().hold!.id;
   const watch = watcher();
@@ -265,7 +265,7 @@ test("P-14: three lost agy permits, a request every 100 ms, an arming save and f
   const chain = async (round: number) => {
     const start = Date.now();
     const timed = <T>(p: Promise<T>) => p.then(() => Date.now() - start);
-    const save = timed(testOnlyRunInternals.serialized(async () => testOnlyRunInternals.saveState({ ...(loadState() as GateState), debts: [penance(`a${round}`) as never] })));
+    const save = timed(testOnlyRunInternals.serialized(async () => testOnlyRunInternals.saveState({ ...(loadState() as GateState), startsAt: iso(at("00:00")), debts: [markerDebt(`a${round}`) as never] })));
     const decisions = [
       ...[1, 2, 3, 4].map((n) => timed(gateRequest(codexTurn(chat(round * 10 + n), photo(`p${round}-${n}`))))),
       timed(remoteGateRequest(`http://127.0.0.1:${server.port}`, codexTurn(chat(round * 10 + 5), text("hello")), true)),

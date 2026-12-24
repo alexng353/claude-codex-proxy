@@ -198,15 +198,15 @@ describe("a save that makes an open permit wrong waits for it; nothing else does
     put(state);
   };
 
-  test("P-5: a ruling that opens a penance is renamed only once the release permit closes; its reply follows", async () => {
-    openDebt();
+  test("P-5: an unskip that arms the gate is renamed only once the release permit closes; its reply follows", async () => {
+    put({ ...baseState(), skips: [{ day: DAY, item: "morning-teeth", by: "test", reason: "ill", at: new Date(clock).toISOString() }] });
     expect(gateStatus().armed).toBe(false);
     openPermit(permit(900));
     const started = Date.now();
-    const answer = route("debt/a/resolve", { verdict: "unjustified", reason: "skipped it", penance: "brush twice" });
+    const answer = route("unskip", { target: `${DAY}/morning-teeth`, by: "test" });
     await Bun.sleep(300);
-    // Still the pre-ruling state on disk while the permit is open.
-    expect(disk().debts[0].status).toBe("open");
+    // Still the pre-unskip state on disk while the permit is open.
+    expect(disk().skips).toHaveLength(1);
     // The waiting save set this process's hold marker (no new permit while it lives).
     const during = JSON.parse(readFileSync(permitsPath(statePath()), "utf8"));
     expect(during.hold?.pid).toBe(process.pid);
@@ -214,7 +214,7 @@ describe("a save that makes an open permit wrong waits for it; nothing else does
     const response = await answer;
     expect(response.status).toBe(200);
     expect(Date.now() - started).toBeGreaterThanOrEqual(800);
-    expect(disk().debts[0].status).toBe("penance");
+    expect(disk().skips).toHaveLength(0);
     expect(gateStatus().armed).toBe(true);
     // The queue is empty: the marker is gone.
     await Bun.sleep(50);
@@ -230,15 +230,15 @@ describe("a save that makes an open permit wrong waits for it; nothing else does
     const run = testOnlyRunInternals.serialized(async () => {
       const state = disk();
       state.debts.push({ id: "z", at: new Date(clock - 60_000).toISOString(), skipped: [], items: [], status: "open" });
-      // Arms the gate (a penance due now) while the release permit is open: staged.
-      state.debts.push({ id: "p", at: new Date(clock - 60_000).toISOString(), skipped: [], items: [], status: "penance", ruledAt: new Date(clock - 60_000).toISOString(), penance: { description: "x", setAt: new Date(clock - 60_000).toISOString() } } as never);
+      // Include last night’s overdue checks while the release permit is open.
+      state.startsAt = new Date(at("00:00")).toISOString();
       testOnlyRunInternals.saveState(state);
       order.push("staged");
       throw new Error("boom after staging");
     });
     await expect(run).rejects.toThrow("boom after staging");
     expect(Date.now() - started).toBeGreaterThanOrEqual(400);
-    expect(disk().debts.map((d) => d.id)).toEqual(["z", "p"]);
+    expect(disk().debts.map((d) => d.id)).toEqual(["z"]);
     expect(order).toEqual(["staged"]);
   });
 

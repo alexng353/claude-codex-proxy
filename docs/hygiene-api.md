@@ -29,7 +29,7 @@ Sends one proof photo.
   - `weight_morning`: from 05:00, a photo of the bathroom scale's reading, once weigh-ins are enabled
   - `creatine_morning`: from 05:00, a photo of creatine being taken, once `creatineStartsAt` is set
   - `walk_morning`: from 05:00, an outdoor photo, once `walkStartsAt` is set. The first fills `<day>/morning-walk-start`; one checked 15 or more minutes later (by receipt time) fills `<day>/morning-walk`. Sooner is `rejected`
-  - `penance` (since 2026-11-03): a photo for the oldest unpaid penance in `open_debts`, judged against its `description`; it fills `penance/<debt id>` and pays it. With none open it is `not_due`. A request can't name which penance; send them oldest first
+  - Legacy requests for `penance` receive HTTP 409 with `{"error":"no penance is owed"}`.
   - `teeth_night`: from 17:00 that day, or an overdue night requirement from the day before
   - `shower`: any time that day, or an overdue shower requirement from the day before
 
@@ -91,10 +91,10 @@ Response (`200`, also when the photo fails):
 - **`due_today` timing** (additive): each row retains its existing `slot`, `kind`, and `label`, and adds `day` (the slot's date, which can be yesterday), `moved_to` (the latest photo move's ISO time, or null), `locks_at` (the effective photo lock time, including DELAY, or null when it does not lock), and `skip_after` (the move's recorded deadline, or midnight after the moved-to day for older/morning moves; null without a move). Travel-excused rows have no lock time or skip deadline; a moved slot only advertises `skip_after` when it is enforced at its moved-to time, and its item has not stopped by the deadline, matching the move-debt rule. Gym rows use their plan's day; `locks_at` is the upcoming plan's future start-plus-grace deadline, a conservative earliest possible lock. It is null for a listed plan past its deadline (checking Uplifting) or in progress. `moved_to` and `skip_after` describe photo moves only and are always null on gym rows; gym move history remains in top-level `moves`.
 - **`clear_until`** is null except when the gate is clear and a pending MOVE or DELAY defers a photo lock. It is `{ "at": "<ISO>", "slots": ["<slot>"], "label": "Clear until 03:00 (night teeth)" }`. `at` is the earliest upcoming photo lock or gym deadline across all plan dates, including an ordinary requirement that locks before the moved one; `slots` names every requirement tied at that time. If any gym plan is in progress, missed within its locking window, or upcoming past its deadline while waiting for failure or fresh evidence, `clear_until` is null, even if that plan is absent from `due_today`. Unresolved or travel-excused gym plans may conservatively suppress the promise until evidence resolves them. This is conditional on the current status (later edits or evidence can change it). A completed or lapsed overnight move is not a future promise. `/hygiene/status` carries the same fields in `dueToday` and `clear_until`.
 - **`badge`** (since 2026-11-15) is the number for Cairn's app icon badge: the length of `outstanding` while `state` is `armed`, else 0. A change in it wakes the phone (silent push), so the icon follows the gate without Cairn being opened. A status read that fails should leave the badge as it is.
-- **`outstanding`** lists what locks the gate now. Its `kind` is `pantoprazole`, `teeth`, `shower`, `weight`, `creatine`, `walk`, `penance` or `gym`. A `gym` item (slot `gym/<plan id>`, since 2026-11-02) is a planned gym session with no qualifying Uplifting session, for at most 24 h. This API has no gym kind for proofs; a geotagged gym photo counts only when sent in a chat (README, gym sessions).
+- **`outstanding`** lists what locks the gate now. Its `kind` is `pantoprazole`, `teeth`, `shower`, `weight`, `creatine`, `walk` or `gym`. A `gym` item (slot `gym/<plan id>`, since 2026-11-02) is a planned gym session with no qualifying Uplifting session, for at most 24 h. This API has no gym kind for proofs; a geotagged gym photo counts only when sent in a chat (README, gym sessions).
 - **`due_today`** lists what is due later today but does not lock yet, including today's planned gym sessions and one in progress.
 - **`travel_day_until`** (since 2026-12-03, only while a travel day covers now) is when the travel day ends (ISO). A travel day follows a zone change of 3 h or more (at most one a week): this morning's photos armed inside it don't lock, but still take their photo. They are listed in `due_today` with `travel day: doesn't lock` in the label.
-- **`open_debts`** lists BYPASS uses (and, since 2026-11-05, moves not kept by midnight, or by 04:00 for last night's overdue photos) that the model has not ruled on yet, or penances that are still unpaid: `{ id, at, skipped[], status: "open" | "penance", penance?: { description, setAt }, source: "bypass" | "move" }`. A penance photo is sent as kind `penance` (oldest first) or in a chat.
+- **`open_debts`** lists BYPASS uses (and, since 2026-11-05, moves not kept by midnight, or by 04:00 for last night's overdue photos) that the model has not ruled on yet: `{ id, at, skipped[], status: "open", source: "bypass" | "move" }`.
 - **DELAY and BYPASS** are typed as chat messages, not sent through this API. Status reports their counters. The one exception is the app shield's emergency button, below.
 - **`moves`** (since 2026-11-05) lists today's MOVE/LATER moves, oldest first: `{ slot, from, to, by, at, deadline? }` (`deadline`, since 2026-11-26, is when an overdue night move must be kept by, 04:00 the morning after; without it, midnight), photo requirements and gym plans (`slot` `gym/<plan id>`; a gym plan's moves by an agent count too). A moved requirement leaves `outstanding` until its new time and shows in `due_today` with `: moved to HH:MM` in its label. Each item moves at most `max_moves_per_day` times a day, whoever moved it; count an item's entries here to show how many are left. Moves are made with `POST /move` (`by` `cairn:<device name>`), typed in a chat (`chat:<thread>`), or by Bubble's `hygiene_move` (`chat:<engine>`, since 2026-12-08; see `POST /move`).
 
@@ -108,7 +108,7 @@ Cairn's app shield sends this when Alex taps "Emergency, 15 min", possibly long 
 
 - **`minutes`** is a whole number, 1-60. **`source`** is 1-40 letters, digits, `.`, `_` or `-`. **`at`** is the tap time; more than 5 minutes in the future, or more than 24 hours old, is refused (400, final: the phone should not retry it).
 - **The window runs from the tap** (`at`, or the receive time if `at` is ahead of it), never from when the report arrives, so a late report cannot grant a fresh window. A longer BYPASS already open is never shortened.
-- **Every tap is charged unless the gate can show it was free.** Charged: a debt like BYPASS (the model asks why on Alex's next turn; an unjustified ruling sets a penance), and the gate opens if the window hasn't ended yet (`applied: true`). Free (`applied: false`, `debt_id: null`): a bypass that had already started still covered the tap, or nothing locks the gate now, nothing locked it at the tap as far as the current state shows, and nothing that could have cleared a lock happened after the tap (no proof accepted, penance paid, gym session seen, gym check-in received or DELAY started). A lock that ended on its own (midnight, a stale or failed gym read) still charges. The debt's `skipped` lists the locks at the tap as inferred from the current state (it can over-state, e.g. a penance set later), or `at report: ...` when only the report time shows one. The gate keeps no full history, so it can't replay its state at the tap; when in doubt it charges, and "the shield was stale" is an answer the model can accept. Proof or a BYPASS sent after the tap doesn't make it free.
+- **Every tap is charged unless the gate can show it was free.** Charged: a debt like BYPASS (the model asks why on Alex's next turn), and the gate opens if the window hasn't ended yet (`applied: true`). Free (`applied: false`, `debt_id: null`): a bypass that had already started still covered the tap, or nothing locks the gate now, nothing locked it at the tap as far as the current state shows, and nothing that could have cleared a lock happened after the tap (no proof accepted, gym session seen, gym check-in received or DELAY started). A lock that ended on its own (midnight, a stale or failed gym read) still charges. The debt's `skipped` lists the locks at the tap as inferred from the current state (it can over-state), or `at report: ...` when only the report time shows one. The gate keeps no full history, so it can't replay its state at the tap; when in doubt it charges, and "the shield was stale" is an answer the model can accept. Proof or a BYPASS sent after the tap doesn't make it free.
 - **Idempotent on `source` + `at`:** a repeat within 7 days returns the first answer with `duplicate: true`.
 - **Response 200:** `{ ok: true, applied, duplicate, until: ISO | null, debt_id: string | null, gate: <same shape as GET /status> }`. `until` is the gate's bypass end when applied (a longer one already open wins), else null. **400** `{error}` for bad input, **401/403** for auth, **503** while the gate is disabled.
 
@@ -122,7 +122,7 @@ Cairn's Hygiene "Move" button: the chat's `MOVE`/`LATER` reply (README, MOVE / L
 
 - **`item`** is optional. Omitted, `null`, `""` or `"all"` moves every photo requirement that locks now. Otherwise one or more words: `pantoprazole` (or `pill`, only once `pantoprazoleStartsAt` is set), `teeth`, `morning`, `night`, `shower`, `weight`, `creatine`, `walk` (combine to narrow: `"morning teeth"`, `"night teeth"`), or `gym` for today's next gym plan. A named item that does not lock yet (this morning's photos before 05:00) can move too.
 - **`to`** is a clock-shaped time on the phone's local day (24-hour `HH:MM`, `6:30pm` or `6pm`), or ISO 8601 with an offset. It must be later than now and than the item's current due time (an open DELAY counts as that time; a gym plan's current start), and before midnight. Last night's overdue shower and night teeth move only to a time before 04:00, and not at all from 04:00; otherwise the error (400) names 04:00.
-- **Limits:** each item moves at most `max_moves_per_day` (2) times per local day. Penances and missed gym plans never move; a gym plan with an open Start at the gym never moves, and one that has started moves only before its start-by time (start + grace).
+- **Limits:** each item moves at most `max_moves_per_day` (2) times per local day. Missed gym plans never move; a gym plan with an open Start at the gym never moves, and one that has started moves only before its start-by time (start + grace).
 - **A move is a promise.** If the day ends with the moved photo still missing (04:00 for last night's overdue photos, which then leave `outstanding`), and no BYPASS of the moved lock already charged it, the gate charges an open debt (`source: "move"`) on the next status read or gated turn, which the model rules on like a BYPASS.
 - **Response 200:** `{ ok: true, message, moved: [{ slot, from, to, by, at }], plan?: <gym plan>, gate: <same shape as GET /status> }`. `message` is a line to show as it is. `by` is `cairn:<device name>`. A gym move returns `moved: []` and the moved `plan`.
 - **400** `{error}`: bad input, or the move was refused (another day, a time already past, a third move, nothing movable). The error says why; show it as it is. **401/403** for auth, **503** while the gate is disabled.
@@ -240,7 +240,7 @@ A skip excuses one requirement: a gym plan (status `skipped`, never a miss, neve
 locks, before or after its start) or one day's photo. Skips come from an agent's
 judgement, never from a keyword Alex types to the gate.
 
-- A justified ruling (`/hygiene/debt/:id/resolve` or `/revise`) skips the gym plans the
+- A justified ruling (`/hygiene/debt/:id/resolve`) skips the gym plans the
   bypass covered (a `gate_fault` ruling: only its faulty item). Photos stay due unless
   the ruling adds `"skip":true` (every covered item) or a list of item keys; `"skip":false`
   skips nothing. Only what the BYPASS captured as locking is skipped (a move debt: its
@@ -255,19 +255,12 @@ judgement, never from a keyword Alex types to the gate.
   `already-done` (the slot is already done), or `skip-failed` (`detail` has the error; no
   `skipTarget`, since `/hygiene/skip` would fail the same way).
   `notSkipped` alone does not mean the skip list was ignored: read `notSkippedWhy`.
-- A penance slot `penance/<debt id>` names its debt: the id is everything after
-  `penance/` (`penance/bedtime-1795801383756-52` is debt `bedtime-1795801383756-52`,
-  not the bypass number). To lift a penance, revise that debt
-  (`POST /hygiene/debt/<debt id>/revise` `{"verdict":"justified","reason"}`, within 12 h of
-  its ruling). Since Nov 28, a justified ruling (`resolve` or `revise`) on a BYPASS that
-  covered the penance also retires it when it adds `"skip":true` or lists `penance/<debt id>`:
-  the penance debt becomes `justified`, its old verdict goes to `history`, and the ruled
-  debt records `retiredPenances`. Without skip the penance stays due and locks again when
-  the bypass ends. A shield (Emergency-tap) or move debt retires none.
+- An unjustified ruling records the reason and excuses nothing. It creates no task.
+  Older clients may still send a `penance` field. The gate logs and ignores it.
 - `POST /hygiene/skip` `{target, by, reason}` skips ahead of time or after the fact.
   `target` is `gym/<plan id>` or `YYYY-MM-DD/<item>` (the keys above, from yesterday
-  to 31 days ahead). `POST /hygiene/unskip` `{target, by}` undoes it. Penances never
-  skip. Also `POST /hygiene/gym/plans/:id/skip|unskip`, MCP `gym_plan_skip`, and
+  to 31 days ahead). `POST /hygiene/unskip` `{target, by}` undoes it.
+  Also `POST /hygiene/gym/plans/:id/skip|unskip`, MCP `gym_plan_skip`, and
   `scripts/gym.ts skip ID --reason TEXT`.
 - MCP (the `gym` server, `src/hygiene-mcp.ts`, Nov 20): `hygiene_status` (today's
   items in the gate's local day, what locks now, skips, bypass count, open debt
@@ -390,7 +383,7 @@ Repeating a decision is idempotent, including after its grant expires; reversing
 one is `409`. A new approval can extend the current grant to now plus 15 minutes,
 never add 15 minutes to its existing end. Bedtime debts cannot excuse or suspend
 hygiene items through a fault ruling. Their usual justified/unjustified rulings
-and penance remain available.
+remain available.
 
 ### POST /bedtime/bypass
 
@@ -505,7 +498,7 @@ open bedtime or hygiene.
 
 Each successful grant increments the shared bypass count/history and creates an
 open debt with `kind: "adult-filter"`, also shown in open-debt status. Such debts
-can receive ordinary justified/unjustified rulings and penance, but cannot excuse
+can receive ordinary justified/unjustified rulings, but cannot excuse
 or suspend hygiene items. The existing public debt `source` retains its meaning.
 The adult-filter bypass remains available and counted when the hygiene kill switch
 is set; its active grant still appears in status. Bedtime behavior is unchanged.

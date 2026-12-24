@@ -48,8 +48,8 @@ const baseState = () => ({
   notes: [],
   extraGatedTriggers: [],
 });
-/** An open penance: the gate is armed at once (W1). */
-const penance = (id = "p") => ({ id, at: iso(clock - 60_000), skipped: [], items: [], status: "penance", ruledAt: iso(clock - 60_000), penance: { description: "x", setAt: iso(clock - 60_000) } });
+/** A marker to check commit order. Moving startsAt to midnight arms overdue photos (W1). */
+const markerDebt = (id = "p") => ({ id, at: iso(clock - 60_000), skipped: [], items: [], status: "justified", ruledAt: iso(clock - 60_000) });
 const release = (over: Partial<Parameters<typeof permitRequest>[0]> = {}) => permitRequest({ kind: "release", thread: "t1", members: [], shas: [], ...over });
 const lookup = (shas: string[]) => permitRequest({ kind: "lookup", members: [], shas });
 
@@ -199,7 +199,7 @@ test("P-12: the route reads the state uncached: an arming rename with the cached
   utimesSync(statePath(), tick, tick);
   expect(loadState().debts).toHaveLength(0); // the cache now holds the clear state
   // Another copy renames an arming state; its mtime equals the one this copy cached.
-  writeFileSync(statePath(), JSON.stringify({ ...baseState(), debts: [penance()] }));
+  writeFileSync(statePath(), JSON.stringify({ ...baseState(), startsAt: iso(at("00:00")), debts: [markerDebt()] }));
   utimesSync(statePath(), tick, tick);
   expect(loadState().debts).toHaveLength(0); // the cached view misses it
   expect(await release()).toMatchObject({ ok: false, reason: "armed" });
@@ -232,7 +232,7 @@ describe("P-13 and W2", () => {
   test("P-13: a save waiting on P1 sets the marker; a second request is `busy`; the marker clears at queue end", async () => {
     const p1 = await release();
     if (!p1.ok) throw new Error("not granted");
-    const save = testOnlyRunInternals.serialized(async () => testOnlyRunInternals.saveState({ ...(loadState() as GateState), debts: [penance()] } as GateState));
+    const save = testOnlyRunInternals.serialized(async () => testOnlyRunInternals.saveState({ ...(loadState() as GateState), startsAt: iso(at("00:00")), debts: [markerDebt()] } as GateState));
     await Bun.sleep(150);
     expect(disk().debts).toHaveLength(0); // staged, waiting on P1
     expect(permitFile().hold?.pid).toBe(process.pid);
@@ -311,7 +311,7 @@ describe("P-15, P-21, P-22", () => {
     writeFile({ permits: [old] });
     expect(monoMs()).toBeGreaterThan(PERMIT_MS);
     const started = Date.now();
-    const save = testOnlyRunInternals.serialized(async () => testOnlyRunInternals.saveState({ ...(loadState() as GateState), debts: [penance()] } as GateState));
+    const save = testOnlyRunInternals.serialized(async () => testOnlyRunInternals.saveState({ ...(loadState() as GateState), startsAt: iso(at("00:00")), debts: [markerDebt()] } as GateState));
     expect(await Promise.race([save.then(() => "saved"), Bun.sleep(2_000).then(() => "held")])).toBe("saved");
     expect(Date.now() - started).toBeLessThan(500);
     expect(disk().debts).toHaveLength(1);
@@ -350,7 +350,7 @@ describe("r3 Dirac L2, L8", () => {
       },
     });
     try {
-      await testOnlyRunInternals.serialized(async () => testOnlyRunInternals.saveState({ ...(loadState() as GateState), debts: [penance()] } as GateState));
+      await testOnlyRunInternals.serialized(async () => testOnlyRunInternals.saveState({ ...(loadState() as GateState), startsAt: iso(at("00:00")), debts: [markerDebt()] } as GateState));
     } finally {
       setRunTestHooks({});
     }

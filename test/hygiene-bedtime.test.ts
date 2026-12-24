@@ -496,11 +496,11 @@ test("free unlock is refused at the 05:00 arm while the morning photos are owed"
   await refusedWithoutSpending("morning");
 });
 
-test("free unlock is refused while an owed penance locks the gate, even before the gate's start", async () => {
+test("free unlock ignores a retired task before the gate starts", async () => {
   gateState({
     debts: [{ id: "d0", at: iso(START - 60 * MIN), skipped: [], status: "penance", penance: { description: "ten pushups", setAt: iso(START - 30 * MIN) } }],
   }, iso(START + 86400_000));
-  await refusedWithoutSpending("penance");
+  expect((await free("early")).code).toBe(200);
 });
 
 test("a retried free id that was already granted still answers after the gate re-arms", async () => {

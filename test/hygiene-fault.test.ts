@@ -269,62 +269,6 @@ test("a delayed shield debt can identify a fault after the lock cleared", async 
   ).toBe(200);
 });
 
-test("a suspended penance cannot supply the description for another debt photo", async () => {
-  const { loadState, submitProof } = await import("../src/hygiene-gate");
-  const state = structuredClone(loadState());
-  state.debts = [
-    {
-      id: "p1",
-      at: new Date(now).toISOString(),
-      skipped: [],
-      status: "penance",
-      penance: {
-        description: "photo of teeth",
-        setAt: new Date(now).toISOString(),
-      },
-    },
-    {
-      id: "p2",
-      at: new Date(now).toISOString(),
-      skipped: [],
-      status: "penance",
-      penance: {
-        description: "photo outdoors",
-        setAt: new Date(now).toISOString(),
-      },
-    },
-  ];
-  state.suspensions = [
-    {
-      item: "penance/p1",
-      at: new Date(now).toISOString(),
-      debtId: "a",
-      fixRef: { kind: "q", id: "repair" },
-    },
-  ];
-  writeFileSync(process.env.HYGIENE_GATE_STATE!, JSON.stringify(state));
-  resetGateCache();
-  let description: string | undefined;
-  setGateDeps({
-    now: () => now,
-    fixStatus: () => "open",
-    classify: async (_image, context) => {
-      description = context.penance;
-      return { kind: "penance", confidence: 0.99, reason: "matches" };
-    },
-    dhash: async () => null,
-    captureTime: async () => null,
-    stripGps: async (image) => image,
-    archive: () => join(dir, "photo.jpg"),
-  });
-  const result = await submitProof(
-    { mediaType: "image/jpeg", bytes: Buffer.from("proof") },
-    { kind: "penance", slot: () => true },
-  );
-  expect(description).toBe("photo outdoors");
-  expect(result.slot).toBe("penance/p2");
-});
-
 test("phone status exposes suspensions and persists closure without sending under its lock", async () => {
   const { handleHygieneApi, setAuthenticator } =
     await import("../src/hygiene-api");
@@ -388,56 +332,6 @@ test("a committed ruling succeeds even when the notification store is temporaril
   expect(wakes).toHaveLength(1);
 });
 
-test("incomplete delayed shield attribution permits identifying a revised penance", async () => {
-  const { loadState, reviseDebt, shieldBypass } =
-    await import("../src/hygiene-gate");
-  const state = structuredClone(loadState());
-  const tap = now;
-  state.debts.push({
-    id: "p1",
-    at: new Date(now - 1000).toISOString(),
-    status: "penance",
-    skipped: [],
-    ruledAt: new Date(now - 1000).toISOString(),
-    penance: {
-      description: "photo outside",
-      setAt: new Date(now - 1000).toISOString(),
-    },
-  });
-  writeFileSync(process.env.HYGIENE_GATE_STATE!, JSON.stringify(state));
-  resetGateCache();
-  now += 60000;
-  await reviseDebt("p1", { verdict: "justified", reason: "new facts" });
-  now += 60000;
-  const b = await shieldBypass({
-    minutes: 1,
-    source: "phone",
-    at: new Date(tap).toISOString(),
-  });
-  if (!b.ok) throw new Error("bypass failed");
-  expect(
-    (await call(`debt/${b.debt_id}/resolve`, { ...fault, item: "penance/p1" }))
-      .status,
-  ).toBe(200);
-});
-
-test("a leniency revision cannot inherit an untracked gate_fault classification", async () => {
-  const { reviseDebt, loadState } = await import("../src/hygiene-gate");
-  await call("debt/a/resolve", {
-    verdict: "unjustified",
-    reasonClass: "gate_fault",
-    reason: "wrong judgement",
-    penance: "photo outside",
-  });
-  expect(
-    (await reviseDebt("a", { verdict: "justified", reason: "new facts" }))
-      .status,
-  ).toBe(200);
-  const debt = loadState().debts.find((d) => d.id === "a")!;
-  expect(debt.reasonClass).toBe("other");
-  expect(debt.history?.[0].reasonClass).toBe("gate_fault");
-});
-
 test("a slot first armed during suspension does not return as overdue after repair", async () => {
   const { loadState } = await import("../src/hygiene-gate");
   const state = structuredClone(loadState());
@@ -491,7 +385,7 @@ test("a done repair missing its receipt is visible and queues one additional own
   );
 });
 
-test("fault items must name real gym plans or penance debts", async () => {
+test("fault items must name real gym plans", async () => {
   const { loadState } = await import("../src/hygiene-gate");
   const state = structuredClone(loadState());
   delete state.debts[0].items;

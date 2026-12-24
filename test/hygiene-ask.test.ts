@@ -1,3 +1,4 @@
+import { askInstructions } from "../src/hygiene-ask";
 import { executeReservedAsk } from "../src/hygiene-ask-executor";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -135,19 +136,18 @@ describe("held ASK admission and isolation", () => {
     expect((await gateRequest(req("ask status of the build"))).action).toBe("forward");
     expect(reply(await gateRequest(req("ASK STATUS")))).toContain("No item asks");
   });
-  test("old penance is rejected without spending allowance; boundary remains eligible", async () => {
+  test("old penance is rejected without spending allowance", async () => {
     const debt = { id: "old", at: new Date(clock - 15 * 3_600_000).toISOString(), status: "penance", ruledAt: new Date(clock - 12 * 3_600_000 - 1).toISOString(), reason: "prior secret reason", skipped: [], items: [], penance: { description: "walk photo" } };
     put({ ...disk(), debts: [debt] });
-    expect(reply(await gateRequest(req("ASK penance/old excuse: ill")))).toContain("12 hours");
+    expect(reply(await gateRequest(req("ASK penance/old excuse: ill")))).toContain("not outstanding");
     expect(disk().asks ?? []).toHaveLength(0);
-    debt.ruledAt = new Date(clock - 12 * 3_600_000).toISOString();
-    put({ ...disk(), debts: [debt] });
-    expect(reply(await gateRequest(req("ASK penance/old excuse: ill")))).toContain("Ask queued");
   });
   test("prompt file hash is checked and prior reasons never enter restricted status", async () => {
     const { binding } = await bound();
     const status = await api("status", { binding });
     expect(status.status).toBe(200);
+    expect(askInstructions()).toMatchObject({ approved: true, text: readFileSync(RULES, "utf8") });
+    expect(askInstructions().text).not.toContain("penance");
     expect(JSON.stringify(status.body)).not.toContain("prior secret reason");
     process.env.HYGIENE_ASK_APPROVED_SHA256 = "0".repeat(64);
     const capability = await api("capability");
@@ -468,21 +468,6 @@ describe("ASK durable execution controls", () => {
     expect(encoded).not.toContain("--resume");
 
   });
-  test("penance excuse shares revision validation and never clears sibling slots", async () => {
-    const debt = { id: "recent", at: new Date(clock - 3_600_000).toISOString(), status: "penance", ruledAt: new Date(clock - 1000).toISOString(), reason: "old reason", items: [SLOT], penance: { description: "walk photo" } };
-    put({ ...disk(), debts: [debt] });
-    expect(reply(await gateRequest(req("ASK penance/recent excuse: ill")))).toContain("Ask queued");
-    const ask = disk().asks[0];
-    const reserve = await api("reserve", { deliveryId: ask.deliveries[0].id, generation: 1, owner: OWNER, machine: "forge" });
-    const auth = await api("authorize", { reservationToken: reserve.body.reservationToken, promptCacheKey: ENGINE, threadId: ENGINE, turnId: "penance" });
-    expect((await api("rule", { binding: auth.body.binding, id: ask.id, verdict: "excuse", reason: "ill" })).status).toBe(200);
-    expect(disk().debts[0].status).toBe("justified");
-    expect(disk().debts[0].history).toHaveLength(1);
-    expect(disk().filled[SLOT]).toBeUndefined();
-    expect((await api("pending")).body.pending).toHaveLength(0);
-    const held = JSON.parse(readFileSync(join(process.env.PROXY_STATE_DIR!, "hygiene-held.json"), "utf8"));
-    expect(held.held).toHaveLength(1);
-  });
 });
 
 
@@ -499,18 +484,19 @@ test("intake flag-off preserves dispatch, terminal receipts and historical-marke
 });
 
 test("independent asks obey global minute and ten-minute limits without recharging duplicates", async () => {
-  const debts = Array.from({ length: 4 }, (_, i) => ({ id: `limit-${i}`, at: new Date(clock - 1000).toISOString(), status: "penance", ruledAt: new Date(clock - 1000).toISOString(), items: [], penance: { description: "walk photo" } }));
-  put({ ...disk(), debts });
+  const slots = [SLOT, "2026-10-08/morning-weight", "2026-10-08/morning-creatine", "2026-10-08/morning-walk"];
+  const { startsAt } = disk();
+  put({ ...disk(), weighInStartsAt: startsAt, creatineStartsAt: startsAt, walkStartsAt: startsAt });
   for (let i = 0; i < 3; i++) {
-    expect(reply(await gateRequest(req(`ASK penance/limit-${i} excuse: ill`)))).toContain("Ask queued");
-    expect(reply(await gateRequest(req(`ASK penance/limit-${i} excuse: ill`)))).toContain("pending");
-    expect(reply(await gateRequest(req(`ASK penance/limit-${i + 1} excuse: ill`)))).toContain("limit");
+    expect(reply(await gateRequest(req(`ASK ${slots[i]} excuse: ill`)))).toContain("Ask queued");
+    expect(reply(await gateRequest(req(`ASK ${slots[i]} excuse: ill`)))).toContain("pending");
+    expect(reply(await gateRequest(req(`ASK ${slots[i + 1]} excuse: ill`)))).toContain("limit");
     clock += 60_000;
   }
-  expect(reply(await gateRequest(req("ASK penance/limit-3 excuse: ill")))).toContain("limit");
+  expect(reply(await gateRequest(req(`ASK ${slots[3]} excuse: ill`)))).toContain("limit");
   expect(disk().asks).toHaveLength(3);
   clock += 420_000;
-  expect(reply(await gateRequest(req("ASK penance/limit-3 excuse: ill")))).toContain("Ask queued");
+  expect(reply(await gateRequest(req(`ASK ${slots[3]} excuse: ill`)))).toContain("Ask queued");
 });
 
 
@@ -542,7 +528,7 @@ test("changed ruling instruction bytes refuse startup and intake without modifyi
   const stderr = await new Response(child.stderr).text();
   expect(await child.exited).not.toBe(0);
   expect(stderr).toContain("ASK ruling instructions hash mismatch");
-  expect(digest(readFileSync(RULES, "utf8"))).toBe("f4e38aa1aea63f4c56729c2b12fb6e2f15a7b6494cf307edd025e683a8af50b2");
+  expect(digest(readFileSync(RULES, "utf8"))).toBe("3022a3d39f273e12853375486664f722ca940562fae465ca7124f5276e430370");
 });
 
 test("malformed held-store shape preserves its bytes and refuses an ASK acknowledgement", async () => {

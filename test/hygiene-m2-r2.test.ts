@@ -49,7 +49,7 @@ const put = (state: unknown) => {
   resetGateCache();
 };
 const baseState = () => ({ version: 1, startsAt: iso(at("05:00")), images: [], filled: {}, bypass: { count: 0, until: null, history: [] }, debts: [] as unknown[], notes: [] as unknown[], extraGatedTriggers: [] });
-const penance = (id = "p") => ({ id, at: iso(clock - 60_000), skipped: [], items: [], status: "penance", ruledAt: iso(clock - 60_000), penance: { description: "x", setAt: iso(clock - 60_000) } });
+const markerDebt = (id = "p") => ({ id, at: iso(clock - 60_000), skipped: [], items: [], status: "justified", ruledAt: iso(clock - 60_000) });
 const release = () => permitRequest({ kind: "release", thread: "t1", members: [], shas: [] });
 const lookup = () => permitRequest({ kind: "lookup", members: [], shas: [] });
 const meta = { "x-codex-turn-metadata": JSON.stringify({ request_kind: "turn", thread_source: "user", turn_trigger: "composer" }) };
@@ -257,7 +257,7 @@ test("Boole M1: after an epoch whose marker the cap removed, the next hold's mar
   // A new hold: an arming save behind an open release permit.
   const permit: Permit = { id: "p1", kind: "release", shas: [], boot: self.boot, grantedAtMono: monoMs() - (PERMIT_MS - 1_000), grantedAtWall: Date.now(), by: { ...self } };
   writePermitFile({ permits: [permit] });
-  const save = testOnlyRunInternals.serialized(async () => testOnlyRunInternals.saveState({ ...(loadState() as GateState), debts: [penance() as never] } as GateState));
+  const save = testOnlyRunInternals.serialized(async () => testOnlyRunInternals.saveState({ ...(loadState() as GateState), startsAt: iso(at("00:00")), debts: [markerDebt() as never] } as GateState));
   try {
     await until(() => !!permitFile().hold, 3_000, "the marker");
     expect(await lookup()).toMatchObject({ ok: false, reason: "busy" });

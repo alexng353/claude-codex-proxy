@@ -601,9 +601,9 @@ describe("I rows: parts and credit (§7)", () => {
     expect(disk().images).toHaveLength(1);
     expect(classified).toBe(1);
   });
-  test("I-6: a proof credited while another debt locks → credited, held; its re-decision keeps the first line", async () => {
+  test("I-6: a proof credited while an overdue shower locks → credited, held; its re-decision keeps the first line", async () => {
     verdict = teeth;
-    put(baseState({ debts: [{ id: "p", at: iso(clock - 60_000), skipped: [], items: [], status: "penance", ruledAt: iso(clock - 60_000), penance: { description: "x", setAt: iso(clock - 60_000) } }] }));
+    put(baseState({ startsAt: iso(clock - 86_400_000) }));
     const first = (await admit(withImage("d1", "p1"))) as { action: string; held: boolean; parts: Array<{ kind: string; credit: { line?: string } }> };
     expect(first).toMatchObject({ action: "respond", held: true, parts: [{ kind: "withheld", credit: { result: "accepted" } }] });
     const again = (await admit(withImage("d1", "p1", "", { generation: 1 }))) as typeof first;

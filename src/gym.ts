@@ -830,7 +830,7 @@ export function reschedulePlan(gym: GymState, id: string, startIso: string, now:
 
 /**
  * Skips a plan: it is never a miss and never locks, whether or not it has started. Callers
- * are a justified ruling (resolveDebt/reviseDebt, `debtId` set) or an agent relaying Alex
+ * are a justified ruling (resolveDebt, `debtId` set) or an agent relaying Alex
  * (POST /hygiene/skip, gym_plan_skip): who and why are required and kept on the plan.
  * Idempotent: skipping a skipped plan keeps the first record.
  */

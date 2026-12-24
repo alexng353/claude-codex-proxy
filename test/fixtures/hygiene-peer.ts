@@ -8,7 +8,7 @@
  * - `flush`: the gate's flushWakes (re-queues a bedtime request), then blocks at its run's
  *   DONE after the rename (PEER_READY written), waiting to be SIGKILLed;
  * - `turn`: one Codex turn in PEER_THREAD with text PEER_TEXT, blocked at DONE the same way.
- * - `saves` (dhg3 M2, P-8/P-16/P-16b): queues PEER_SAVES arming saves (an open penance each,
+ * - `saves` (dhg3 M2, P-8/P-16/P-16b): queues PEER_SAVES arming saves (an open overdue photo each,
  *   ids b1, b2 ...) on this copy's `serialized` queue at once. With PEER_PAUSE=save each save
  *   pauses at its start: it writes `${PEER_READY}.<n>` and waits for `${PEER_RESUME}.<n>`.
  *   PEER_READY is written when the queue is empty.
@@ -91,10 +91,10 @@ if (mode === "settle") {
   const save = (i: number) =>
     testOnlyRunInternals.serialized(async () => {
       const state = loadState() as GateState;
-      const debt = { id: `b${i + 1}`, at: iso(clock - 60_000), skipped: [], items: [], status: "penance", ruledAt: iso(clock - 60_000), penance: { description: "x", setAt: iso(clock - 60_000) } };
+      const debt = { id: `b${i + 1}`, at: iso(clock - 60_000), skipped: [], items: [], status: "justified", ruledAt: iso(clock - 60_000) };
       ours = true;
       try {
-        testOnlyRunInternals.saveState({ ...state, debts: [...state.debts, debt as never] });
+        testOnlyRunInternals.saveState({ ...state, startsAt: iso(clock - 86_400_000), debts: [...state.debts, debt as never] });
       } finally {
         ours = false;
       }

@@ -316,7 +316,7 @@ describe("gate decisions", () => {
   });
 });
 
-describe("BYPASS, debt and penance", () => {
+describe("BYPASS and debt", () => {
   test("BYPASS opens for an hour, counts, and the next turn carries a byte-stable note", async () => {
     const bypass = await decide(request([env, user(BYPASS)]));
     expect(text(bypass)).toBe("🚪 bypass #1: gate open until 07:00. Your next turn will ask why.");
@@ -347,41 +347,7 @@ describe("BYPASS, debt and penance", () => {
     expect(gateStatus().bypass.count).toBe(0);
   });
 
-  test("an unjustified ruling sets a penance that the classifier must match", async () => {
-    await decide(request([env, user(BYPASS)]));
-    const ruling = await handleRequest(
-      new Request("http://localhost/hygiene/debt/2026-10-08-1/resolve", {
-        method: "POST",
-        body: JSON.stringify({ verdict: "unjustified", reason: "just lazy", penance: "photo of you on a walk outside" }),
-      }),
-    );
-    expect(ruling.status).toBe(200);
-    const twice = await handleRequest(
-      new Request("http://localhost/hygiene/debt/2026-10-08-1/resolve", { method: "POST", body: JSON.stringify({ verdict: "justified" }) }),
-    );
-    expect(twice.status).toBe(409);
-    clock = at(DAY, "07:30");
-    const locked = text(await decide(request([env, user("hi")])));
-    expect(locked).toContain("penance photo: photo of you on a walk outside");
-    let asked: unknown;
-    setGateDeps({
-      now: () => clock,
-      bypassWords,
-      dhash: async () => null,
-      captureTime: async () => null,
-      classify: async (_image, wanted) => {
-        asked = wanted;
-        return verdicts.shift()!;
-      },
-    });
-    verdicts.push({ kind: "teeth", confidence: 0.9, reason: "ok" }, { kind: "penance", confidence: 0.9, reason: "outdoors" });
-    await decide(request([env, user({ photo: "teeth" })]));
-    expect((await decide(request([env, user({ photo: "walk" })]))).action).toBe("forward");
-    expect(asked).toEqual({ kinds: ["shower", "penance"], penance: "photo of you on a walk outside" });
-    expect(gateStatus()).toMatchObject({ state: "clear", openDebts: [] });
-  });
-
-  test("a justified ruling closes the debt with no penance", async () => {
+  test("a justified ruling closes the debt", async () => {
     await decide(request([env, user(BYPASS)]));
     const ruling = await handleRequest(
       new Request("http://localhost/hygiene/debt/2026-10-08-1/resolve", { method: "POST", body: JSON.stringify({ verdict: "justified", reason: "fire alarm" }) }),
@@ -391,110 +357,6 @@ describe("BYPASS, debt and penance", () => {
     clock = at(DAY, "06:10");
     const next = await decide(request([env, user(BYPASS), assistant("ok"), user("go")]));
     expect(JSON.stringify(next)).not.toContain("hygiene-gate-note");
-  });
-
-  const teethPenance = async () => {
-    await decide(request([env, user(BYPASS)]));
-    const ruling = await handleRequest(
-      new Request("http://localhost/hygiene/debt/2026-10-08-1/resolve", {
-        method: "POST",
-        body: JSON.stringify({ verdict: "unjustified", reason: "reflex", penance: "Photo of you brushing your teeth before bed" }),
-      }),
-    );
-    expect(ruling.status).toBe(200);
-  };
-
-  test("a penance that asks for teeth takes a teeth photo while the teeth slot isn't due (Nov 4 01:23)", async () => {
-    await teethPenance();
-    let asked: { kinds: string[]; penance?: string } | undefined;
-    setGateDeps({
-      now: () => clock,
-      bypassWords,
-      dhash: async () => null,
-      captureTime: async () => null,
-      classify: async (_image, wanted) => {
-        asked = wanted;
-        return verdicts.shift()!;
-      },
-    });
-    // The first photo fills morning teeth; the second is classified as teeth again, the way the
-    // classifier answered at 01:23 ("nothing visible shows it is before bed, so it is not penance").
-    verdicts.push(
-      { kind: "teeth", confidence: 0.95, reason: "brushing" },
-      { kind: "teeth", confidence: 0.95, reason: "nothing shows it is before bed, so not penance" },
-    );
-    clock = at(DAY, "06:20");
-    await decide(request([env, user({ photo: "teeth-1" })]));
-    clock = at(DAY, "07:30");
-    const second = await decide(request([env, user("done", { photo: "teeth-2" })]));
-    // Teeth is not among the kinds asked for: only the penance can take this photo.
-    expect(asked).toEqual({ kinds: ["shower", "penance"], penance: "Photo of you brushing your teeth before bed" });
-    expect(second.action).toBe("forward");
-    expect(gateStatus()).toMatchObject({ state: "clear", openDebts: [] });
-    const state = JSON.parse(await readFile(process.env.HYGIENE_GATE_STATE!, "utf8"));
-    expect(state.debts[0]).toMatchObject({ status: "paid" });
-    expect(state.images.at(-1)).toMatchObject({ kind: "penance", verdict: "accepted", slot: "penance/2026-10-08-1" });
-  });
-
-  test("a photo the gate wrongly refused can be credited for the penance, once, from its stored verdict", async () => {
-    await teethPenance();
-    clock = at(DAY, "07:30");
-    const path = process.env.HYGIENE_GATE_STATE!;
-    const raw = JSON.parse(await readFile(path, "utf8"));
-    const refused = (sha: string, kind: string, extra: Record<string, unknown> = {}) => ({
-      sha256: sha.repeat(64),
-      dhash: null,
-      at: new Date(clock - 60_000).toISOString(),
-      source: { thread: "cairn", key: sha },
-      kind,
-      verdict: "rejected",
-      reason: "not penance",
-      confidence: 0.95,
-      ...extra,
-    });
-    raw.images.push(
-      refused("a", "teeth"),
-      refused("b", "shower"),
-      refused("d", "teeth", { at: new Date(clock - 25 * 3_600_000).toISOString() }),
-      refused("e", "teeth", { at: new Date(at(DAY, "05:30")).toISOString() }),
-      refused("f", "teeth", { confidence: 0.3 }),
-      refused("9", "teeth", { confidence: undefined }),
-      refused("8", "teeth", { at: "not a time" }),
-    );
-    await writeFile(path, JSON.stringify(raw));
-    resetGateCache();
-    const credit = (sha: string, body: unknown) =>
-      handleRequest(new Request(`http://localhost/hygiene/images/${sha.repeat(64)}/credit-penance`, { method: "POST", body: JSON.stringify(body) }));
-    const reason = { by: "test", reason: "refused by the penance matcher bug" };
-    expect((await credit("a", {})).status).toBe(400);
-    expect((await credit("c", reason)).status).toBe(404);
-    expect((await credit("b", reason)).status).toBe(409);
-    // More than 24 h old, sent before the penance was set, not clear enough, no confidence kept, bad time.
-    for (const sha of ["d", "e", "f", "9", "8"]) expect((await credit(sha, reason)).status).toBe(409);
-    expect(gateStatus().openDebts).toHaveLength(1);
-    const ok = await credit("a", reason);
-    expect(ok.status).toBe(200);
-    expect(await ok.json()).toMatchObject({ ok: true, debt: "2026-10-08-1", slot: "penance/2026-10-08-1" });
-    expect(gateStatus().openDebts).toEqual([]);
-    const state = JSON.parse(await readFile(path, "utf8"));
-    const record = state.images.find((r: { sha256: string }) => r.sha256 === "a".repeat(64));
-    expect(record).toMatchObject({
-      verdict: "accepted",
-      slot: "penance/2026-10-08-1",
-      credited: { by: "test", reason: "refused by the penance matcher bug", at: new Date(clock).toISOString() },
-    });
-    // A credited bathroom photo stays out of the chats it was sent in.
-    expect(record.manual).toBeUndefined();
-    expect(isWithheld(record)).toBe(true);
-    // Paid now, not at the photo's time.
-    expect(state.debts[0]).toMatchObject({ status: "paid", penance: { paidAt: new Date(clock).toISOString() } });
-    expect((await credit("a", reason)).status).toBe(409);
-    // Bubble hears of the credit once, with who credited it.
-    clock += 2 * 60_000;
-    await flushWakes();
-    expect(notices).toHaveLength(1);
-    expect(notices[0].text).toStartWith("credited: penance (");
-    expect(notices[0].text).toContain(" 07:29, credited by test; still due: morning teeth photo");
   });
 
   test("a photo credited by 2583b55 (marked manual) is moved to credited on load, so it is withheld again", async () => {
@@ -518,52 +380,6 @@ describe("BYPASS, debt and penance", () => {
     expect(record.manual).toBeUndefined();
     expect(record.credited).toEqual({ by: "gym-gate", reason: "matcher bug", at: "2026-10-08T13:00:00.000Z" });
     expect(isWithheld(record)).toBe(true);
-  });
-
-  test("a penance can be revised to justified within 12 h, with a reason; the old verdict is kept", async () => {
-    const post = (path: string, body: unknown) =>
-      handleRequest(new Request(`http://localhost/hygiene/debt/${path}`, { method: "POST", body: JSON.stringify(body) }));
-    await decide(request([env, user(BYPASS)]));
-    // Nothing to revise yet: an open debt is ruled with resolve.
-    expect((await post("2026-10-08-1/revise", { verdict: "justified", reason: "x" })).status).toBe(409);
-    expect((await post("2026-10-08-1/resolve", { verdict: "unjustified", reason: "too cold", penance: "photo outside on Broadway" })).status).toBe(200);
-    clock = at(DAY, "07:30");
-    expect(text(await decide(request([env, user("hi")])))).toContain("penance photo: photo outside on Broadway");
-
-    // Leniency only, and a reason is required.
-    expect((await post("2026-10-08-1/revise", { verdict: "unjustified", reason: "x", penance: "y" })).status).toBe(400);
-    expect((await post("2026-10-08-1/revise", { verdict: "justified" })).status).toBe(400);
-    expect((await post("2026-10-08-1/revise", { verdict: "justified", reason: "   " })).status).toBe(400);
-    expect((await post("nope/revise", { verdict: "justified", reason: "x" })).status).toBe(404);
-
-    const revised = await post("2026-10-08-1/revise", { verdict: "justified", reason: "sunrise 08:03, cough" });
-    expect(revised.status).toBe(200);
-    const debt = (await revised.json()).debt;
-    expect(debt).toMatchObject({ status: "justified", reason: "sunrise 08:03, cough" });
-    expect(debt.penance).toBeUndefined();
-    expect(debt.history).toEqual([
-      expect.objectContaining({ status: "penance", reason: "too cold", penance: expect.objectContaining({ description: "photo outside on Broadway" }) }),
-    ]);
-    expect(gateStatus().openDebts).toEqual([]);
-    expect(text(await decide(request([env, user({ photo: "teeth" })])))).not.toContain("penance");
-    // Once justified it can't be revised again.
-    expect((await post("2026-10-08-1/revise", { verdict: "justified", reason: "again" })).status).toBe(409);
-  });
-
-  test("a ruling older than 12 h can't be revised", async () => {
-    await decide(request([env, user(BYPASS)]));
-    await handleRequest(
-      new Request("http://localhost/hygiene/debt/2026-10-08-1/resolve", {
-        method: "POST",
-        body: JSON.stringify({ verdict: "unjustified", reason: "lazy", penance: "walk photo" }),
-      }),
-    );
-    clock += 12 * 3_600_000 + 60_000;
-    const late = await handleRequest(
-      new Request("http://localhost/hygiene/debt/2026-10-08-1/revise", { method: "POST", body: JSON.stringify({ verdict: "justified", reason: "late" }) }),
-    );
-    expect(late.status).toBe(409);
-    expect(gateStatus().openDebts.map((d: { status: string }) => d.status)).toEqual(["penance"]);
   });
 
   test("accepted photos are archived privately; the state file holds no image data", async () => {
@@ -1012,33 +828,6 @@ describe("held messages wake their chat when the gate unlocks", () => {
     expect((await cairnTeeth("cairn-teeth")).result).toBe("pass");
     await flushWakes();
     expect(wakes).toHaveLength(1);
-  });
-
-  test("revising the penance that held a chat wakes it; a paid penance can't be revised", async () => {
-    const path = process.env.HYGIENE_GATE_STATE!;
-    const s = JSON.parse(await readFile(path, "utf8"));
-    s.filled = { ...(s.filled ?? {}), [`${DAY}/morning-teeth`]: new Date(at(DAY, "05:30")).toISOString() };
-    const ruled = new Date(at(DAY, "06:00")).toISOString();
-    s.debts = [
-      { id: "d1", at: ruled, skipped: [], status: "penance", reason: "too cold", ruledAt: ruled, penance: { description: "walk photo", setAt: ruled } },
-      { id: "d2", at: ruled, skipped: [], status: "paid", ruledAt: ruled, penance: { description: "x", setAt: ruled, paidAt: ruled } },
-    ];
-    await writeFile(path, JSON.stringify(s));
-    resetGateCache();
-    clock = at(DAY, "06:20");
-    const held = await decide(request([env, user("plan my day")], "composer", { prompt_cache_key: OTHER }));
-    expect(text(held)).toContain("penance photo: walk photo");
-    clock = at(DAY, "06:40");
-    const post = (id: string, body: string) =>
-      handleRequest(new Request(`http://localhost/hygiene/debt/${id}/revise`, { method: "POST", body }));
-    expect((await post("d2", JSON.stringify({ verdict: "justified", reason: "x" }))).status).toBe(409);
-    expect((await post("d1", "null")).status).toBe(400);
-    expect((await post("d1", JSON.stringify({ verdict: "justified", reason: "sunrise 08:03" }))).status).toBe(200);
-    expect(gateStatus()).toMatchObject({ state: "clear", openDebts: [] });
-    await flushWakes();
-    expect(wakes).toHaveLength(1);
-    expect(wakes[0].thread).toBe(OTHER);
-    expect(wakes[0].text).toContain("plan my day");
   });
 
   test("an unlock with nothing held posts nothing", async () => {
@@ -1532,49 +1321,10 @@ describe("Cairn API", () => {
     expect(await reviews.json()).toMatchObject({ reviews: [], pending: 1 });
   });
 
-  test("a penance photo sent from Cairn pays the penance; a revised one isn't due", async () => {
-    const path = process.env.HYGIENE_GATE_STATE!;
-    const raw = JSON.parse(await readFile(path, "utf8"));
-    const ruled = new Date(clock - 3_600_000).toISOString();
-    raw.debts = [
-      { id: "d1", at: ruled, skipped: [], status: "penance", ruledAt: ruled, penance: { description: "walk photo outside", setAt: ruled } },
-      { id: "d2", at: ruled, skipped: [], status: "penance", ruledAt: ruled, penance: { description: "ten pushups", setAt: ruled } },
-    ];
-    await writeFile(path, JSON.stringify(raw));
-    resetGateCache();
-    let asked: unknown;
-    setGateDeps({
-      now: () => clock,
-      bypassWords,
-      dhash: async () => null,
-      captureTime: async (bytes) => exif[bytes.toString("utf8")] ?? null,
-      classify: async (_image, wanted) => {
-        asked = wanted;
-        return verdicts.shift()!;
-      },
-    });
-    exif["penance-photo"] = clock - 60_000;
-    verdicts.push({ kind: "penance", confidence: 0.95, reason: "outdoors" });
-    const paid = (await (await submit("penance", "penance-photo")).json()) as any;
-    expect(paid).toMatchObject({ result: "pass", verdict: "accepted", slot: "penance/d1" });
-    // Judged against the oldest open penance's own description, and nothing else filled.
-    expect(asked).toEqual({ kinds: ["penance"], penance: "walk photo outside" });
-    expect(paid.gate.open_debts.map((d: any) => d.id)).toEqual(["d2"]);
-    const state = JSON.parse(readFileSync(path, "utf8"));
-    expect(state.debts[0].penance.paidAt).toBeString();
-    expect(Object.keys(state.filled).filter((s) => !s.startsWith("penance/"))).toEqual(
-      Object.keys(raw.filled ?? {}).filter((s) => !s.startsWith("penance/")),
-    );
-
-    // Revised away: no penance is open, so another photo is not due.
-    const revised = await handleRequest(
-      new Request("http://localhost/hygiene/debt/d2/revise", { method: "POST", body: JSON.stringify({ verdict: "justified", reason: "new facts" }) }),
-    );
-    expect(revised.status).toBe(200);
-    exif["penance-again"] = clock - 60_000;
-    const again = (await (await submit("penance", "penance-again")).json()) as any;
-    expect(again.result).toBe("fail");
-    expect(again.verdict).toBe("not_due");
+  test("legacy Cairn proof is rejected before classification", async () => {
+    const response = await submit("penance", "obsolete");
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ error: "no penance is owed" });
   });
 
   test("auth: no token, unknown token and agent devices are refused; a down relay is 503", async () => {

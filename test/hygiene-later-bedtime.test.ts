@@ -246,13 +246,9 @@ describe("a LATER for last night's photos moves tonight's whole-phone lock", () 
     expect((await getStatus()).bedtime_full_from).toBe(iso(at(NIGHT, "00:45")));
   });
 
-  // R2-L2: "once your other photos are in" only for photos still owed, not a penance, and not while
-  // a bypass has the gate open.
   test("the other-photos wording counts only owed photos, and not while a bypass is open", async () => {
-    await writeState({
-      debts: [{ id: "d0", at: iso(at(NIGHT, "00:01")), skipped: [], status: "penance", penance: { description: "ten pushups", setAt: iso(at(NIGHT, "00:02")) } }],
-    });
-    expect(await say("LATER 00:45")).toContain(`${phone("00:45")}\n`);
+    await writeState({});
+    expect(await say("LATER 00:45")).toEndWith(phone("00:45"));
     await writeState({ bypass: { count: 1, until: iso(at(NIGHT, "00:40")), history: [] } });
     expect(await say("MOVE shower 00:30")).toContain(phone("00:30"));
   });
