@@ -11,15 +11,26 @@
  *    `\t` or `\u00XX`, which decodes back to the same character.
  *
  * Either one shows the model typed the call as raw text, not as JSON, and that holds
- * for every string in it. So a call is repaired only when its whole argument text
- * holds no valid escape at all, in any string (`\"` `\\` `\/` `\b` `\f` `\n` `\r`
- * `\t`, `\u` plus four hex digits; the escaped quote counts too). In raw text those
- * were meant raw, and decoding them would run a different command: `reports\note`
- * would split at a newline, in the string that needs a repair (PAJR-H1) or in a
- * sibling such as cmd beside a justification holding `\$` (PAJR-H2). A call that
- * needs a repair and holds a valid escape anywhere has two readings, so it passes
- * through byte-identical for Codex to reject, as before. Then every repair has
- * exactly one reading: a lone backslash is itself, a raw control character is itself.
+ * for every string in it. So a call is refused when its argument text holds, in any
+ * string, an escape that reads two ways: `\\` `\/` `\n` `\r` `\t`, or `\u` plus four
+ * hex digits. In raw text those were meant raw, and decoding them would run a
+ * different command: `reports\note` would split at a newline, in the string that
+ * needs a repair (PAJR-H1) or in a sibling such as cmd beside a justification
+ * holding `\$` (PAJR-H2). Such a call passes through byte-identical for Codex to
+ * reject, as before.
+ *
+ * Two escapes read only one way and no longer refuse a call (pjzn: 478 of the 604
+ * failures recorded Dec 18-25 were refused for them alone):
+ *
+ * - `\"` is a quote. Text that holds a raw quote in a string cannot be a string at
+ *   all, so the model escaped it on purpose; it is kept as written.
+ * - `\b` and `\f`, beside at least one lone backslash, are a regex word boundary or
+ *   a printf escape typed raw (`grep 'foo\b\|bar'`), never a backspace or form
+ *   feed. They are doubled like a lone backslash. Without a lone backslash nothing
+ *   shows the call was typed raw, so they still refuse it.
+ *
+ * Then every repair has exactly one reading: a backslash is itself unless it escapes
+ * a quote, and a raw control character is itself.
  *
  * Only string contents change; whitespace between tokens is valid JSON already.
  * Anything else (an unescaped quote, truncation) has no single reading and is left
@@ -34,54 +45,87 @@ export type ArgsRepairKind = "escape" | "control" | "escape+control";
 
 const BACKSLASH = 0x5c;
 const QUOTE = 0x22;
-const SIMPLE_ESCAPES = new Set(['"', "\\", "/", "b", "f", "n", "r", "t"]);
+/** Valid JSON escapes whose raw reading differs from their decoded one. */
+const TWO_READINGS = new Set(["\\", "/", "n", "r", "t"]);
+/** Valid JSON escapes that, beside a lone backslash, were typed raw (regex, printf). */
+const RAW_BESIDE_LONE = new Set(["b", "f"]);
 const HEX4 = /^[0-9a-fA-F]{4}$/;
+
+type Piece = "lone" | "rawLetter";
 
 /**
  * The repaired text and what changed, or undefined when there is nothing to repair
- * or the call also holds a valid escape anywhere (it then stays as written).
+ * or the call also holds an escape with two readings (it then stays as written).
  */
 export function repairJsonStrings(text: string): { text: string; escapes: number; controls: number } | undefined {
-  let out = "";
-  let escapes = 0;
+  // First pass: classify every backslash, so the decision is call-wide.
+  const pieces = new Map<number, Piece>();
+  let lone = 0;
+  let rawLetters = 0;
   let controls = 0;
-  let valid = 0;
+  let ambiguous = 0;
   let inString = false;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (!inString) {
+      if (code === QUOTE) inString = true;
+      continue;
+    }
+    if (code === QUOTE) inString = false;
+    else if (code === BACKSLASH) {
+      const next = text[i + 1];
+      if (next === '"') i++;
+      else if (next !== undefined && TWO_READINGS.has(next)) {
+        ambiguous++;
+        i++;
+      } else if (next !== undefined && RAW_BESIDE_LONE.has(next)) {
+        pieces.set(i, "rawLetter");
+        rawLetters++;
+        i++;
+      } else if (next === "u" && HEX4.test(text.slice(i + 2, i + 6))) {
+        ambiguous++;
+        i += 5;
+      } else {
+        // A literal backslash; what follows is read on its own next iteration.
+        pieces.set(i, "lone");
+        lone++;
+      }
+    } else if (code < 0x20) controls++;
+  }
+  if (lone + controls === 0 || ambiguous > 0) return undefined;
+  // backslash-b/f read raw only where a lone backslash shows the call was typed raw.
+  if (rawLetters > 0 && lone === 0) return undefined;
+
+  // Second pass: double each lone backslash and raw backslash-b/f, escape controls.
+  let out = "";
+  inString = false;
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]!;
     const code = ch.charCodeAt(0);
     if (!inString) {
       if (code === QUOTE) inString = true;
       out += ch;
-      continue;
-    }
-    if (code === QUOTE) {
+    } else if (code === QUOTE) {
       inString = false;
       out += ch;
     } else if (code === BACKSLASH) {
-      const next = text[i + 1];
-      if (next !== undefined && SIMPLE_ESCAPES.has(next)) {
-        out += ch + next;
-        valid++;
+      const piece = pieces.get(i);
+      if (piece === "lone") out += "\\\\";
+      else if (piece === "rawLetter") {
+        out += "\\\\" + text[i + 1];
         i++;
-      } else if (next === "u" && HEX4.test(text.slice(i + 2, i + 6))) {
-        out += text.slice(i, i + 6);
-        valid++;
-        i += 5;
       } else {
-        // A literal backslash; what follows is read on its own next iteration.
-        out += "\\\\";
-        escapes++;
+        // A kept escape: an escaped quote (the only kind left once ambiguous is 0).
+        out += ch + text[i + 1];
+        i++;
       }
     } else if (code < 0x20) {
       out += code === 0x0a ? "\\n" : code === 0x09 ? "\\t" : `\\u${code.toString(16).padStart(4, "0")}`;
-      controls++;
     } else {
       out += ch;
     }
   }
-  if (escapes + controls === 0 || valid > 0) return undefined;
-  return { text: out, escapes, controls };
+  return { text: out, escapes: lone + rawLetters, controls };
 }
 
 /**
