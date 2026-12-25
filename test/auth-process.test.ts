@@ -26,6 +26,8 @@ async function until(file: string) {
   expect(existsSync(file)).toBe(true);
 }
 const modulePath = join(import.meta.dir, '../src/auth-health.ts');
+// These tests are about the warning transport; the ledger has its own (auth-reminder.test.ts).
+const quietLedger = { find: async () => 'T1', open: async () => 'T1', close: async () => true };
 function run(source: string, name: string) {
   const file = join(root, name + '.ts'); writeFileSync(file, source);
   return Bun.spawn([process.execPath, file], { env: process.env, stdout: 'pipe', stderr: 'pipe' });
@@ -96,8 +98,8 @@ test('real sender adapter sends as a script and removes thread identity', async 
     captured = { args, env: options.env };
     return { exited: Promise.resolve(0), kill() {} };
   };
-  try { const stop = startAuthWarnings(); await stop(); expect(called).toBe(1);
-    expect(captured!.args.slice(-4)).toEqual(['--from', 'claude-codex-proxy', 'today', '-']);
+  try { const stop = startAuthWarnings(undefined, undefined, quietLedger); await stop(); expect(called).toBe(1);
+    expect(captured!.args.slice(-6)).toEqual(['--from', 'claude-codex-proxy', '--client-message-id', `claude-codex-proxy-auth-${authIncidentId(account)}`, 'today', '-']);
     expect(captured!.args[0]).toBe(process.env.TODAY_DAEMON_BIN!);
     expect(captured!.env.CODEX_THREAD_ID).toBeUndefined();
     for (const key of stripped) expect(captured!.env[key]).toBeUndefined(); }
@@ -173,7 +175,8 @@ test('legacy name-keyed incidents and delivery history migrate without losing de
     lastSent:{at:Date.now(),credentials:'legacy'}}}));
   expect(authIncidentId(account)).toBe('old-id');
   let sends = 0;
-  await flushAuthWarnings(async () => { sends++; return true; });
+  // An hour into the old incident: no reminder is due, so any send would be a resend.
+  await flushAuthWarnings(async () => { sends++; return true; }, undefined, { now: Date.parse('2026-10-28T01:00:00Z'), ledger: quietLedger });
   expect(sends).toBe(0);
   checkAuthExpiry(account);
   const state = JSON.parse(readFileSync(file,'utf8'));
@@ -390,7 +393,7 @@ process.exit(existsSync(root + '/fail-ssh') ? 1 : 0);
   return () => existsSync(join(root, 'ssh-calls'))
     ? readFileSync(join(root, 'ssh-calls'), 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
 }
-async function flushRealSender() { await startAuthWarnings()(); }
+async function flushRealSender() { await startAuthWarnings(undefined, undefined, quietLedger)(); }
 
 test('no Today thread falls back over SSH and persists delivery once', async () => {
   const account = setup(); markAuthFailed(account);
@@ -400,7 +403,7 @@ test('no Today thread falls back over SSH and persists delivery once', async () 
   await flushRealSender();
   expect(calls()).toHaveLength(1);
   expect(calls()[0].args.slice(0, 6)).toEqual(['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '--', 'forge']);
-  expect(calls()[0].args[6]).toContain('--from claude-codex-proxy today -');
+  expect(calls()[0].args[6]).toContain(`--from claude-codex-proxy --client-message-id claude-codex-proxy-auth-${authIncidentId(account)} today -`);
   expect(calls()[0].args[6]).toContain('env -u CODEX_THREAD_ID');
   expect(calls()[0].args[6]).toContain('--socket "/run/user/$(id -u)/today/daemon.sock"');
   expect(calls()[0].thread).toBeUndefined();

@@ -1,16 +1,22 @@
 import { accountToken } from "./account-token";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { hostname, homedir } from "node:os";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import { listAccounts, type Account } from "./accounts";
+import { readOutage, removeOutage, todayLedger, writeOutage, type AuthLedger, type Outage } from "./auth-ledger";
 import { tryLock, unlock, withLock } from "./filelock";
 import { stateDir } from "./sessions";
-import { STRIPPED_ENV } from "./claude-env";
+import { runCli, todayDaemonBin, todaySocket } from "./today-cli";
 
-type FailureIncident = { id: string; since: string; delivered?: boolean; credentialsVersion?: string };
+export { todayLedger, type AuthLedger } from "./auth-ledger";
+
+/** reminded: the last reminder slot delivered for this incident (see reminderSlot). */
+type FailureIncident = { id: string; since: string; delivered?: boolean; credentialsVersion?: string; reminded?: number };
 type ExpiryIncident = FailureIncident & { expiresAt: number; authMode?: "token" | "login"; version?: string };
 type Delivery = { at: number; credentials: string | undefined; expiresAt?: number };
+/** A delivered failure that cleared: one "restored" line is owed for it. */
+type Restored = { id: string; since: string; at: number };
 type Health = {
   generation: string;
   name: string;
@@ -22,12 +28,18 @@ type Health = {
   refreshSuspectSince?: string;
   refreshSuspectVersion?: string;
   lastSent?: Partial<Record<"failure" | "expiry", Delivery>>;
+  restored?: Restored;
 };
 type State = Record<string, Health>;
-export type WarningSender = (message: string, incidentId: string) => Promise<boolean>;
+/** clientMessageId: stable per message, so a retry after a lost receipt never posts twice. */
+export type WarningSender = (message: string, clientMessageId: string) => Promise<boolean>;
 const THREE_DAYS = 3 * 86400_000;
 const SIX_HOURS = 6 * 3600_000;
+const HOUR = 3600_000;
+const DAY = 86400_000;
 const REFRESH_BUFFER = 5 * 60_000;
+const KEY = "claude-codex-proxy-auth";
+const KEY_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const key = (account: Pick<Account, "name" | "dir">) => JSON.stringify([account.name, account.dir]);
 function path() { return join(stateDir(), "account-auth.json"); }
 function readState(): State {
@@ -161,7 +173,11 @@ export function clearAuthIncident(account: Account, observedId: string | undefin
     return update((state) => {
       const health = state[key(account)];
       if (health?.failure && health.failure.id !== observedId) return false;
-      if (health) delete health.failure;
+      if (health?.failure) {
+        // An undelivered flap incident leaves an older owed line in place.
+        if (health.failure.delivered) health.restored = { id: health.failure.id, since: health.failure.since, at: Date.now() };
+        delete health.failure;
+      }
       return true;
     });
   } catch { console.error("Unable to clear account authentication state"); return false; }
@@ -220,26 +236,84 @@ export function authHealth(account: Account) {
     refreshTokenExpiresAt: credentials.refreshTokenExpiresAt };
 }
 const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
-function warningText(machine: string, account: Account, incident: FailureIncident | ExpiryIncident): string {
+function loginCommand(account: Account): string {
+  return account.isDefault && process.env.CLAUDE_CONFIG_DIR === undefined
+    ? "claude" : `CLAUDE_CONFIG_DIR=${quote(account.dir)} claude`;
+}
+/**
+ * Failure reminders: slot 0 is the first warning, slot 1 is due at 12 h, and
+ * slot n >= 2 at (n - 1) days. Only the current slot is ever sent.
+ */
+function reminderSlot(since: string, now: number): number {
+  const elapsed = now - Date.parse(since);
+  return elapsed >= 12 * HOUR ? 1 + Math.floor(elapsed / DAY) : 0;
+}
+function hoursSince(since: string, now: number): number {
+  return Math.max(0, Math.floor((now - Date.parse(since)) / HOUR));
+}
+type Machine = { name: string; down: boolean; taskId?: string };
+function machineLine(machine: Machine, reminder: boolean): string {
+  if (machine.down) return ` ${machine.name} has no working Claude account${machine.taskId ? ` (ledger ${machine.taskId})` : ""}.`;
+  return reminder ? ` Other accounts on ${machine.name} still work.` : "";
+}
+function warningText(machine: Machine, account: Account, incident: FailureIncident | ExpiryIncident, now: number, reminder = false): string {
+  const name = machine.name;
   const token = credentialStatus(account).authMode === "token";
   const reason = "expiresAt" in incident
     ? `${token ? "setup token" : "refresh token"} expires at ${new Date(incident.expiresAt).toISOString()} (within ${token ? 14 : 3} days)`
+    : reminder ? `authentication has failed for ${hoursSince(incident.since, now)} h (since ${incident.since})`
     : `authentication failed since ${incident.since}`;
-  const command = account.isDefault && process.env.CLAUDE_CONFIG_DIR === undefined
-    ? "claude" : `CLAUDE_CONFIG_DIR=${quote(account.dir)} claude`;
-  if (token) return `[from claude-codex-proxy, ${machine}] Claude proxy on ${machine}: account ${account.name} ${reason}. On ${machine}, run \`${command} setup-token\` and replace this account’s oauth-token (mode 600) and expiry metadata.`;
-  return `[from claude-codex-proxy, ${machine}] Claude proxy on ${machine}: account ${account.name} ${reason}. On ${machine}, run \`${command}\`, then /login.`;
+  const command = loginCommand(account);
+  const head = `[from claude-codex-proxy, ${name}] ${reminder ? "Reminder: " : ""}Claude proxy on ${name}: account ${account.name} ${reason}.`
+    + ("expiresAt" in incident ? "" : machineLine(machine, reminder));
+  if (token) return `${head} On ${name}, run \`${command} setup-token\` and replace this account’s oauth-token (mode 600) and expiry metadata.`;
+  return `${head} On ${name}, run \`${command}\`, then /login.`;
+}
+function signInQuestion(machine: string): string {
+  // No timestamps: the exact text is how a lost receipt finds its own row.
+  return `Sign in to Claude on ${machine}: every Claude account there fails authentication. Run \`claude\`, then /login.`;
+}
+function signInRecommendation(machine: string, accounts: Account[]): string {
+  return `On ${machine}: ` + accounts.map((account) => credentialStatus(account).authMode === "token"
+    ? `${account.name}: \`${loginCommand(account)} setup-token\`, then replace its oauth-token`
+    : `${account.name}: \`${loginCommand(account)}\`, then /login`).join("; ") + ".";
 }
 const sending = new Set<string>();
 const delivered = new Set<string>();
 const deliveryFailureLogged = new Set<string>();
 const lastSent = new Map<string, Delivery & { generation: string }>();
-/** Sender accepts the incident ID so a future idempotent Today CLI can use it directly. */
-export async function flushAuthWarnings(send: WarningSender, machine = hostname()): Promise<void> {
+const ledgerFailureLogged = new Set<string>();
+function logOnce(seen: Set<string>, id: string, message: string): void {
+  if (seen.has(id)) return;
+  seen.add(id);
+  console.error(message);
+}
+function allDown(state: State, accounts = listAccounts()): boolean {
+  return accounts.length > 0 && accounts.every((account) => state[key(account)]?.failure);
+}
+export type FlushOptions = { now?: number; ledger?: AuthLedger };
+export async function flushAuthWarnings(send: WarningSender, machine = hostname(), options: FlushOptions = {}): Promise<void> {
+  const now = options.now ?? Date.now();
   mkdirSync(stateDir(), { recursive: true, mode: 0o700 });
   const lease = `${path()}.sender.lock`;
   if (sending.has(lease) || !tryLock(lease, false).held) return;
   sending.add(lease);
+  // A send that fails means Today is unreachable now: the ledger waits for a later tick.
+  let todayDown = false;
+  const here = (): Machine => {
+    let down = false;
+    try { down = allDown(read()); } catch {}
+    const outage = down ? readOutage() : undefined;
+    return { name: machine, down, taskId: outage?.taskId };
+  };
+  const deliver = async (text: string, clientMessageId: string, failureId: string, what: string): Promise<boolean> => {
+    let sent = false;
+    try { sent = await send(text, clientMessageId); } catch {}
+    if (sent) { deliveryFailureLogged.delete(failureId); return true; }
+    todayDown = true;
+    logOnce(deliveryFailureLogged, failureId, `Unable to deliver account authentication ${what}; will retry`);
+    return false;
+  };
   try {
     for (const [accountKey, snapshot] of Object.entries(read())) {
       for (const kind of ["failure", "expiry"] as const) {
@@ -254,25 +328,35 @@ export async function flushAuthWarnings(send: WarningSender, machine = hostname(
         if (kind === "expiry") checkAuthExpiry(account);
         const health = read()[accountKey];
         const incident = health?.[kind];
-        if (!incident || incident.id !== candidate.id || incident.delivered || delivered.has(incident.id)) continue;
+        if (!incident || incident.id !== candidate.id) continue;
+        if (incident.delivered || delivered.has(incident.id)) {
+          // Failures only (Alex 2026-12-25, D1): an expiry warning is about a future deadline.
+          if (kind !== "failure") continue;
+          const slot = reminderSlot(incident.since, now);
+          const sentKey = `${incident.id}:r${slot}`;
+          if (slot === 0 || (incident.reminded ?? 0) >= slot || delivered.has(sentKey)) continue;
+          const text = warningText(here(), account, incident, now, true);
+          if (!await deliver(text, `${KEY}-${incident.id}-r${slot}`, sentKey,
+            `reminder for ${account.name} (incident ${incident.id})`)) continue;
+          delivered.add(sentKey);
+          safely(() => update((state) => {
+            const current = state[accountKey]?.failure;
+            if (!current || state[accountKey].generation !== health.generation || current.id !== incident.id) return;
+            current.reminded = Math.max(current.reminded ?? 0, slot);
+          }));
+          continue;
+        }
         const version = credentialStatus(account).version;
         const remembered = lastSent.get(`${path()}:${accountKey}:${kind}`);
         const previous = remembered && remembered.generation === health.generation && remembered.at > (health.lastSent?.[kind]?.at ?? 0) ? remembered : health.lastSent?.[kind];
         const expiry = "expiresAt" in incident ? incident.expiresAt : undefined;
-        if (previous && previous.credentials === version && (previous.expiresAt === undefined || previous.expiresAt === expiry) && Date.now() - previous.at < SIX_HOURS) continue;
-        let sent = false;
-        try { sent = await send(warningText(machine, account, incident), incident.id); } catch {}
-        if (!sent) {
-          if (!deliveryFailureLogged.has(incident.id)) {
-            deliveryFailureLogged.add(incident.id);
-            console.error(`Unable to deliver account authentication warning for ${account.name} (incident ${incident.id}); will retry`);
-          }
-          continue;
-        }
+        if (previous && previous.credentials === version && (previous.expiresAt === undefined || previous.expiresAt === expiry) && now - previous.at < SIX_HOURS) continue;
+        const text = warningText(here(), account, incident, now);
+        if (!await deliver(text, kind === "failure" ? `${KEY}-${incident.id}` : `${KEY}-${incident.id}-expiry`, incident.id,
+          `warning for ${account.name} (incident ${incident.id})`)) continue;
         // Even if the durable write fails, this process must not resend on every tick.
         delivered.add(incident.id);
-        deliveryFailureLogged.delete(incident.id);
-        const delivery = { at: Date.now(), credentials: version, ...(expiry !== undefined ? { expiresAt: expiry } : {}) };
+        const delivery = { at: now, credentials: version, ...(expiry !== undefined ? { expiresAt: expiry } : {}) };
         lastSent.set(`${path()}:${accountKey}:${kind}`, { ...delivery, generation: health.generation });
         safely(() => update((state) => {
           const current = state[accountKey];
@@ -282,66 +366,115 @@ export async function flushAuthWarnings(send: WarningSender, machine = hostname(
         }));
       }
     }
+    await flushRestored(machine, now, deliver);
+    if (!todayDown) await settleOutage(machine, options.ledger ?? todayLedger);
   } finally { sending.delete(lease); unlock(lease); }
 }
-async function sendTodayWarning(message: string, _incidentId: string): Promise<boolean> {
-  return sendToToday(message);
+/** One "restored" line per delivered failure that cleared, once no new failure is open. */
+async function flushRestored(
+  machine: string, now: number,
+  deliver: (text: string, clientMessageId: string, failureId: string, what: string) => Promise<boolean>,
+): Promise<void> {
+  for (const [accountKey, snapshot] of Object.entries(read())) {
+    const owed = snapshot.restored;
+    if (!owed) continue;
+    const drop = (reason?: string) => {
+      if (reason) console.error(`Dropping account authentication restored line for ${snapshot.name} (incident ${owed.id}): ${reason}`);
+      safely(() => update((state) => { if (state[accountKey]?.restored?.id === owed.id) delete state[accountKey].restored; }));
+    };
+    // A newer failure already told Alex the account is down again: the old line is moot.
+    if (snapshot.failure?.delivered || delivered.has(snapshot.failure?.id ?? "")) { drop(); continue; }
+    if (snapshot.failure) continue;
+    if (now - owed.at > DAY) { drop("undelivered for a day"); continue; }
+    const sentKey = `${owed.id}:restored`;
+    if (!delivered.has(sentKey)) {
+      const text = `[from claude-codex-proxy, ${machine}] Claude proxy on ${machine}: account ${snapshot.name} authentication restored after ${hoursSince(owed.since, owed.at)} h (failed since ${owed.since}).`;
+      if (!await deliver(text, `${KEY}-${owed.id}-restored`, sentKey, `restored line for ${snapshot.name} (incident ${owed.id})`)) continue;
+      delivered.add(sentKey);
+    }
+    drop();
+  }
+}
+/**
+ * Every account on this machine failing opens one needs_alex ledger decision;
+ * any account working again closes it. Runs under the sender lease, so the two
+ * handoff slots never race. A failed write never blocks the warnings above it.
+ */
+async function settleOutage(machine: string, ledger: AuthLedger): Promise<void> {
+  try {
+    const accounts = listAccounts();
+    const state = read();
+    // An outage this process could not write is still closed when it ends.
+    const stored = readOutage();
+    const outage = stored === undefined ? unsaved.get(stateDir()) : stored;
+    if (outage === null) {
+      logOnce(ledgerFailureLogged, "unreadable", "Unable to read auth-outage.json; leaving the ledger alone");
+      return;
+    }
+    if (allDown(state, accounts)) {
+      const question = signInQuestion(machine);
+      const since = accounts.map((a) => state[key(a)]!.failure!.since).sort()[0]!;
+      const current: Outage = outage ?? { id: crypto.randomUUID(), since, question };
+      if (!outage) save(current);
+      // Opened once per outage: a row Alex closed by hand stays closed.
+      if (current.taskId) return;
+      const found = await ledger.find(current.question);
+      if (found === null) return ledgerFailed(current.id, "look up");
+      let taskId = found;
+      if (!taskId) {
+        try { taskId = await ledger.open(current.question, signInRecommendation(machine, accounts)); } catch {}
+      }
+      if (!taskId) return ledgerFailed(current.id, "open");
+      current.taskId = taskId;
+      save(current);
+      return;
+    }
+    if (!outage) return;
+    let taskId = outage.taskId;
+    if (!taskId) {
+      const found = await ledger.find(outage.question);
+      if (found === null) return ledgerFailed(outage.id, "look up");
+      taskId = found;
+    }
+    let closed = !taskId;
+    if (taskId) try { closed = await ledger.close(taskId); } catch {}
+    if (!closed) return ledgerFailed(outage.id, `close ${taskId}`);
+    removeOutage();
+    unsaved.delete(stateDir());
+  } catch {
+    logOnce(ledgerFailureLogged, "settle", "Unable to update the Claude sign-in ledger decision; will retry");
+  }
+}
+const unsaved = new Map<string, Outage>();
+function save(outage: Outage): void {
+  try { writeOutage(outage); unsaved.delete(stateDir()); }
+  catch {
+    unsaved.set(stateDir(), { ...outage });
+    logOnce(ledgerFailureLogged, `write:${outage.id}`, "Unable to write auth-outage.json; will retry");
+  }
+}
+function ledgerFailed(outageId: string, what: string): void {
+  logOnce(ledgerFailureLogged, `${what}:${outageId}`, `Unable to ${what} the Claude sign-in ledger decision (outage ${outageId}); will retry`);
+}
+/** Keyed when the key is safe for the remote shell (always, for UUID incidents). */
+export async function sendTodayWarning(message: string, clientMessageId: string): Promise<boolean> {
+  return KEY_PATTERN.test(clientMessageId) ? sendToToday(message, clientMessageId) : sendToToday(message);
 }
 /**
  * Account order flips (account-order.ts) go to Bubble on the same path as the
  * auth warnings, keyed so a retry after a lost receipt never posts twice.
  */
 export async function sendTodayNotice(message: string, clientMessageId: string): Promise<boolean> {
-  if (!/^[A-Za-z0-9_-]{1,128}$/.test(clientMessageId)) return false;
+  if (!KEY_PATTERN.test(clientMessageId)) return false;
   return sendToToday(message, clientMessageId);
 }
 async function sendToToday(message: string, clientMessageId?: string): Promise<boolean> {
-  const { CODEX_THREAD_ID: _thread, ...env } = process.env;
-  for (const key of STRIPPED_ENV) delete env[key];
   // `--from` makes Today deliver it in the script:claude-codex-proxy envelope, so
   // the hygiene gate (which no longer exempts a bare `[from ...]` tag) lets it run.
   const deadline = Date.now() + 10_000;
-  async function run(args: string[]): Promise<{ ok: boolean; error: string }> {
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) return { ok: false, error: "" };
-    const child = Bun.spawn(args, {
-      env, stdin: new TextEncoder().encode(message), stdout: "ignore", stderr: "pipe",
-    });
-    const reader = child.stderr?.getReader();
-    const stderr = new Uint8Array(64 * 1024);
-    let length = 0;
-    const readError = (async () => {
-      while (reader) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const kept = value.subarray(0, stderr.length - length);
-        stderr.set(kept, length);
-        length += kept.length;
-      }
-      return new TextDecoder().decode(stderr.subarray(0, length));
-    })();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<{ ok: boolean; error: string }>(resolve => {
-      timer = setTimeout(() => {
-        // Killing the sender does not close a pipe inherited by its descendants.
-        resolve({ ok: false, error: "" });
-        child.kill("SIGKILL");
-      }, remaining);
-    });
-    try {
-      return await Promise.race([
-        Promise.all([child.exited, readError]).then(([code, error]) => ({ ok: code === 0, error })),
-        timeout,
-      ]);
-    } finally {
-      clearTimeout(timer);
-      // Cancellation must not delay the deadline either.
-      void reader?.cancel().catch(() => {});
-    }
-  }
+  const run = (args: string[]) => runCli(args, { input: message, deadline });
   const keyed = clientMessageId ? ["--client-message-id", clientMessageId] : [];
-  const local = await run([process.env.TODAY_DAEMON_BIN ?? join(homedir(), ".local/bin/today-daemon"), "send", "--socket",
-    `/run/user/${process.getuid!()}/today/daemon.sock`, "--from", "claude-codex-proxy", ...keyed, "today", "-"]);
+  const local = await run([todayDaemonBin(), "send", "--socket", todaySocket(), "--from", "claude-codex-proxy", ...keyed, "today", "-"]);
   if (local.ok) return true;
   const host = process.env.TODAY_WARNING_SSH?.trim();
   // This error is emitted before SendMessage: retrying on another machine cannot
@@ -354,12 +487,12 @@ async function sendToToday(message: string, clientMessageId?: string): Promise<b
   ])).ok;
 }
 /** One batch at a time; stopping always waits for the actual in-flight batch. */
-export function startAuthWarnings(send: WarningSender = sendTodayWarning, intervalMs = 15_000): () => Promise<void> {
+export function startAuthWarnings(send: WarningSender = sendTodayWarning, intervalMs = 15_000, ledger?: AuthLedger): () => Promise<void> {
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let pending: Promise<void>;
   const tick = () => {
-    pending = flushAuthWarnings(send).catch(() => {
+    pending = flushAuthWarnings(send, undefined, { ledger }).catch(() => {
       console.error("Unable to deliver account authentication warnings");
     }).finally(() => {
       if (!stopped) { timer = setTimeout(tick, intervalMs); timer.unref(); }
