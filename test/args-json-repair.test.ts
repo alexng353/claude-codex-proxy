@@ -91,21 +91,62 @@ describe("tool-call argument JSON repair", () => {
   for (const [name, original] of [
     ["rm with backslash-n and a lone backslash (would split at a newline)", j`{"cmd":"rm -rf /tmp/reports⧵note⧵ files"}`],
     ["backslash-u003b with a lone backslash-q (would inject a ;)", j`{"cmd":"echo ⧵u003b echo SECOND ⧵q"}`],
-    ["grep with backslash-b and a lone backslash-pipe (would grep for a backspace)", j`{"cmd":"grep -E '⧵bfoo⧵|bar⧵b' f"}`],
     ["heredoc with raw newlines and a backslash-n in a Python string", j`{"cmd":"python3 - <<'EOF'⏎print('a⧵nb ⧵$x')⏎EOF"}`],
-    ["a lone backslash-dollar beside an escaped quote", j`{"cmd":"echo ⧵"hi⧵" ⧵$x"}`],
     ["a lone backslash-dollar beside an escaped backslash", j`{"cmd":"echo ⧵⧵ ⧵$x"}`],
     ["an odd backslash run (a valid pair, then a lone backslash)", j`{"cmd":"echo ⧵⧵⧵$HOME"}`],
     ["sibling strings: backslash-n in cmd, a lone backslash-dollar in justification (probe4)", j`{"cmd":"rm -rf /tmp/reports⧵note","justification":"clean ⧵$TMP reports"}`],
-    ["argv: backslash-b in one element, a lone backslash-paren in another", j`{"cmd":["grep","-E","⧵bfoo⧵b","--","a⧵(b"]}`],
-    ["sibling strings: a raw newline in one, an escaped quote in another", j`{"cmd":"cat <<EOF⏎hi⏎EOF","note":"say ⧵"hi⧵""}`],
     ["was r2's per-string repair: an encoded backslash-n key beside a lone backslash-dollar key", j`{"msg":"line⧵nnext ⧵"q⧵"","cmd":"echo ⧵$HOME"}`],
+    ["backslash-t beside a lone backslash-dollar (awk -F tab)", j`{"cmd":"awk -F'⧵t' '{print ⧵$1}' f"}`],
+    ["backslash-slash beside a lone backslash-dollar", j`{"cmd":"sed 's/a⧵/b/⧵$x/' f"}`],
+    ["backslash-b with raw newlines and no lone backslash (b is read literally only beside one)", j`{"cmd":"grep '⧵bfoo' f⏎ls"}`],
   ] as const) {
     test(`a valid escape anywhere in a call that needs a repair passes it through unchanged: ${name}`, () => {
       expect(execArgs(original)).toBe(original);
       expect(repairLogs()).toEqual([]);
     });
   }
+
+  // pjzn: 478 of 604 recorded failures (Dec 18-25) were refused only because the call
+  // also held an escaped quote or a regex backslash-b. An escaped quote has one reading
+  // (a quote: a raw one would end the string), and beside a lone backslash a
+  // backslash-b or backslash-f is a regex or printf escape typed raw, never a backspace
+  // or form feed.
+  for (const [name, original, value] of [
+    ["a lone backslash-dollar beside an escaped quote", j`{"cmd":"echo ⧵"hi⧵" ⧵$x"}`, { cmd: j`echo "hi" ⧵$x` }],
+    ["grep with backslash-b and a lone backslash-pipe keeps the word boundary", j`{"cmd":"grep -E '⧵bfoo⧵|bar⧵b' f"}`, { cmd: j`grep -E '⧵bfoo⧵|bar⧵b' f` }],
+    ["argv: backslash-b in one element, a lone backslash-paren in another", j`{"cmd":["grep","-E","⧵bfoo⧵b","--","a⧵(b"]}`, { cmd: ["grep", "-E", j`⧵bfoo⧵b`, "--", j`a⧵(b`] }],
+    ["sibling strings: a raw newline in one, an escaped quote in another", j`{"cmd":"cat <<EOF⏎hi⏎EOF","note":"say ⧵"hi⧵""}`, { cmd: j`cat <<EOF⏎hi⏎EOF`, note: `say "hi"` }],
+    ["printf backslash-f beside a lone backslash-dollar", j`{"cmd":"printf 'a⧵f' ⧵$x"}`, { cmd: j`printf 'a⧵f' ⧵$x` }],
+  ] as const) {
+    test(`an escaped quote, or backslash-b/f beside a lone backslash, is repaired: ${name}`, () => {
+      const args = execArgs(original);
+      expect(args).not.toBe(original);
+      expect(JSON.parse(args)).toEqual(value);
+      expect(repairLogs()).toHaveLength(1);
+    });
+  }
+
+  test("valid JSON holding backslash-b and backslash-f is byte-identical and not logged", () => {
+    for (const original of [
+      j`{"cmd":"printf 'a⧵bb⧵fc'"}`,
+      j`{"cmd":"grep -P '⧵⧵bfoo⧵⧵b' f","note":"⧵b⧵f ⧵"q⧵""}`,
+    ]) {
+      expect(() => JSON.parse(original)).not.toThrow();
+      expect(execArgs(original)).toBe(original);
+    }
+    expect(repairLogs()).toEqual([]);
+  });
+
+  test("a broken call whose only escapes are backslash-b plus an unescaped quote passes through", () => {
+    for (const original of [
+      j`{"cmd":"grep '⧵bfoo⧵b' "x" f"}`,
+      j`{"cmd":"grep '⧵bfoo' f" ls"}`,
+      j`{"cmd":"grep '⧵ffoo' "x" f"}`,
+    ]) {
+      expect(execArgs(original)).toBe(original);
+    }
+    expect(repairLogs()).toEqual([]);
+  });
 
   test("a call with several strings, none holding a valid escape, is repaired in every string", () => {
     expect(execArgs(j`{"cmd":["grep","a⧵|b","x⏎y"],"workdir":"/w"}`)).toBe(j`{"cmd":["grep","a⧵⧵|b","x⧵ny"],"workdir":"/w"}`);
