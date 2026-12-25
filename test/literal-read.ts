@@ -1,11 +1,10 @@
 // The literal-reading oracle for the pjzn args-json replay and property tests.
-const BS = String.fromCharCode(92);
 
 /**
- * Almost-JSON read the way a model typing raw text meant it. A backslash is itself,
- * except before a quote, where it is the only way the text can hold a quote without
- * ending the string. Raw control characters are themselves. Built separately from the
- * repair so the property tests compare two readings, not one with itself.
+ * Almost-JSON read the way a model typing raw text meant it: every backslash is
+ * itself and every raw control character is itself; a quote always ends the string.
+ * Built separately from the repair, with none of its rules, so the property tests
+ * compare the repair with the "backslash stays literal" reading, not with itself.
  */
 export function literalRead(text: string): unknown {
   let i = 0;
@@ -19,7 +18,6 @@ export function literalRead(text: string): unknown {
       if (i >= text.length) fail();
       const ch = text[i]!;
       if (ch === '"') { i++; return out; }
-      if (ch === BS && text[i + 1] === '"') { out += '"'; i += 2; continue; }
       out += ch;
       i++;
     }

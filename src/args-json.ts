@@ -12,25 +12,27 @@
  *
  * Either one shows the model typed the call as raw text, not as JSON, and that holds
  * for every string in it. So a call is refused when its argument text holds, in any
- * string, an escape that reads two ways: `\\` `\/` `\n` `\r` `\t`, or `\u` plus four
- * hex digits. In raw text those were meant raw, and decoding them would run a
+ * string, an escape that reads two ways: `\"` `\\` `\/` `\n` `\r` `\t`, or `\u` plus
+ * four hex digits. In raw text those were meant raw, and decoding them would run a
  * different command: `reports\note` would split at a newline, in the string that
  * needs a repair (PAJR-H1) or in a sibling such as cmd beside a justification
  * holding `\$` (PAJR-H2). Such a call passes through byte-identical for Codex to
  * reject, as before.
  *
- * Two escapes read only one way and no longer refuse a call (pjzn: 478 of the 604
- * failures recorded Dec 18-25 were refused for them alone):
+ * The escaped quote counts (pjzn review R1): beside a lone backslash it may be a
+ * shell `\"` typed raw, and reading it as a plain quote can end a shell string early,
+ * so `echo "echo \"a; rm x\""` would run `rm x`.
  *
- * - `\"` is a quote. Text that holds a raw quote in a string cannot be a string at
- *   all, so the model escaped it on purpose; it is kept as written.
- * - `\b` and `\f`, beside at least one lone backslash, are a regex word boundary or
- *   a printf escape typed raw (`grep 'foo\b\|bar'`), never a backspace or form
- *   feed. They are doubled like a lone backslash. Without a lone backslash nothing
- *   shows the call was typed raw, so they still refuse it.
+ * One exception, for exec_command only (pjzn: 133 of the 604 failures recorded
+ * Dec 18-25): beside at least one lone backslash, `\b` and `\f` are a regex word
+ * boundary or printf escape typed raw (`grep 'foo\b\|bar'`), since a shell command
+ * never means a raw backspace or form feed. They are doubled like a lone backslash.
+ * Other tools (write_stdin keystrokes, file content, messages) can mean the control
+ * character, so there they still refuse the call (review R3), as does a call with
+ * no lone backslash, where nothing shows it was typed raw.
  *
- * Then every repair has exactly one reading: a backslash is itself unless it escapes
- * a quote, and a raw control character is itself.
+ * Then every repair has exactly one reading: a backslash is itself, and a raw control
+ * character is itself.
  *
  * Only string contents change; whitespace between tokens is valid JSON already.
  * Anything else (an unescaped quote, truncation) has no single reading and is left
@@ -46,18 +48,24 @@ export type ArgsRepairKind = "escape" | "control" | "escape+control";
 const BACKSLASH = 0x5c;
 const QUOTE = 0x22;
 /** Valid JSON escapes whose raw reading differs from their decoded one. */
-const TWO_READINGS = new Set(["\\", "/", "n", "r", "t"]);
-/** Valid JSON escapes that, beside a lone backslash, were typed raw (regex, printf). */
+const TWO_READINGS = new Set(['"', "\\", "/", "n", "r", "t"]);
+/** Valid JSON escapes that, in a shell command beside a lone backslash, were typed raw. */
 const RAW_BESIDE_LONE = new Set(["b", "f"]);
 const HEX4 = /^[0-9a-fA-F]{4}$/;
+/** Tools whose arguments are shell commands, where a backspace or form feed is never meant. */
+const SHELL_TOOLS = new Set(["exec_command"]);
 
 type Piece = "lone" | "rawLetter";
 
 /**
  * The repaired text and what changed, or undefined when there is nothing to repair
  * or the call also holds an escape with two readings (it then stays as written).
+ * rawLetters: read `\b` and `\f` beside a lone backslash as typed raw (shell tools).
  */
-export function repairJsonStrings(text: string): { text: string; escapes: number; controls: number } | undefined {
+export function repairJsonStrings(
+  text: string,
+  options: { rawLetters?: boolean } = {},
+): { text: string; escapes: number; controls: number } | undefined {
   // First pass: classify every backslash, so the decision is call-wide.
   const pieces = new Map<number, Piece>();
   let lone = 0;
@@ -74,8 +82,7 @@ export function repairJsonStrings(text: string): { text: string; escapes: number
     if (code === QUOTE) inString = false;
     else if (code === BACKSLASH) {
       const next = text[i + 1];
-      if (next === '"') i++;
-      else if (next !== undefined && TWO_READINGS.has(next)) {
+      if (next !== undefined && (TWO_READINGS.has(next) || (!options.rawLetters && RAW_BESIDE_LONE.has(next)))) {
         ambiguous++;
         i++;
       } else if (next !== undefined && RAW_BESIDE_LONE.has(next)) {
@@ -111,12 +118,9 @@ export function repairJsonStrings(text: string): { text: string; escapes: number
     } else if (code === BACKSLASH) {
       const piece = pieces.get(i);
       if (piece === "lone") out += "\\\\";
-      else if (piece === "rawLetter") {
+      else {
+        // A raw backslash-b/f: ambiguous is 0 here, so no other escape is left.
         out += "\\\\" + text[i + 1];
-        i++;
-      } else {
-        // A kept escape: an escaped quote (the only kind left once ambiguous is 0).
-        out += ch + text[i + 1];
         i++;
       }
     } else if (code < 0x20) {
@@ -137,7 +141,7 @@ export function repairToolArguments(args: string, context: { tool: string; threa
     JSON.parse(args);
     return args;
   } catch {}
-  const repair = repairJsonStrings(args);
+  const repair = repairJsonStrings(args, { rawLetters: SHELL_TOOLS.has(context.tool) });
   if (!repair) return args;
   let value: unknown;
   try {

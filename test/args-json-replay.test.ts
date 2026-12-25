@@ -18,27 +18,26 @@ const repair = (args: string) => repairToolArguments(args, { tool: "exec_command
 
 // [shape, arguments, expected cmd (or other field) after repair]
 const REPAIRED: ReadonlyArray<readonly [string, string, Record<string, unknown>]> = [
-  ["escaped quotes + lone pipe", j`{"cmd":"grep -rn ⧵"foo_bar⧵" src ⧵| head"}`, { cmd: j`grep -rn "foo_bar" src ⧵| head` }],
   ["word boundary + lone pipe", j`{"cmd":"rg -n 'handle_event⧵b⧵|handle_event(' -g '*.rs' crates"}`, { cmd: j`rg -n 'handle_event⧵b⧵|handle_event(' -g '*.rs' crates` }],
   ["lone dot + word boundary, workdir", j`{"cmd":"grep -nE '⧵.test⧵b' a | wc -l","workdir":"/w"}`, { cmd: j`grep -nE '⧵.test⧵b' a | wc -l`, workdir: "/w" }],
-  ["escaped quote in a bracket + lone pipe", j`{"cmd":"grep -n 'foo⧵|[⧵"]bar' x"}`, { cmd: j`grep -n 'foo⧵|["]bar' x` }],
-  ["escaped quotes + lone dollar", j`{"cmd":"make; echo ⧵"done ⧵$?⧵""}`, { cmd: j`make; echo "done ⧵$?"` }],
-  ["heredoc newlines + escaped quotes", j`{"cmd":"cat > /w/a.sh <<'EOF'⏎echo ⧵"hi⧵"⏎EOF"}`, { cmd: j`cat > /w/a.sh <<'EOF'⏎echo "hi"⏎EOF` }],
   ["printf form feed + lone pipe", j`{"cmd":"printf '%s⧵f' x ⧵| od -c"}`, { cmd: j`printf '%s⧵f' x ⧵| od -c` }],
   ["lone w + word boundary, number field", j`{"cmd":"rg 'fn ⧵w+⧵b' src","yield_time_ms":10000}`, { cmd: j`rg 'fn ⧵w+⧵b' src`, yield_time_ms: 10000 }],
-  ["sibling: escaped quote in cmd, lone dollar in justification", j`{"cmd":"grep -c ⧵"x⧵" f","justification":"count ⧵$ uses"}`, { cmd: `grep -c "x" f`, justification: j`count ⧵$ uses` }],
+  ["sibling: word boundary in cmd, lone dollar in justification", j`{"cmd":"grep -c '⧵bx' f","justification":"count ⧵$ uses"}`, { cmd: j`grep -c '⧵bx' f`, justification: j`count ⧵$ uses` }],
   ["heredoc newlines + lone dollar", j`{"cmd":"cat <<EOF⏎cost ⧵$5⏎EOF"}`, { cmd: j`cat <<EOF⏎cost ⧵$5⏎EOF` }],
   ["argv with word boundary + lone paren", j`{"cmd":["rg","-n","⧵bTODO⧵b","--","a⧵(b"]}`, { cmd: ["rg", "-n", j`⧵bTODO⧵b`, "--", j`a⧵(b`] }],
-  ["escaped quotes + lone brackets in a nested object", j`{"query":"x ⧵[⧵"y⧵"⧵]","opts":{"limit":8}}`, { query: j`x ⧵["y"⧵]`, opts: { limit: 8 } }],
+  ["lone brackets in a nested object", j`{"query":"x ⧵[y⧵]","opts":{"limit":8}}`, { query: j`x ⧵[y⧵]`, opts: { limit: 8 } }],
   ["tab + lone backslash-d", j`{"cmd":"grep -P '⧵d+'⇥f"}`, { cmd: j`grep -P '⧵d+'⇥f` }],
-  ["short unicode escape is lone", j`{"cmd":"printf ⧵u12 ⧵"x⧵""}`, { cmd: j`printf ⧵u12 "x"` }],
+  ["short unicode escape is lone", j`{"cmd":"printf ⧵u12 x"}`, { cmd: j`printf ⧵u12 x` }],
 ];
 
 // Two readings or no reading: these must reach Codex byte-identical, as before.
 const PASSED_THROUGH: ReadonlyArray<readonly [string, string]> = [
+  ["escaped quotes + lone pipe", j`{"cmd":"grep -rn ⧵"foo_bar⧵" src ⧵| head"}`],
+  ["escaped quote in a bracket + lone pipe", j`{"cmd":"grep -n 'foo⧵|[⧵"]bar' x"}`],
+  ["heredoc newlines + escaped quotes", j`{"cmd":"cat > /w/a.sh <<'EOF'⏎echo ⧵"hi⧵"⏎EOF"}`],
+  ["escaped quotes that may be a raw shell backslash-quote (review R1)", j`{"cmd":"echo ⧵"echo ⧵"one; echo SECOND⧵"⧵" | grep ⧵;"}`],
   ["word boundary + unescaped quote", j`{"cmd":"grep '⧵bfoo' "x" f"}`],
   ["word boundary + raw newline, no lone backslash", j`{"cmd":"grep '⧵bfoo'⏎ls"}`],
-  ["backslash-n + lone pipe", j`{"cmd":"printf 'a⧵nb' ⧵| cat"}`],
   ["escaped backslash + lone dollar", j`{"cmd":"echo ⧵⧵ ⧵$x"}`],
   ["backslash-t + lone dollar", j`{"cmd":"awk -F'⧵t' '{print ⧵$1}'"}`],
   ["backslash-slash + lone dollar", j`{"cmd":"sed 's/a⧵/b/⧵$x/'"}`],
@@ -93,23 +92,36 @@ describe("repair property: never a different value than the literal reading", ()
   const ATOMS = ["a", " ", "$", "|", "(", "b", "f", "n", "t", "r", "u", "0", "4", "/", "'", "[", BS, BS, BS, '"', "\n", "\t", "\u0001"];
   const piece = () => Array.from({ length: Math.floor(rand() * 14) }, () => ATOMS[Math.floor(rand() * ATOMS.length)]).join("");
 
-  test("20,000 generated calls: valid ones are untouched, repaired ones equal the literal reading", () => {
-    let repaired = 0;
-    for (let n = 0; n < 20_000; n++) {
-      const args = rand() < 0.5 ? `{"cmd":"${piece()}"}` : `{"cmd":"${piece()}","note":"${piece()}","n":1}`;
-      const out = repair(args);
-      let valid = true;
-      try { JSON.parse(args); } catch { valid = false; }
-      if (valid || out === args) {
-        expect(out).toBe(args);
-        continue;
+  // In a repaired call every backslash was lone or a raw backslash-b/f (a two-reading
+  // escape refuses the call), so these substrings count the branches it took.
+  const has = (args: string, next: string) => args.includes(BS + next);
+
+  for (const tool of ["exec_command", "write_stdin"]) {
+    test(`${tool}: 20,000 generated calls; valid ones untouched, repaired ones equal the literal reading`, () => {
+      const counts = { repaired: 0, rawLetter: 0, control: 0, escapedQuote: 0 };
+      for (let n = 0; n < 20_000; n++) {
+        const args = rand() < 0.5 ? `{"cmd":"${piece()}"}` : `{"cmd":"${piece()}","note":"${piece()}","n":1}`;
+        const out = repairToolArguments(args, { tool, silent: true });
+        let valid = true;
+        try { JSON.parse(args); } catch { valid = false; }
+        if (valid || out === args) {
+          expect(out).toBe(args);
+          continue;
+        }
+        counts.repaired++;
+        if (has(args, "b") || has(args, "f")) counts.rawLetter++;
+        if (has(args, '"')) counts.escapedQuote++;
+        if (/[\u0000-\u001f]/.test(args)) counts.control++;
+        let literal: unknown;
+        try { literal = literalRead(args); } catch (cause) { throw new Error(`repaired a call with no literal reading: ${JSON.stringify(args)} (${cause})`); }
+        expect(JSON.stringify(JSON.parse(out))).toBe(JSON.stringify(literal));
       }
-      repaired++;
-      let literal: unknown;
-      try { literal = literalRead(args); } catch (cause) { throw new Error(`repaired a call with no literal reading: ${JSON.stringify(args)} (${cause})`); }
-      expect(JSON.stringify(JSON.parse(out))).toBe(JSON.stringify(literal));
-    }
-    // The generator must actually exercise the repair.
-    expect(repaired).toBeGreaterThan(500);
-  });
+      // Each branch is exercised, or provably never taken (review R1, R3).
+      expect(counts.repaired).toBeGreaterThan(500);
+      expect(counts.control).toBeGreaterThan(100);
+      expect(counts.escapedQuote).toBe(0);
+      if (tool === "exec_command") expect(counts.rawLetter).toBeGreaterThan(100);
+      else expect(counts.rawLetter).toBe(0);
+    });
+  }
 });
