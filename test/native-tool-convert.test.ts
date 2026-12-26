@@ -436,6 +436,47 @@ test("only an is_error 'No such tool available: <its name>' result on its own id
 
 // ---- the answer as a whole ----
 
+// Scrubbed Dec 26 drafts and revisions. Both refusals were followed by a
+// same-name StructuredOutput call with materially different arguments.
+const draftCmd = `cd ~; python3 -I -c "
+import json,time,datetime
+d=json.load(open('/tmp/tasks.json'))
+ms=d.get('machines',d if isinstance(d,list) else [])
+def day(ms): return datetime.datetime.fromtimestamp(ms/1000)
+"`;
+const revisedCmd = `cd ~; python3 -I -c "
+import json,datetime
+d=json.load(open('/tmp/tasks.json'))
+ms=d.get('machines',[]) if isinstance(d,dict) else d
+day=lambda ms: datetime.datetime.fromtimestamp(ms/1000)
+"`;
+const draftPatch = `*** Begin Patch
+*** Add File: report.md
++1. Reproduce from this transcript why the convert path skipped this call.
++- The convert test fails on current main.
+*** End Patch`;
+const revisedPatch = draftPatch.replace("this call", "these calls").replace("test fails", "tests fail");
+
+for (const { name, input, draft, revised } of [
+  { name: "exec_command", input: { cmd: draftCmd }, draft: JSON.stringify({ cmd: draftCmd }), revised: JSON.stringify({ cmd: revisedCmd }) },
+  { name: "apply_patch", input: { input: draftPatch }, draft: draftPatch, revised: revisedPatch },
+]) {
+  test(`Dec 26: only the revised ${name} reaches Codex after refusal`, async () => {
+    const resend = { name, arguments: revised };
+    const { output, messages } = await play([{ native: [{ name, input }], text: "", tool_calls: [resend] }]);
+    expect(calls(output)).toEqual([resend]);
+    expect(messages).toHaveLength(1);
+    expect(hitLines()).toEqual([]);
+  });
+
+  test(`Dec 26: without a resend the refused ${name} converts silently`, async () => {
+    const { output, messages } = await play([{ native: [{ name, input }], text: "" }]);
+    expect(calls(output)).toEqual([{ name, arguments: draft }]);
+    expect(messages).toHaveLength(1);
+    expect(reasons()).toEqual([`${name}:converted:refused-in-query`]);
+  });
+}
+
 test("a call the final StructuredOutput already makes is not converted again", async () => {
   const { output, messages } = await play([
     { native: [{ name: "exec_command", input: { cmd: "ls" } }], text: "", tool_calls: [{ name: "exec_command", arguments: '{"cmd":"ls"}' }] },
