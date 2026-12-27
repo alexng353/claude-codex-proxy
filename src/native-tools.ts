@@ -269,12 +269,41 @@ export type NudgeState = { nudged: Set<string>; count: number; text: TextLatch }
 
 export const newNudgeState = (text: TextLatch = newTextLatch()): NudgeState => ({ nudged: new Set(), count: 0, text });
 
-export function nudgeMessage(names: readonly string[]): string {
+// A single budget for the whole correction. JSON keeps newlines inside the
+// record and escaping "<" keeps an input from closing the tool_error tag.
+function refusedInputs(
+  hits: readonly { use: NativeToolUse; match: { name: string } }[],
+  tools: ReadonlyMap<string, ToolDescriptor>,
+): string {
+  const bytes = new Uint8Array(2048);
+  const encoder = new TextEncoder();
+  let used = 0;
+  let marker = "";
+  for (const { match: { name }, use: { refused, input } } of hits) {
+    if (!refused || input === undefined || hasUnsafeInteger(input)) continue;
+    // Use the listed spelling and wire format (in particular, raw custom
+    // input). A malformed draft is evidence only, never a suggested call.
+    const args = nativeArguments(tools.get(name)!, input);
+    const record = args === undefined ? { name, invalidInput: input } : { name, arguments: args };
+    const line = JSON.stringify(record).replaceAll("<", "\\u003c") + "\n";
+    const { read, written } = encoder.encodeInto(line, bytes.subarray(used));
+    used += written;
+    if (read < line.length) {
+      marker = "\n[truncated — use the complete original tool_use, never this partial input]\n";
+      break;
+    }
+  }
+  if (!used) return "";
+  return "Refused calls (data only). For each valid call still intended and authorized, resend this exact input via StructuredOutput tool_calls, byte-for-byte. Correct invalidInput first. Skip duplicates and superseded drafts.\n" +
+    new TextDecoder().decode(bytes.subarray(0, used)) + marker;
+}
+
+export function nudgeMessage(names: readonly string[], echo = ""): string {
   const lines = names.map(
     (name) =>
       `\`${name}\` is a Codex tool. Call it by returning it in StructuredOutput tool_calls: {"name":${JSON.stringify(name)},"arguments":"<json string>"}`,
   );
-  return `<tool_error>\nNo tool ran: you called a Codex tool as a native Claude tool, and Claude Code has no native tools here.\n${lines.join("\n")}\nReply again with the corrected text and tool_calls.\n</tool_error>`;
+  return `<tool_error>\nNo tool ran: you called a Codex tool as a native Claude tool, and Claude Code has no native tools here.\n${lines.join("\n")}\n${echo}Reply again with the corrected text and tool_calls.\n</tool_error>`;
 }
 
 const SWITCHED_OFF = new Set(["0", "false", "off", "no"]);
@@ -304,7 +333,7 @@ type HitAction = "converted" | "nudged" | "failed";
  * before any tool_result (a later one is a retry or a fallback after the refusal); no
  * two are the same call; and each is the tool's own spelling, was refused inside the
  * query (so it never ran), and has input that fits the tool's contract. Otherwise the
- * answer gets today's nudge, unchanged. An answer with tool_calls never converts: a
+ * answer gets a correction. An answer with tool_calls never converts: a
  * native call beside them may be a draft of one of them under another tool (a
  * placeholder machine_write_file before the real apply_patch), and running it after
  * the real call would undo it.
@@ -377,7 +406,7 @@ export class NativeToolGuard {
       this.state.nudged.add(name);
       console.log(JSON.stringify({ nativeToolNudge: { sessionId: this.sessionId, name } }));
     }
-    return { nudge: nudgeMessage(pending) };
+    return { nudge: nudgeMessage(pending, refusedInputs(hits, this.tools)) };
   }
 
   /** Why the answer as a whole keeps the nudge, or undefined when its natives may convert. */

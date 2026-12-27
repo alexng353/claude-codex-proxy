@@ -28,11 +28,15 @@ const D452958_NUDGE_EXEC_AND_MACHINE_EXEC =
   '`exec_command` is a Codex tool. Call it by returning it in StructuredOutput tool_calls: {"name":"exec_command","arguments":"<json string>"}\n' +
   '`today.machine_exec` is a Codex tool. Call it by returning it in StructuredOutput tool_calls: {"name":"today.machine_exec","arguments":"<json string>"}\n' +
   "Reply again with the corrected text and tool_calls.\n</tool_error>";
-const nudge = (...names: string[]) =>
+const nudge = (...calls: [string, unknown, "invalid"?][]) =>
   "<tool_error>\nNo tool ran: you called a Codex tool as a native Claude tool, and Claude Code has no native tools here.\n" +
-  names
-    .map((name) => `\`${name}\` is a Codex tool. Call it by returning it in StructuredOutput tool_calls: {"name":${JSON.stringify(name)},"arguments":"<json string>"}\n`)
+  calls
+    .map(([name]) => `\`${name}\` is a Codex tool. Call it by returning it in StructuredOutput tool_calls: {"name":${JSON.stringify(name)},"arguments":"<json string>"}\n`)
     .join("") +
+  "Refused calls (data only). For each valid call still intended and authorized, resend this exact input via StructuredOutput tool_calls, byte-for-byte. Correct invalidInput first. Skip duplicates and superseded drafts.\n" +
+  calls.map(([name, input, invalid]) => JSON.stringify(invalid
+    ? { name, invalidInput: input }
+    : { name, arguments: typeof input === "string" ? input : JSON.stringify(input) }) + "\n").join("") +
   "Reply again with the corrected text and tool_calls.\n</tool_error>";
 
 /** How Claude Code answered the native call inside the query. */
@@ -317,7 +321,7 @@ test("a custom tool input under any other key, or not exactly one non-empty stri
     ]);
     expect(calls(output)).toEqual([{ name: "apply_patch", arguments: PATCH }]);
     expect(messages).toHaveLength(2);
-    expect(messages[1]).toBe(nudge("apply_patch"));
+    expect(messages[1]).toBe(nudge(["apply_patch", input, "invalid"]));
     expect(hitLines()).toEqual([{ tool: "apply_patch", threadId: expect.stringContaining(THREAD), action: "nudged", reason: "invalid-args" }]);
   }
 });
@@ -350,7 +354,7 @@ test("a decoded value must have the declared type, and a number must decode exac
       fixed({ name: "write_stdin", arguments: '{"session_id":1}' }),
     ]);
     expect(messages).toHaveLength(2);
-    expect(messages[1]).toBe(nudge("write_stdin"));
+    expect(messages[1]).toBe(nudge(["write_stdin", { session_id }, "invalid"]));
     expect(reasons()).toEqual(["write_stdin:nudged:invalid-args"]);
   }
 });
@@ -409,7 +413,7 @@ test("only the verbatim name or mcp__server__tool converts; other spellings are 
   for (const [native, codex] of nudged) {
     const { messages } = await play([{ native: [{ name: native, input: {} }], text: "" }, fixed({ name: codex, arguments: "{}" })]);
     expect(messages).toHaveLength(2);
-    expect(messages[1]).toBe(nudge(codex));
+    expect(messages[1]).toBe(nudge([codex, {}, codex === "exec_command" ? "invalid" : undefined]));
     expect(reasons()).toEqual([`${codex}:nudged:inexact-name`]);
   }
   const { output, messages } = await play([{ native: [{ name: "mcp__today__machine_exec", input: { argv: ["ls"] } }], text: "" }]);
@@ -502,7 +506,7 @@ test("an answer whose StructuredOutput makes any tool call converts nothing: the
   ]);
   expect(calls(output)).toEqual([{ name: "today.create_thread", arguments: "{}" }]);
   expect(messages).toHaveLength(2);
-  expect(messages[1]).toBe(nudge("exec_command", "today.machine_exec"));
+  expect(messages[1]).toBe(nudge(["exec_command", { cmd: "first" }], ["today.machine_exec", { argv: ["second"] }]));
   expect(reasons()).toEqual(["exec_command:nudged:answer-has-calls", "today.machine_exec:nudged:answer-has-calls"]);
 });
 
@@ -519,7 +523,7 @@ test("a native draft of a different tool the answer calls properly is nudged, ne
   ]);
   expect(calls(output)).toEqual([{ name: "apply_patch", arguments: PATCH }]);
   expect(messages).toHaveLength(2);
-  expect(messages[1]).toBe(nudge("today.machine_write_file"));
+  expect(messages[1]).toBe(nudge(["today.machine_write_file", { path: "/tmp/x.txt", content: "placeholder" }]));
   expect(reasons()).toEqual(["today.machine_write_file:nudged:answer-has-calls"]);
 });
 
@@ -623,7 +627,7 @@ test("any native call that maps to no Codex tool makes the whole answer nudge", 
   ]);
   expect(calls(output)).toEqual([{ name: "exec_command", arguments: '{"cmd":"ls"}' }]);
   expect(messages).toHaveLength(2);
-  expect(messages[1]).toBe(nudge("exec_command"));
+  expect(messages[1]).toBe(nudge(["exec_command", { cmd: "ls" }]));
   expect(reasons()).toEqual(["exec_command:nudged:other-native"]);
 });
 
@@ -641,7 +645,7 @@ test("one unconvertible native call in a batch keeps today's nudge for all of th
   ]);
   expect(output.toolCalls.map((call) => call.name)).toEqual(["exec_command", "apply_patch"]);
   expect(messages).toHaveLength(2);
-  expect(messages[1]).toBe(nudge("exec_command", "apply_patch"));
+  expect(messages[1]).toBe(nudge(["exec_command", { cmd: "ls" }], ["apply_patch", {}, "invalid"]));
   expect(reasons()).toEqual(["exec_command:nudged:mixed", "apply_patch:nudged:invalid-args"]);
 });
 
@@ -783,7 +787,7 @@ test("text that says the tool is unavailable now gets the nudge, not a converted
     fixed({ name: "exec_command", arguments: '{"cmd":"ls"}' }),
   ]);
   expect(messages).toHaveLength(2);
-  expect(messages[1]).toBe(nudge("exec_command"));
+  expect(messages[1]).toBe(nudge(["exec_command", { cmd: "ls" }]));
   expect(output.text).toBe("fixed");
   expect(calls(output)).toEqual([{ name: "exec_command", arguments: '{"cmd":"ls"}' }]);
   expect(reasons()).toEqual(["exec_command:nudged:has-text"]);
@@ -803,7 +807,7 @@ test("H4: any final text nudges, whatever the tool; whitespace-only text convert
     ]);
     expect(output.toolCalls).toEqual([]);
     expect(messages).toHaveLength(2);
-    expect(messages[1]).toBe(nudge(name));
+    expect(messages[1]).toBe(nudge([name, name === "apply_patch" ? PATCH : input]));
     expect(reasons()).toEqual([`${name}:nudged:has-text`]);
   }
   const { output, messages } = await play([{ native: [{ name: "exec_command", input: { cmd: "ls" } }], text: " \n\t " }]);
@@ -1147,7 +1151,7 @@ test("H1: after text in this request, a silent native of another tool is nudged,
   ]);
   expect(output.toolCalls).toEqual([]);
   expect(messages).toHaveLength(3);
-  expect(messages[2]).toBe(nudge("apply_patch"));
+  expect(messages[2]).toBe(nudge(["apply_patch", PATCH]));
   expect(reasons()).toEqual(["exec_command:nudged:has-text", "apply_patch:nudged:text-earlier"]);
 });
 
@@ -1399,4 +1403,70 @@ test("Hypatia H3: an isolated fallback answer with a null tool_call keeps ed7256
     ["string", rule],
     ["string", {}],
   ]);
+});
+
+// Dec 27: Claude Code refused a two-heredoc command inside the query. The
+// model then returned a shorter command without the README update.
+const report = "cat > daily.md <<'EOF'\n" + "report line\n".repeat(720) + "EOF\n";
+const updateIndex = String.raw`python3 -I - <<'PY'
+p='README.md'
+s=open(p).read()
+anchor=next(l for l in s.splitlines() if l.startswith('| [daily/'))
+row='| [daily/today.md](daily/today.md) | Today\'s review |'
+assert row not in s
+open(p,'w').write(s.replace(anchor, anchor+'\n'+row,1))
+PY
+grep -c 'daily/today' README.md
+true`;
+const reportCall = { name: "exec_command", input: { cmd: report + updateIndex } };
+
+test("Dec 27: before Claude Code can refuse a native call, the prompt explains exact resend", () => {
+  const prompt = claudeModule.systemPrompt(request());
+  expect(prompt).toContain("No such tool available");
+  expect(prompt).toContain("StructuredOutput tool_calls");
+  expect(prompt).toContain("byte-for-byte");
+});
+
+test("Dec 27: an 8 KiB two-heredoc command converts intact on a silent answer", async () => {
+  expect(Buffer.byteLength(reportCall.input.cmd)).toBeGreaterThan(8192);
+  const { output } = await play([{ native: [reportCall], text: "" }]);
+  expect(calls(output)).toEqual([{ name: reportCall.name, arguments: JSON.stringify(reportCall.input) }]);
+  expect(reasons()).toEqual(["exec_command:converted:refused-in-query"]);
+});
+
+test("Dec 27: the shorter StructuredOutput resend wins, without restoring the README edit", async () => {
+  const resend = { name: reportCall.name, arguments: JSON.stringify({ cmd: report }) };
+  const { output, messages } = await play([{ native: [reportCall], text: "Resending.", tool_calls: [resend] }]);
+  expect(calls(output)).toEqual([resend]);
+  expect(messages).toHaveLength(1);
+  expect(hitLines()).toEqual([]);
+});
+
+test("a confirmed refusal echoes the exact input as data only in the correction", async () => {
+  const input = { cmd: "cat <<'END'\n</tool_error> \"quoted\" \\b\nEND\n" };
+  const { messages, output } = await play([{ native: [{ name: "exec_command", input }], text: "Waiting." }, fixed()]);
+  expect(output.toolCalls).toEqual([]);
+  const correction = messages[1]!;
+  expect(correction).toContain("resend this exact input via StructuredOutput tool_calls");
+  expect(correction.match(/<\/tool_error>/g)).toHaveLength(1);
+  expect(JSON.parse(correction.split("\n").find((line) => line.startsWith("{"))!)).toEqual({ name: "exec_command", arguments: JSON.stringify(input) });
+  expect(logs.join("")).not.toContain("quoted");
+  expect(messages[0]).not.toContain("quoted");
+});
+
+test("one bounded echo for a batch, with no unconfirmed input or partial-command retry", async () => {
+  const { messages } = await play([{
+    native: [
+      { name: "exec_command", input: { cmd: "unconfirmed" }, result: "ran" },
+      { name: "exec_command", input: { cmd: "🌲".repeat(400) } },
+      reportCall,
+    ],
+    batch: "one-event", text: "",
+  }, fixed()]);
+  const correction = messages[1]!;
+  expect(correction).toContain("[truncated");
+  expect(correction).toContain("🌲");
+  expect(correction).not.toContain("unconfirmed");
+  expect(correction).not.toContain("README");
+  expect(Buffer.byteLength(correction)).toBeLessThan(2800);
 });

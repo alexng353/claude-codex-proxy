@@ -261,13 +261,16 @@ function sessionArgs(session?: SessionLaunch): string[] {
   ];
 }
 
+// Claude Code answers missing native tools inside its query, before the proxy
+// can see the final StructuredOutput or send a correction.
+const NATIVE_RESEND_PROMPT = 'If Claude Code returns "No such tool available" for a valid, authorized call to a listed Codex tool you still intend to use, resend the original input byte-for-byte via StructuredOutput tool_calls. Preserve every command, heredoc and escape. Do not retry superseded drafts or duplicate a call.';
+
 export function systemPrompt(request: ResponsesRequest): string {
   // A named chat's identity line comes first, right after Claude Code's own fixed prefix.
   // Only tool-less requests (Today's memory summaries and the like) get the delivery
   // line: with no <available_tools>, Haiku read "output just the line" as plain text
-  // and never called StructuredOutput (memory-summary-haiku-502). Requests with
-  // tools keep their exact prompt, so Codex chats keep their prompt cache.
-  const delivery = (request.tools ?? []).length === 0 ? TOOLLESS_DELIVERY_PROMPT : undefined;
+  // and never called StructuredOutput (memory-summary-haiku-502).
+  const delivery = (request.tools ?? []).length === 0 ? TOOLLESS_DELIVERY_PROMPT : NATIVE_RESEND_PROMPT;
   return [request.agentIdentity, CODEX_TOOL_SYSTEM_PROMPT, delivery, systemContext(request)]
     .filter(Boolean)
     .join("\n\n");
