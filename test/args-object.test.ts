@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resetAccountState } from "../src/accounts";
 import { repairToolArguments } from "../src/args-json";
-import { closeIdleWorkers, runClaude } from "../src/claude";
+import { closeIdleWorkers, runClaude, runIsolatedClaude } from "../src/claude";
+import { nudgeMessage } from "../src/native-tools";
 import { outputSchema, requestToPrompt } from "../src/request";
 import { responseObject } from "../src/responses";
 import type { ResponsesRequest } from "../src/types";
@@ -336,4 +337,94 @@ describe("truncated answers", () => {
     expect(on).toEqual(off);
     expect(on).toEqual(["{}"]);
   });
+});
+
+// ---------------------------------------------------------------------------------
+// Review r1 (Opus 5.5): an object's numbers are already JS numbers when the proxy gets
+// them, so an integer past 2^53 has been rounded. On today's string path its digits
+// reach Codex as written; here the model is asked for the string form instead.
+// ---------------------------------------------------------------------------------
+describe("flag on: numbers an object cannot carry exactly", () => {
+  beforeEach(() => { process.env[FLAG] = "1"; });
+
+  test("an unsafe integer gets a correction; the string resend reaches Codex byte for byte", async () => {
+    const exact = '{"session_id":12345678901234567890,"chars":"y"}';
+    const { items, fake } = await turn([
+      { text: "", tool_calls: [{ name: "write_stdin", arguments: JSON.parse(exact) }] },
+      { text: "", tool_calls: [{ name: "write_stdin", arguments: exact }] },
+    ]);
+    const messages = await fake.messages();
+    expect(messages).toHaveLength(2);
+    expect(messages[1]).toContain("<tool_error>");
+    expect(messages[1]).toContain("write_stdin");
+    expect(messages[1]).toContain("JSON-encoded string");
+    expect(argsOf(items)).toEqual([exact]);
+  });
+
+  test("a safe 0 is not corrected", async () => {
+    const { items, fake } = await turn([
+      { text: "", tool_calls: [{ name: "exec_command", arguments: { cmd: "ls", yield_time_ms: 0 } }] },
+    ]);
+    expect(await fake.messages()).toHaveLength(1);
+    expect(argsOf(items)).toEqual(['{"cmd":"ls","yield_time_ms":0}']);
+  });
+
+  test("safe integers, floats and nested numbers pass with no correction", async () => {
+    const value = { cmd: "ls", yield_time_ms: 9007199254740991, x: [1.5, -2, { y: 1e-7 }] };
+    const { items, fake } = await turn([{ text: "", tool_calls: [{ name: "exec_command", arguments: value }] }]);
+    expect(await fake.messages()).toHaveLength(1);
+    expect(argsOf(items)).toEqual([JSON.stringify(value)]);
+  });
+
+  test("a model that keeps sending the unsafe integer fails the turn", async () => {
+    await fakeClaude([{ text: "", tool_calls: [{ name: "write_stdin", arguments: { session_id: 12345678901234567890 } }] }]);
+    await expect(runClaude(request())).rejects.toThrow("Claude CLI sent an inexact number in object arguments: write_stdin");
+  });
+});
+
+describe("flag on: other paths (review r1)", () => {
+  beforeEach(() => { process.env[FLAG] = "1"; });
+  const patch = "*** Begin Patch\n*** Add File: a.txt\n+hi\n*** End Patch\n";
+
+  test("the plain-text JSON fallback with object arguments takes the same path", async () => {
+    const answer = { text: "", tool_calls: [{ name: "exec_command", arguments: { cmd: j`grep -n '⧵"x⧵"' f` } }] };
+    const { items } = await turn([{ raw: JSON.stringify(answer) }]);
+    expect(argsOf(items)).toEqual([JSON.stringify({ cmd: j`grep -n '⧵"x⧵"' f` })]);
+  });
+
+  test("the fallback with an object for apply_patch is refused, never a patch", async () => {
+    const answer = { text: "", tool_calls: [{ name: "apply_patch", arguments: { input: patch } }] };
+    await fakeClaude([{ raw: JSON.stringify(answer) }]);
+    await expect(runClaude(request())).rejects.toThrow("Claude CLI sent a JSON object to custom tool: apply_patch");
+  });
+
+  for (const value of [null, ["*** Begin Patch"], 7, true]) {
+    test(`apply_patch arguments ${JSON.stringify(value)} (fallback, no schema) are refused`, async () => {
+      await fakeClaude([{ raw: JSON.stringify({ text: "", tool_calls: [{ name: "apply_patch", arguments: value }] }) }]);
+      await expect(runClaude(request())).rejects.toThrow("Claude CLI sent a JSON object to custom tool: apply_patch");
+    });
+  }
+
+  test("runIsolatedClaude refuses an object for a custom tool", async () => {
+    await fakeClaude([{ text: "", tool_calls: [{ name: "apply_patch", arguments: { input: patch } }] }]);
+    await expect(runIsolatedClaude(request(), new AbortController().signal)).rejects.toThrow(
+      "Claude CLI sent a JSON object to custom tool: apply_patch",
+    );
+  });
+
+  test("runIsolatedClaude stringifies an object for a function tool", async () => {
+    await fakeClaude([{ text: "", tool_calls: [{ name: "exec_command", arguments: { cmd: "ls" } }] }]);
+    const output = await runIsolatedClaude(request(), new AbortController().signal);
+    expect(output.toolCalls.map((call) => call.arguments)).toEqual(['{"cmd":"ls"}']);
+  });
+
+  test("the native-call nudge shows the object form", () => {
+    expect(nudgeMessage(["exec_command"])).toContain('"arguments":{');
+    expect(nudgeMessage(["exec_command"])).not.toContain("<json string>");
+  });
+});
+
+test("flag off: the native-call nudge is unchanged", () => {
+  delete process.env[FLAG];
+  expect(nudgeMessage(["exec_command"])).toContain('{"name":"exec_command","arguments":"<json string>"}');
 });
