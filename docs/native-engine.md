@@ -2,9 +2,9 @@
 
 The daemon enables these loopback POST routes with `PROXY_NATIVE_ENGINE=1`. Every request requires the native-engine control bearer, `Authorization: Bearer <NATIVE_ENGINE_KEY>` (`src/native-key.ts`, compared in constant time). The proxy checks the actual socket peer, Host and Origin before reading a request. The Claude CLI does not receive the control bearer.
 
-`NATIVE_ENGINE_KEY` is not `PROXY_API_KEY`. Setting `PROXY_API_KEY` also locks `/v1/responses` and the other ordinary routes, which Codex and the router call with no bearer. When `NATIVE_ENGINE_KEY` is present, it decides alone: empty or blank fails closed, with no fallback. When it is unset, the routes use `PROXY_API_KEY` as before, which fails closed while that is unset. A follower's deferred-delivery hops to the authority, `/hygiene/native-gate` and `/hygiene/native-delivery`, send the same key and check it before the general `PROXY_API_KEY` check. A set `PROXY_API_KEY` therefore never turns the key away.
+`NATIVE_ENGINE_KEY` is not `PROXY_API_KEY`. Setting `PROXY_API_KEY` also locks `/v1/responses` and the other ordinary routes, which Codex and the router call with no bearer. When `NATIVE_ENGINE_KEY` is present, it decides alone: empty or blank fails closed, with no fallback. When it is unset, the routes use `PROXY_API_KEY` as before, which fails closed while that is unset.
 
-On Forge the key lives in `~/.config/native-engine/key.env`: a `0700` directory holding a `0600` file with one line, `NATIVE_ENGINE_KEY=<64 lowercase hex>`. `deploy/native-engine-key/` holds the drop-ins that load it into the proxy slots and `today-daemon`. Create it with `scripts/native-engine-key.sh`. The key never appears in an argv or in output. The script validates the key in a private temporary file in the same folder, then publishes it. `init` links the file into place and fails if one already exists. `rotate` renames it over the old one. A failed generation publishes nothing.
+On each machine the local key lives in `~/.config/native-engine/key.env`: a `0700` directory holding a `0600` file with one line, `NATIVE_ENGINE_KEY=<64 lowercase hex>`. `deploy/native-engine-key/` holds the drop-ins that load it into the proxy slots and `today-daemon`. Create it with `scripts/native-engine-key.sh`. The key never appears in an argv or in output. The script validates the key in a private temporary file in the same folder, then publishes it. `init` links the file into place and fails if one already exists. `rotate` renames it over the old one. A failed generation publishes nothing.
 
 ```bash
 scripts/native-engine-key.sh init      # first time; refuses an existing file
@@ -14,7 +14,9 @@ stat -c '%a %s' ~/.config/native-engine ~/.config/native-engine/key.env   # 700 
 
 Both services read the key only at start. After `rotate`, hand off the proxy slots, then restart the daemon. Agent shells refuse to read the file (Today's secret guard), so check it by its mode and size alone. An existing folder that is not `0700` is refused, not changed.
 
-Native Claude runs on Forge only, so Arch needs no key. If an Arch proxy ever runs native turns, it would need the same file, because its deferred hops to Forge carry the key.
+Generate separate native control keys on Forge and Arch. The follower authenticates only `/hygiene/native-gate` and `/hygiene/native-delivery` with the lowercase hex HMAC-SHA256 of the UTF-8 string `today-native-hop-v1` keyed by the shared `HYGIENE_GATE_KEY`. Missing or blank gate keys prevent sending either hop. The derived bearer grants no native control access. Keep the shared gate secret distinct from all local credentials.
+
+Deploy the authority (Forge) first. During migration it accepts the derived bearer and the legacy native bearer on those two routes. Then deploy the follower (Arch), which sends only the derived bearer. Roll back the follower before the authority. A legacy follower with a different local key cannot complete deferred delivery. Retire legacy acceptance after all followers have migrated.
 
 | Route under `/native/v1/` | Request | Response |
 | --- | --- | --- |

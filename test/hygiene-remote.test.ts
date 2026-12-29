@@ -180,10 +180,10 @@ test("a native preparation during a follower outage queues the image without mar
   server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response(null,{status:503}) });
   process.env.HYGIENE_GATE_REMOTE = String(server.url);
   const photo = url("native-awaits-dispatch");
-  const key=process.env.PROXY_API_KEY;
-  process.env.PROXY_API_KEY="fixture-only";
+  const key=process.env.HYGIENE_GATE_KEY;
+  process.env.HYGIENE_GATE_KEY="fixture-only";
   try {await gateRequest(request(photo), {deferOutageDelivery:true});}
-  finally {if(key===undefined)delete process.env.PROXY_API_KEY;else process.env.PROXY_API_KEY=key;}
+  finally {if(key===undefined)delete process.env.HYGIENE_GATE_KEY;else process.env.HYGIENE_GATE_KEY=key;}
   const store = JSON.parse(fs.readFileSync(path(),"utf8"));
   expect(Object.values(store.pending).some((p:any) => p.url === photo)).toBe(true);
   expect(store.keys).toEqual([]);

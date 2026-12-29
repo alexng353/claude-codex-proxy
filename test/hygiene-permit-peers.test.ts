@@ -116,9 +116,10 @@ function peer(extra: Record<string, string>) {
 
 beforeAll(() => {
   directory = mkdtempSync(join(tmpdir(), "hygiene-permit-peers-"));
-  for (const key of ["HYGIENE_GATE_STATE", "HYGIENE_GATE_DISABLED_FILE", "PROXY_STATE_DIR", "HYGIENE_GATE_REMOTE", "PROXY_API_KEY", "PROXY_NATIVE_ENGINE", "PORT"]) saved[key] = process.env[key];
+  for (const key of ["HYGIENE_GATE_STATE", "HYGIENE_GATE_DISABLED_FILE", "PROXY_STATE_DIR", "HYGIENE_GATE_REMOTE", "PROXY_API_KEY", "HYGIENE_GATE_KEY", "PROXY_NATIVE_ENGINE", "PORT"]) saved[key] = process.env[key];
   delete process.env.HYGIENE_GATE_REMOTE;
   process.env.PROXY_API_KEY = KEY;
+  process.env.HYGIENE_GATE_KEY = "fixture-shared-gate";
   process.env.PROXY_NATIVE_ENGINE = "1";
 });
 afterAll(() => {

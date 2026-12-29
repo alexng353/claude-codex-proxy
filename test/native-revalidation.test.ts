@@ -1,6 +1,6 @@
 import { beforeEach, afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { readFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync, unlinkSync } from "node:fs";
 import { createServer, connect } from "node:net";
 import { tmpdir } from "node:os";
@@ -28,6 +28,8 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "native-revalidate-"));
   const vars = {
     PROXY_API_KEY: "fixture-key",
+    NATIVE_ENGINE_KEY: "fixture-key",
+    HYGIENE_GATE_KEY: "shared-gate",
     PROXY_NATIVE_ENGINE: "1",
     PROXY_STATE_DIR: join(dir, "state"),
     CLAUDE_CONFIG_DIR: join(dir, "default"),
@@ -177,7 +179,8 @@ test("a deferred follower request identifies the delivery mode on its authentica
     port: 0,
     fetch: (req) => {
       deferred = req.headers.get("x-hygiene-defer-delivery");
-      authorized = req.headers.get("authorization") === "Bearer fixture-key";
+      const hop = createHmac("sha256", "shared-gate").update("today-native-hop-v1").digest("hex");
+      authorized = req.headers.get("authorization") === `Bearer ${hop}`;
       return Response.json({ action: "forward" });
     },
   });
@@ -187,7 +190,7 @@ test("a deferred follower request identifies the delivery mode on its authentica
   expect(String(deferred)).toBe("1");
 });
 
-test("authority defers its own outage delivery until the follower finishes dispatch", async () => {
+test("authority with a different native key defers its own outage delivery until the follower finishes dispatch", async () => {
   const home = join(dir, "authority");
   mkdirSync(home);
   const state = join(home, "gate-state");
@@ -212,6 +215,8 @@ test("authority defers its own outage delivery until the follower finishes dispa
         HYGIENE_GATE_STATE: state,
         HYGIENE_GATE_DISABLED_FILE: join(home, "absent"),
         PROXY_API_KEY: "fixture-key",
+        NATIVE_ENGINE_KEY: "authority-local",
+        HYGIENE_GATE_KEY: "shared-gate",
         PROXY_NATIVE_ENGINE: "1",
         SECRET_SCRUB_FILES: "",
         CLAUDE_CONFIG_DIR: home,
@@ -242,6 +247,7 @@ test("authority defers its own outage delivery until the follower finishes dispa
     process.env.HYGIENE_GATE_REMOTE = "http://127.0.0.1:" + address.port;
     const keys = () => JSON.parse(readFileSync(join(home, "hygiene-unchecked.json"), "utf8")).keys;
     const first = await prepare(withPhoto(photo("authority abandon")));
+    expect(first).toMatchObject({ action: "forward" });
     expect(first.gateUnavailable).toBe(true);
     expect(keys()).toEqual([]);
     await finish(first.lease, "abandoned");

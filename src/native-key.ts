@@ -1,8 +1,8 @@
-import { timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 
 /**
  * The daemon's native-engine control bearer, for `/native/v1/*` (but the gate routes,
- * which take HYGIENE_GATE_KEY) and the authority hops `/hygiene/native-gate` and
+ * which take HYGIENE_GATE_KEY) and, during migration, the authority hops `/hygiene/native-gate` and
  * `/hygiene/native-delivery`.
  *
  * It is separate from PROXY_API_KEY because setting that one also makes every ordinary
@@ -23,9 +23,24 @@ export function nativeEngineKey(): string | undefined {
 
 /** True when `authorization` is exactly `Bearer <native engine key>`, compared in constant time. */
 export function nativeEngineAuthorized(authorization: string | null): boolean {
-  const key = nativeEngineKey();
+  return matchesBearer(authorization, nativeEngineKey());
+}
+
+function matchesBearer(authorization: string | null, key: string | undefined): boolean {
   if (!key) return false;
   const expected = Buffer.from("Bearer " + key);
   const actual = Buffer.from(authorization ?? "");
   return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+/** The follower can authenticate delivery without sending either local control key or the gate secret. */
+export function nativeHopKey(): string | undefined {
+  const key = process.env.HYGIENE_GATE_KEY;
+  if (!key?.trim()) return undefined;
+  return createHmac("sha256", key).update("today-native-hop-v1").digest("hex");
+}
+
+/** Authority first: retain the old bearer until every follower sends the derived credential. */
+export function nativeHopAuthorized(authorization: string | null): boolean {
+  return matchesBearer(authorization, nativeHopKey()) || nativeEngineAuthorized(authorization);
 }

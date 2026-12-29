@@ -165,12 +165,13 @@ async function until(what: () => boolean, ms: number, label: string): Promise<vo
     await Bun.sleep(5);
   }
 }
-const AUTHORITY_ENV = ["PROXY_API_KEY", "PROXY_NATIVE_ENGINE", "PORT"];
+const AUTHORITY_ENV = ["PROXY_API_KEY", "HYGIENE_GATE_KEY", "PROXY_NATIVE_ENGINE", "PORT"];
 /** Serves this process (the authority) on a free port; `close` restores the environment. */
 function authority() {
   const before = Object.fromEntries(AUTHORITY_ENV.map((k) => [k, process.env[k]]));
   const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (request, s) => handleRequest(request, s.requestIP(request)?.address) });
   process.env.PROXY_API_KEY = KEY;
+  process.env.HYGIENE_GATE_KEY = "fixture-shared-gate";
   process.env.PROXY_NATIVE_ENGINE = "1";
   // The Host check and the follower's hop both use the configured service PORT.
   process.env.PORT = String(server.port);

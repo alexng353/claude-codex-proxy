@@ -63,12 +63,13 @@ let gymReads = 0;
 /** The permit file's API; absent at 0314ae4, so it is loaded only when not recording. */
 let permits: typeof import("../src/hygiene-permits") | null = null;
 const saved: Record<string, string | undefined> = {};
-const ENV = ["HYGIENE_GATE_STATE", "HYGIENE_GATE_DISABLED_FILE", "PROXY_STATE_DIR", "PROXY_API_KEY", "PROXY_NATIVE_ENGINE", "HYGIENE_GATE_REMOTE", "HYGIENE_GATE_MACHINES", "HYGIENE_GATE_MACHINE", "PLATE_ACTIVITY_CONFIG"];
+const ENV = ["HYGIENE_GATE_STATE", "HYGIENE_GATE_DISABLED_FILE", "PROXY_STATE_DIR", "PROXY_API_KEY", "HYGIENE_GATE_KEY", "PROXY_NATIVE_ENGINE", "HYGIENE_GATE_REMOTE", "HYGIENE_GATE_MACHINES", "HYGIENE_GATE_MACHINE", "PLATE_ACTIVITY_CONFIG"];
 
 beforeAll(() => {
   root = mkdtempSync(join(tmpdir(), "hygiene-x1-"));
   for (const key of ENV) saved[key] = process.env[key];
   process.env.PROXY_API_KEY = KEY;
+  process.env.HYGIENE_GATE_KEY = "fixture-shared-gate";
   process.env.PROXY_NATIVE_ENGINE = "1";
   process.env.HYGIENE_GATE_MACHINES = "arch";
   // The fixture was recorded on forge. Unpinned, localMachine() is hostname(): on arch the

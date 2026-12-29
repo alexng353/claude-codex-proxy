@@ -2,7 +2,7 @@ import { fenceAskRequest } from "./hygiene-gate";
 import { ASK_HEADER } from "./hygiene-ask";
 import { executeReservedAsk } from "./hygiene-ask-executor";
 import { handleNativeRoute } from "./native-route";
-import { nativeEngineAuthorized } from "./native-key";
+import { nativeHopAuthorized } from "./native-key";
 import { handleAdmitRoute } from "./hygiene-admit";
 import { handlePredictionRoute } from "./prediction-route";
 import { accountStatus, usageHeaders } from "./accounts";
@@ -102,7 +102,7 @@ async function hygieneGateEndpoint(request: Request, deferred = false): Promise<
     deferred &&
     (!request.headers.has(HOP_HEADER) ||
       !request.headers.has(GATE_ONLY_HEADER) ||
-      !nativeEngineAuthorized(request.headers.get("authorization")))
+      !nativeHopAuthorized(request.headers.get("authorization")))
   )
     return error("Authenticated gate-only hop required", 403);
   if (request.headers.has(ASK_HEADER)) {
@@ -158,14 +158,13 @@ export async function handleRequest(request: Request, peer?: string): Promise<Re
   if (agentNames) return agentNames;
   const prediction = await handlePredictionRoute(request, url, peer);
   if (prediction) return prediction;
-  // The native authority hops take the native-engine key (native-key.ts), never
-  // PROXY_API_KEY, so they come before the general check.
+  // Authenticate deferred delivery separately from both control and ordinary API requests.
   if (["/hygiene/native-delivery", "/hygiene/native-gate"].includes(url.pathname)) {
     if (process.env.PROXY_NATIVE_ENGINE !== "1") return error("Not found", 404);
     const refusal = refuseNonlocal(request, url, peer, "Native hygiene authority", true);
     if (refusal) return refusal;
     if (
-      !nativeEngineAuthorized(request.headers.get("authorization")) ||
+      !nativeHopAuthorized(request.headers.get("authorization")) ||
       !request.headers.has(HOP_HEADER) ||
       remoteGate()
     )

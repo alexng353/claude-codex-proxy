@@ -6,9 +6,10 @@
  *   routes still need no bearer.
  * - Present but empty or blank fails closed (no fallback to PROXY_API_KEY).
  * - A set, different PROXY_API_KEY changes no native-route result.
- * - Followers send it (not PROXY_API_KEY) on deferred-delivery hops.
+ * - Followers send only the purpose-separated hop bearer on deferred delivery.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { createHmac } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -29,6 +30,8 @@ const ENV = [
   "PROXY_STATE_DIR",
   "PORT",
 ];
+const GATE = "fixture-hygiene-gate-key";
+const HOP = createHmac("sha256", GATE).update("today-native-hop-v1").digest("hex");
 const NATIVE = "fixture-native-engine-key";
 const OTHER = "fixture-proxy-api-key";
 let saved: Record<string, string | undefined> = {};
@@ -122,7 +125,7 @@ describe("native routes take NATIVE_ENGINE_KEY", () => {
     expect((without[0] as unknown[])[2]).toBe(200);
   });
 
-  test("authority hops /hygiene/native-gate and /hygiene/native-delivery accept the native key only", async () => {
+  test("authority accepts the derived hop and legacy native bearer on both deferred routes", async () => {
     process.env.NATIVE_ENGINE_KEY = NATIVE;
     // Past authentication, the malformed ticket answers 400.
     expect((await delivery(NATIVE)).status).toBe(400);
@@ -141,10 +144,28 @@ describe("native routes take NATIVE_ENGINE_KEY", () => {
     expect((await gate(NATIVE)).status).toBe(200);
     expect((await delivery(NATIVE)).status).toBe(400);
     expect((await gate(OTHER)).status).toBe(403);
+    for (const blank of [undefined, "", "   "]) {
+      if (blank === undefined) delete process.env.HYGIENE_GATE_KEY;
+      else process.env.HYGIENE_GATE_KEY = blank;
+      expect((await gate(HOP)).status).toBe(403);
+      expect((await delivery(HOP)).status).toBe(403);
+    }
+    process.env.HYGIENE_GATE_KEY = GATE;
+    expect((await gate(HOP)).status).toBe(200);
+    expect((await delivery(HOP)).status).toBe(400);
+    expect((await gate(NATIVE)).status).toBe(200);
+    expect((await delivery(NATIVE)).status).toBe(400);
+    expect((await gate(GATE)).status).toBe(403);
+    expect((await delivery(GATE)).status).toBe(403);
+    expect((await local("/hygiene/native-delivery", { bearer: HOP })).status).toBe(403);
+    for (const bearer of [HOP, GATE]) {
+      for (const path of ["chats/select", "turns/prepare", "turns/finish", "scrub"])
+        expect((await local("/native/v1/" + path, { bearer })).status).toBe(401);
+    }
+    expect((await local("/native/v1/capabilities", { method: "GET", bearer: HOP })).status).toBe(401);
   });
 
   test("three-key matrix: only the native key opens native routes, and it opens nothing else", async () => {
-    const GATE = "fixture-hygiene-gate-key";
     process.env.NATIVE_ENGINE_KEY = NATIVE;
     process.env.HYGIENE_GATE_KEY = GATE;
     process.env.PROXY_API_KEY = OTHER;
@@ -186,7 +207,7 @@ describe("the scrubber knows the native key", () => {
   });
 });
 
-describe("followers send NATIVE_ENGINE_KEY on deferred-delivery hops", () => {
+describe("followers send the derived credential on deferred-delivery hops", () => {
   async function withAuthority(run: (base: string, seen: (string | null)[]) => Promise<void>) {
     const seen: (string | null)[] = [];
     const server = Bun.serve({
@@ -206,25 +227,22 @@ describe("followers send NATIVE_ENGINE_KEY on deferred-delivery hops", () => {
     }
   }
 
-  test("sendOutageTicket and deferred remoteGateRequest carry the native key, not PROXY_API_KEY", async () => {
+  test("sendOutageTicket and deferred remoteGateRequest carry only the hop credential", async () => {
     process.env.NATIVE_ENGINE_KEY = NATIVE;
     process.env.PROXY_API_KEY = OTHER;
+    process.env.HYGIENE_GATE_KEY = GATE;
     await withAuthority(async (base, seen) => {
       expect(await sendOutageTicket(base, "00000000-0000-0000-0000-000000000000", ["k"])).toBe(true);
       const decision = await remoteGateRequest(base, { model: "sonnet", input: "hi" } as never, true);
       expect(decision?.action).toBe("forward");
-      expect(seen).toEqual([`Bearer ${NATIVE}`, `Bearer ${NATIVE}`]);
+      expect(seen).toEqual([`Bearer ${HOP}`, `Bearer ${HOP}`]);
     });
   });
 
-  test("with only NATIVE_ENGINE_KEY set the hops still go out; with it blank they fail closed without a request", async () => {
+  test.each([undefined, "", "   "])("missing or blank gate key (%p) sends neither hop", async (key) => {
     process.env.NATIVE_ENGINE_KEY = NATIVE;
-    await withAuthority(async (base, seen) => {
-      expect(await sendOutageTicket(base, "00000000-0000-0000-0000-000000000000", ["k"])).toBe(true);
-      expect(seen).toEqual([`Bearer ${NATIVE}`]);
-    });
-    process.env.NATIVE_ENGINE_KEY = "";
     process.env.PROXY_API_KEY = OTHER;
+    if (key !== undefined) process.env.HYGIENE_GATE_KEY = key;
     await withAuthority(async (base, seen) => {
       expect(await sendOutageTicket(base, "00000000-0000-0000-0000-000000000000", ["k"])).toBe(false);
       const decision = await remoteGateRequest(base, { model: "sonnet", input: "hi" } as never, true);
