@@ -428,3 +428,30 @@ test("flag off: the native-call nudge is unchanged", () => {
   delete process.env[FLAG];
   expect(nudgeMessage(["exec_command"])).toContain('{"name":"exec_command","arguments":"<json string>"}');
 });
+
+// ---------------------------------------------------------------------------------
+// Flag off at runtime: a reply that already carries non-string arguments takes
+// 5281e07's path exactly (one turn, no new tool_error, no stringify, no number check).
+// Same outcomes as logs/flagoff-5281e07.txt from the pasc probe, which ran 5281e07's tree.
+// ---------------------------------------------------------------------------------
+describe("flag off: object arguments take 5281e07's path", () => {
+  const patch = "*** Begin Patch\n*** Add File: a.txt\n+hi\n*** End Patch\n";
+  const cases: ReadonlyArray<readonly [string, Call[], unknown[][]]> = [
+    ["function object", [{ name: "exec_command", arguments: { cmd: "ls" } }], [["function_call", { cmd: "ls" }]]],
+    ["unsafe integer", [{ name: "write_stdin", arguments: { session_id: 12345678901234567890 } }], [["function_call", { session_id: 12345678901234567000 }]]],
+    ["custom-tool object", [{ name: "apply_patch", arguments: { input: patch } }], [["custom_tool_call", { input: patch }]]],
+    ["null", [{ name: "exec_command", arguments: null }], [["function_call", null]]],
+  ];
+  for (const [label, calls, expected] of cases) {
+    test(label, async () => {
+      const { items, fake } = await turn([{ text: "", tool_calls: calls }]);
+      expect(await fake.messages()).toHaveLength(1);
+      expect(items.map((item) => [item.type, item.type === "function_call" ? item.arguments : item.input])).toEqual(expected);
+    });
+  }
+  test("tool_search object still throws as before", async () => {
+    await fakeClaude([{ text: "", tool_calls: [{ name: "__codex_tool_search", arguments: { query: "x" } }] }]);
+    const req = request();
+    await expect(runClaude(req).then((output) => responseObject(req, output))).rejects.toThrow("Tool search arguments must be valid JSON");
+  });
+});
