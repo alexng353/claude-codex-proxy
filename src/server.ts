@@ -21,6 +21,13 @@ import { startZoneCheck } from "./zone-check";
 // Refuse startup on changed/unapproved ruling bytes, even while intake is disabled.
 askInstructions();
 
+// A handoff must never drain the working slot in favor of a broken Claude pin.
+const claudeBin = process.env.CLAUDE_BIN ?? "claude";
+if (!Bun.which(claudeBin)) {
+  console.error(`CLAUDE_BIN is missing or not executable: ${JSON.stringify(claudeBin)}`);
+  process.exit(1);
+}
+
 const hostname = process.env.HOST ?? "127.0.0.1";
 const port = Number(process.env.PORT ?? 3456);
 /** This copy's own port for /health, so a handoff checks the new copy itself (alex-0230). */
