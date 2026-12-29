@@ -10,6 +10,7 @@
  * results, which can hold anything the chat was working on.
  */
 
+import { nudgeArgumentsExample } from "./args-object";
 import type { ToolDescriptor } from "./request";
 
 /** Corrective messages one Codex turn may send before native calls fail the turn. */
@@ -301,7 +302,7 @@ function refusedInputs(
 export function nudgeMessage(names: readonly string[], echo = ""): string {
   const lines = names.map(
     (name) =>
-      `\`${name}\` is a Codex tool. Call it by returning it in StructuredOutput tool_calls: {"name":${JSON.stringify(name)},"arguments":"<json string>"}`,
+      `\`${name}\` is a Codex tool. Call it by returning it in StructuredOutput tool_calls: {"name":${JSON.stringify(name)},"arguments":${nudgeArgumentsExample()}}`,
   );
   return `<tool_error>\nNo tool ran: you called a Codex tool as a native Claude tool, and Claude Code has no native tools here.\n${lines.join("\n")}\n${echo}Reply again with the corrected text and tool_calls.\n</tool_error>`;
 }

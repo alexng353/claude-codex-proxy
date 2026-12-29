@@ -36,6 +36,23 @@ export function functionArgumentsRule(objects = argsObjectEnabled()): string {
 // Calls whose arguments the model sent as something other than a string. Custom tools
 // take raw text, so such a call to one is corrected, never stringified into its input.
 const notString = new WeakSet<object>();
+// Of those, calls holding a number JSON text cannot round-trip: Claude Code has already
+// parsed the object, so an integer past 2^53 is rounded (review r1). The digits only
+// survive in the string form, so these calls get a correction asking for it.
+const inexact = new WeakSet<object>();
+
+/** True when a number in the value cannot be written back exactly as it was sent. */
+export function hasInexactNumber(value: unknown): boolean {
+  if (typeof value === "number")
+    return !Number.isFinite(value) || Object.is(value, -0) || (Number.isInteger(value) && !Number.isSafeInteger(value));
+  if (Array.isArray(value)) return value.some(hasInexactNumber);
+  return !!value && typeof value === "object" && Object.values(value).some(hasInexactNumber);
+}
+
+/** True when the model's object arguments held a number that may have been rounded. */
+export function sentInexactNumber(call: object): boolean {
+  return inexact.has(call);
+}
 
 /** True when the model sent this call's arguments as a non-string (now stringified). */
 export function sentAsObject(call: object): boolean {
@@ -54,6 +71,12 @@ export function stringifyObjectArguments(calls: unknown[]): void {
     const record = call as { arguments?: unknown };
     if (typeof record.arguments === "string" || record.arguments === undefined) continue;
     notString.add(call);
+    if (hasInexactNumber(record.arguments)) inexact.add(call);
     record.arguments = JSON.stringify(record.arguments);
   }
+}
+
+/** The JSON-object shape the native-call nudge shows, per the flag. */
+export function nudgeArgumentsExample(objects = argsObjectEnabled()): string {
+  return objects ? "{...parameters}" : '"<json string>"';
 }

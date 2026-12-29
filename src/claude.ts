@@ -86,7 +86,7 @@ import {
   type ClaudeInputBlock,
   type ToolDescriptor,
 } from "./request";
-import { sentAsObject, stringifyObjectArguments } from "./args-object";
+import { sentAsObject, sentInexactNumber, stringifyObjectArguments } from "./args-object";
 import type {
   ClaudeResult,
   ProxyOutput,
@@ -1139,6 +1139,7 @@ const PROXY_MESSAGES = [
   /^Claude CLI worker is (closed|already processing a turn)$/,
   /^Claude CLI requested unavailable tool: /,
   /^Claude CLI sent a JSON object to custom tool: /,
+  /^Claude CLI sent an inexact number in object arguments: /,
   /^Unable to record the thread's Claude account$/,
 ];
 
@@ -1232,6 +1233,8 @@ export async function runIsolatedClaude(request: ResponsesRequest, signal: Abort
       new Map(toolDescriptors(requestTools(request)).map((tool) => [tool.proxyName, tool] as const)),
     );
     if (custom) throw new Error(`Claude CLI sent a JSON object to custom tool: ${custom}`);
+    const rounded = output.tool_calls.find((call) => sentInexactNumber(call))?.name;
+    if (rounded) throw new Error(`Claude CLI sent an inexact number in object arguments: ${rounded}`);
     // Strip a model-supplied `native` marker, as the main path does (pntcf r2 Bacon L3).
     // Spread first, as ed7256a did, so a null element stays harmless (Hypatia-pntcf2-r1 H3).
     return { text: "", toolCalls: output.tool_calls.map(call => {
@@ -1465,6 +1468,12 @@ async function runClaudeTurn(
       return {
         message: `<tool_error>\nNo tool calls were executed. ${custom} is a custom tool: its arguments must be the exact raw input string, not a JSON object. Reply again with the corrected text and tool_calls.\n</tool_error>`,
         failure: `Claude CLI sent a JSON object to custom tool: ${custom}`,
+      };
+    const rounded = output.tool_calls.find((call) => sentInexactNumber(call))?.name;
+    if (rounded)
+      return {
+        message: `<tool_error>\nNo tool calls were executed. The arguments of ${rounded} hold a number a JSON object cannot carry exactly (an integer beyond 2^53, or -0). Send that call's arguments as a JSON-encoded string instead, with the number written exactly. Reply again with the corrected text and tool_calls.\n</tool_error>`,
+        failure: `Claude CLI sent an inexact number in object arguments: ${rounded}`,
       };
     const unknown = output.tool_calls
       .map((call) => call.name)
