@@ -1,3 +1,4 @@
+import { argumentsSchema, functionArgumentsRule } from "./args-object";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { homedir } from "node:os";
@@ -477,7 +478,7 @@ function toolInstructions(request: ResponsesRequest): string {
 ${tools.map(describeTool).join("\n")}
 </available_tools>
 
-You are the model inside the Codex agent loop. Return Codex-provided tool requests in tool_calls even when Claude has an equivalent built-in tool. For a function tool, arguments must be a JSON object encoded as a string. For a custom tool, arguments must be the exact raw input string. For ${TOOL_SEARCH_NAME}, arguments must be {"query":"specific tool names and capabilities","limit":8} encoded as JSON; use it before concluding that an instructed MCP, plugin, app, browser, node_repl, or cua_repl tool is unavailable. For ${COMPUTER_TOOL_NAME}, arguments must be one computer action object or {"actions":[...]} encoded as JSON. Use only listed tool names. You may return multiple independent tool calls. Do not claim a Codex tool succeeded until its tool result appears in the conversation. Images are attached directly to this message; inspect them without calling native tools.`;
+You are the model inside the Codex agent loop. Return Codex-provided tool requests in tool_calls even when Claude has an equivalent built-in tool. ${functionArgumentsRule()} For a custom tool, arguments must be the exact raw input string. For ${TOOL_SEARCH_NAME}, arguments must be {"query":"specific tool names and capabilities","limit":8} encoded as JSON; use it before concluding that an instructed MCP, plugin, app, browser, node_repl, or cua_repl tool is unavailable. For ${COMPUTER_TOOL_NAME}, arguments must be one computer action object or {"actions":[...]} encoded as JSON. Use only listed tool names. You may return multiple independent tool calls. Do not claim a Codex tool succeeded until its tool result appears in the conversation. Images are attached directly to this message; inspect them without calling native tools.`;
 }
 
 export function requestToPrompt(request: ResponsesRequest): string {
@@ -609,7 +610,7 @@ export function outputSchema(tools: ResponseTool[]): Record<string, unknown> {
             description:
               "Exact tool name from <available_tools> or from a tool loaded by tool search (namespace.name).",
           },
-          arguments: { type: "string" },
+          arguments: argumentsSchema(),
         },
         required: ["name", "arguments"],
         additionalProperties: false,

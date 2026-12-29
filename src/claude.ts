@@ -84,7 +84,9 @@ import {
   toolDescriptors,
   validateCompactionItems,
   type ClaudeInputBlock,
+  type ToolDescriptor,
 } from "./request";
+import { sentAsObject, stringifyObjectArguments } from "./args-object";
 import type {
   ClaudeResult,
   ProxyOutput,
@@ -1136,6 +1138,7 @@ const PROXY_MESSAGES = [
   /^Claude CLI exited with code -?\d+$/,
   /^Claude CLI worker is (closed|already processing a turn)$/,
   /^Claude CLI requested unavailable tool: /,
+  /^Claude CLI sent a JSON object to custom tool: /,
   /^Unable to record the thread's Claude account$/,
 ];
 
@@ -1175,6 +1178,9 @@ export function parseStructuredOutput(result: ClaudeResult): StructuredOutput {
   )
     throw new InvalidStructuredOutput();
   if (result.structured_output) viaStructuredOutput.add(structured);
+  // PROXY_ARGS_OBJECT: object arguments become today's JSON string here, before any
+  // check, guard or repair reads them (args-object.ts).
+  stringifyObjectArguments(structured.tool_calls);
   return structured;
 }
 
@@ -1221,6 +1227,11 @@ export async function runIsolatedClaude(request: ResponsesRequest, signal: Abort
     const result = await worker.run(prepared.content, turn, 1);
     signal.throwIfAborted();
     const output = parseStructuredOutput(result);
+    const custom = objectForCustomTool(
+      output.tool_calls,
+      new Map(toolDescriptors(requestTools(request)).map((tool) => [tool.proxyName, tool] as const)),
+    );
+    if (custom) throw new Error(`Claude CLI sent a JSON object to custom tool: ${custom}`);
     // Strip a model-supplied `native` marker, as the main path does (pntcf r2 Bacon L3).
     // Spread first, as ed7256a did, so a null element stays harmless (Hypatia-pntcf2-r1 H3).
     return { text: "", toolCalls: output.tool_calls.map(call => {
@@ -1449,6 +1460,12 @@ async function runClaudeTurn(
     return await compactionOutput(worker, request, turn, structured, native);
 
   structured = await corrected(worker, turn, structured, (output) => {
+    const custom = objectForCustomTool(output.tool_calls, descriptors);
+    if (custom)
+      return {
+        message: `<tool_error>\nNo tool calls were executed. ${custom} is a custom tool: its arguments must be the exact raw input string, not a JSON object. Reply again with the corrected text and tool_calls.\n</tool_error>`,
+        failure: `Claude CLI sent a JSON object to custom tool: ${custom}`,
+      };
     const unknown = output.tool_calls
       .map((call) => call.name)
       .filter((name) => !allowedTools.has(name));
@@ -1490,6 +1507,14 @@ async function runClaudeTurn(
     toolCalls,
     usage: visibleUsage(request, text + JSON.stringify(toolCalls)),
   };
+}
+
+/** The first custom tool the model sent non-string arguments to, if any. */
+function objectForCustomTool(
+  calls: StructuredOutput["tool_calls"],
+  descriptors: ReadonlyMap<string, ToolDescriptor>,
+): string | undefined {
+  return calls.find((call) => sentAsObject(call) && descriptors.get(call.name)?.type === "custom")?.name;
 }
 
 /** A follow-up asking the worker to fix its answer, and the error if it never does. */
