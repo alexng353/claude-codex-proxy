@@ -305,3 +305,51 @@ test('a cached usage report cannot end an authentication incident without valida
   expect(accountStatus()[0].authFailedSince).toBe(since);
   expect((await probeAccount(account, async () => 'failed')).result).toBe(`auth failed since ${since}`);
 }, SPAWNS_TIMEOUT_MS);
+
+test("only a complete probe can establish the absence of a session meter", () => {
+  const [account] = listAccounts();
+  const status = () => accountStatus().find(row => row.name === account.name)!;
+  const now = Date.now();
+  const meter = { usedPercent: 21, resetsAt: new Date(now + HOUR).toISOString() };
+  const weekly = { seven_day: meter };
+  applyProbe(account, weekly, now);
+  expect(status().windowsFrom).toBe("probe");
+  expect(status().windows.five_hour).toBeUndefined();
+  observeRateLimit(account, { unifiedWindows: { seven_day: { utilization: 0.21 } } }, now + 1);
+  expect(status().windowsFrom).toBeUndefined();
+  applyProbe(account, { ...weekly, five_hour: meter }, now + 2);
+  expect(status().windowsFrom).toBe("probe");
+  expect(status().windows.five_hour.usedPercent).toBe(21);
+  const expired = { ...meter, resetsAt: new Date(now - HOUR).toISOString() };
+  applyProbe(account, { ...weekly, five_hour: expired }, now + 3);
+  expect(status().windows.five_hour).toBeUndefined();
+  expect(status().windowsFrom).toBeUndefined();
+  // A live window at probe time can also expire before /accounts reads it.
+  applyProbe(account, { ...weekly, five_hour: expired }, now + 4, now - 2 * HOUR);
+  expect(status().windowsFrom).toBeUndefined();
+});
+
+test("a malformed session in a completed CLI report cannot prove absence", async () => {
+  await fakeCli();
+  const [account] = listAccounts();
+  const weekly = { kind: "weekly_all", percent: 21, resets_at: new Date(Date.now() + HOUR).toISOString() };
+  for (const broken of [false, true]) {
+    const text = report(broken ? [weekly, { kind: "session", percent: null }] : [weekly]);
+    await writeFile(join(root, "usage-95.jsonl"), text);
+    await writeFile(join(root, "usage-100.jsonl"), text);
+    await probeAccount(account, async () => "healthy");
+    const row = accountStatus().find(row => row.name === account.name)!;
+    expect(row.windows.seven_day.usedPercent).toBe(21);
+    expect(row.windowsFrom).toBe(broken ? undefined : "probe");
+  }
+}, SPAWNS_TIMEOUT_MS);
+
+test("failed probe refreshes cannot certify a weekly-only plan indefinitely", () => {
+  const [account] = listAccounts();
+  const now = Date.now();
+  const weekly = { seven_day: { usedPercent: 21, resetsAt: new Date(now + HOUR).toISOString() } };
+  applyProbe(account, weekly, now - HOUR);
+  const row = accountStatus().find(row => row.name === account.name)!;
+  expect(row.windows.seven_day.usedPercent).toBe(21);
+  expect(row.windowsFrom).toBeUndefined();
+});

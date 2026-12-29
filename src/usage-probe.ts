@@ -37,6 +37,10 @@ const FAILED_REFRESH_AGE_MS = 10 * 60_000;
 
 /** Windows from `claude -p /usage --output-format stream-json`, keyed like `rate_limit_event`. */
 export function parseUsageReport(text: string): Record<string, ProbeWindow> | undefined {
+  return parseProbe(text)?.windows;
+}
+
+function parseProbe(text: string) {
   for (const line of text.split("\n")) {
     let event: any;
     try {
@@ -63,7 +67,8 @@ export function parseUsageReport(text: string): Record<string, ProbeWindow> | un
         resetsAt: Number.isFinite(resets) ? new Date(resets).toISOString() : null,
       };
     }
-    if (Object.keys(windows).length) return windows;
+    const count = Object.keys(windows).length;
+    if (count) return { windows, complete: count === limits.length };
   }
   return undefined;
 }
@@ -98,6 +103,7 @@ export function applyProbe(
   windows: Record<string, ProbeWindow>,
   startedAt: number,
   now = Date.now(),
+  complete = true,
 ): boolean {
   const info = toRateLimitInfo(windows, now);
   if (!info) return false;
@@ -105,7 +111,9 @@ export function applyProbe(
   // before this probe's reading is installed (review P-M1).
   const seen = lastObservedAt(account.name);
   if (seen !== undefined && seen > startedAt) return false;
-  observeRateLimit(account, info, startedAt);
+  // A skipped meter (including an expired one) cannot prove absence.
+  const intact = complete && Object.keys(windows).length === Object.keys(info.unifiedWindows ?? {}).length;
+  observeRateLimit(account, info, startedAt, intact ? "probe" : undefined);
   return true;
 }
 
@@ -191,9 +199,10 @@ export async function probeAccount(
   );
   checkAuthExpiry(account);
   const completed = !result.timedOut && result.code === 0;
-  const windows = completed ? parseUsageReport(result.text) : undefined;
+  const probe = completed ? parseProbe(result.text) : undefined;
+  const windows = probe?.windows;
   // A valid report wins over startup diagnostics. Keep meters fresh even during an incident.
-  const applied = windows ? applyProbe(account, windows, startedAt) : false;
+  const applied = probe ? applyProbe(account, probe.windows, startedAt, Date.now(), probe.complete) : false;
   if (windows) clearRefreshSuspicion(account);
   if (windows && (observedId === undefined || authIncidentCredentialsChanged(account, observedId))) {
     markAuthSucceeded(account, observedId);

@@ -51,7 +51,7 @@ const linkedAt = new Map<string, number>();
  * `weeklyAt` is when its seven_day window was last reported: a report without
  * that window keeps the previous one (and its age) instead of erasing it.
  */
-const lastInfo = new Map<string, { info: RateLimitInfo; at: number; stale?: boolean; weeklyAt?: number }>();
+const lastInfo = new Map<string, { info: RateLimitInfo; at: number; stale?: boolean; weeklyAt?: number; windowsFrom?: "probe" }>();
 /** The usage file `lastInfo` last synced from, and that file's mtime then (alex-0217, 0230). */
 let restoredFrom: string | undefined;
 let restoredMtime = -1;
@@ -141,7 +141,10 @@ function seenInfo(name: string, now = Date.now()) {
       ([, window]) => !(window?.resetsAt && window.resetsAt * 1000 <= now),
     ),
   );
-  return { ...seen, info: { ...seen.info, unifiedWindows: windows } };
+  // A session may have expired since the probe. A filtered result no
+  // longer certifies the set of meters reported at observedAt.
+  const intact = Object.keys(windows).length === Object.keys(seen.info.unifiedWindows ?? {}).length;
+  return { ...seen, windowsFrom: intact ? seen.windowsFrom : undefined, info: { ...seen.info, unifiedWindows: windows } };
 }
 
 /**
@@ -454,7 +457,7 @@ export type RateLimitInfo = {
 };
 
 /** Apply a stream-json `rate_limit_event`; only "rejected" blocks the account. */
-export function observeRateLimit(account: Account, info: RateLimitInfo, at = Date.now()): void {
+export function observeRateLimit(account: Account, info: RateLimitInfo, at = Date.now(), windowsFrom?: "probe"): void {
   restoreUsage();
   const mine = lastInfo.get(account.name);
   // A probe passes the time it started: a turn that reported after that is newer.
@@ -476,7 +479,7 @@ export function observeRateLimit(account: Account, info: RateLimitInfo, at = Dat
       weekly = { ...previous, resetsAt: incoming.resetsAt };
     lastInfo.set(account.name, keep
       ? { info: { ...info, unifiedWindows: { ...info.unifiedWindows, seven_day: weekly } }, at, weeklyAt: mine!.weeklyAt ?? mine!.at }
-      : { info, at });
+      : { info, at, windowsFrom });
     saveUsage();
   }
   if (info.status !== "rejected") return;
@@ -495,6 +498,10 @@ const LIMIT_TEXT =
 export function isLimitError(status: unknown, text: string | undefined): boolean {
   return status === 429 || LIMIT_TEXT.test(text ?? "");
 }
+
+// Allow three missed 12-minute refreshes plus scheduling jitter. Expire
+// the certification independently of the weekly meter and native events.
+const PROBE_CERTIFICATION_MS = 45 * 60_000;
 
 export function accountStatus() {
   const now = Date.now();
@@ -527,6 +534,8 @@ export function accountStatus() {
       observedAt: seen ? new Date(seen.at).toISOString() : null,
       // Restored from before a restart, not reported again since (alex-0217).
       stale: seen?.stale === true,
+      // "probe" only for a complete /usage report at observedAt, never a turn.
+      windowsFrom: seen && now - seen.at < PROBE_CERTIFICATION_MS ? seen.windowsFrom : undefined,
       windows: Object.fromEntries(
         Object.entries(windows).map(([name, window]) => [
           name,
