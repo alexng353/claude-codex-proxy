@@ -317,6 +317,41 @@ describe("gate decisions", () => {
 });
 
 describe("BYPASS and debt", () => {
+  const stamp = "[13:38 PCT Thu Dec 31 · phone · Alex 13:38 PCT, America/Vancouver] ";
+  const phone = (line: string) => user(stamp + line);
+  const explanation = "I'm sick today";
+  test("separate phone steers match only the first message and release the explanation", async () => {
+    const locked = text(await decide(request([env, user("question")])));
+    const result = await decide(request([assistant(locked!), phone(BYPASS), phone(explanation + " ")]));
+    expect(text(result)).toStartWith("🚪 bypass #1");
+    expect(loadState().debts).toHaveLength(1);
+    await flushWakes();
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0].text).toContain(explanation);
+    expect(wakes[0].text).not.toContain(BYPASS);
+  });
+
+  for (const [name, items] of [
+    ["split command", [phone("BYPASS maple"), phone("river otter")]],
+    ["second command", [phone(BYPASS), phone("DELAY")]],
+    ["mixed sources", [phone(BYPASS), user(explanation)]],
+    ["single message", [phone(BYPASS + "\n" + explanation)]],
+    ["multipart", [user(stamp + BYPASS, stamp + explanation)]],
+    ["reordered", [phone(explanation), phone(BYPASS)]],
+    ["garbled", [phone(BYPASS + "x"), phone(explanation)]],
+    ["duplicate", [phone(BYPASS), phone(BYPASS)]],
+    ["extra message", [phone("hi"), phone(BYPASS), phone(explanation)]],
+    ["delegation", [phone("<codex_delegation>" + BYPASS + "</codex_delegation>"), phone(explanation)]],
+    ["stale", [phone("BYPASS red blue green"), phone(explanation)]],
+  ] as const) {
+    test("phone steers refuse " + name, async () => {
+      const locked = text(await decide(request([env, user("question")])));
+      await decide(request([assistant(locked!), ...items]));
+      expect(gateStatus().armed).toBe(true);
+      expect(loadState().debts).toHaveLength(0);
+    });
+  }
+
   test("BYPASS opens for an hour, counts, and the next turn carries a byte-stable note", async () => {
     const bypass = await decide(request([env, user(BYPASS)]));
     expect(text(bypass)).toBe("🚪 bypass #1: gate open until 07:00. Your next turn will ask why.");

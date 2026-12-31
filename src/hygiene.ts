@@ -1811,6 +1811,7 @@ export type TurnClass =
        * (BYPASS, DELAY, LATER) are matched against this.
        */
       own: string;
+      multipleOwnParts?: true;
       images: TurnImage[];
     };
 
@@ -1850,6 +1851,32 @@ const STAMP_ALEX = String.raw`(?: · Alex ${STAMP_CLOCK}, [A-Za-z0-9_+/-]{1,128}
 const STAMP = String.raw`\[${STAMP_CLOCK} ${STAMP_DATE}(?: \(${STAMP_CLOCK}(?: ${STAMP_DATE})?\))?(?: · [\w.-]{1,32})?${STAMP_ALEX}\]\s*`;
 const SENT_AT_STAMP = new RegExp(`^${STAMP}`);
 const TRAILING_STAMP = new RegExp(`${STAMP}$`);
+// Codex can append two steers after one stop hook. Only trust distinct input
+// items here. Splitting the joined text would turn a pasted line into a command.
+export function phoneSteerPair(request: ResponsesRequest, own: string) {
+  const input = request.input;
+  if (!Array.isArray(input) || input.length < 2) return;
+  const previous = input.at(-3);
+  if (previous && previous.role !== "assistant") return;
+  const lines: string[] = [];
+  let stamp: string | undefined;
+  for (const item of input.slice(-2)) {
+    if (!isUserMessage(item)) return;
+    const parts = partsOf(item);
+    if (parts.length !== 1 || parts[0].type !== "input_text" || typeof parts[0].text !== "string") return;
+    const raw = parts[0].text;
+    const prefix = raw.match(SENT_AT_STAMP)?.[0];
+    if (!prefix?.includes(" · phone · Alex ") || (stamp && stamp !== prefix)) return;
+    stamp = prefix;
+    const line = raw.slice(prefix.length).trim();
+    if (!line || /[\r\n<>]/.test(raw) || line !== ownText(raw)) return;
+    lines.push(line);
+  }
+  // Both items must have survived the full turn's human attribution rules.
+  if (lines.join("\n") !== own) return;
+  return { command: lines[0], followup: lines[1] };
+}
+
 /** Where any synthetic wrapper (or relay markup) opens, with or without attributes or a self-close. */
 const WRAPPER_OPENER = new RegExp(
   [...SYNTHETIC_PREFIXES, "<dthread_message>"]
@@ -1941,7 +1968,8 @@ export function classifyTurn(request: ResponsesRequest, extraGatedTriggers: stri
       }
     });
   }
-  return { type: "human", newest: human.at(-1)!, text: texts.join("\n").trim(), own: own.join("\n").trim(), images };
+  return { type: "human", newest: human.at(-1)!, text: texts.join("\n").trim(), own: own.join("\n").trim(), images,
+    ...(own.length > 1 ? { multipleOwnParts: true as const } : {}) };
 }
 
 // ---- Message keys (byte-stable note placement) ----

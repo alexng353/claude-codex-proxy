@@ -80,6 +80,7 @@ import {
   recordBypass,
   candidateSlots,
   classifyTurn,
+  phoneSteerPair,
   clockLabel,
   reportPhotoOutcome,
   delayActive,
@@ -1649,7 +1650,7 @@ function lockPhrase(state: GateState, due: { slot: string }[], now: number): { w
  * bare BYPASS, a typo or an earlier lock's words get the lock text again with
  * the current phrase. Counting, the 1 h window and the debt are unchanged.
  */
-function bypassReply(state: GateState, now: number, text: string): string {
+function bypassReply(state: GateState, now: number, text: string, assembled: boolean): string {
   if (bypassActive(state, now))
     return `🚪 bypass already open until ${clockLabel(Date.parse(state.bypass.until!))}.`;
   const due = outstanding(state, now);
@@ -1658,7 +1659,7 @@ function bypassReply(state: GateState, now: number, text: string): string {
     return "✅ gate is already clear; no bypass used.";
   }
   const { words } = lockPhrase(state, due, now);
-  if (!matchesPhrase(text, words)) {
+  if (assembled || !matchesPhrase(text, words)) {
     const why = /^bypass$/i.test(text.trim().replace(/[.!?,]+$/, ""))
       ? "🔑 BYPASS needs this lock's three words."
       : "🔑 That isn't this lock's BYPASS phrase.";
@@ -2288,6 +2289,7 @@ async function decideHumanTurn(
   const keys = messageKeys(request.input as ResponseInputItem[]);
   const thread = request.prompt_cache_key ?? "";
   const outcome = await decideHuman(turn, {
+    phonePair: phoneSteerPair(request, turn.own),
     thread,
     keyFor: (item) => keys.get(item),
     askTextFor: (item) => newestAskText(request, item),
@@ -2300,6 +2302,7 @@ async function decideHumanTurn(
 
 /** What `decideHuman` reads of the turn's request, and where it holds a message. */
 export type HumanIO = {
+  phonePair?: ReturnType<typeof phoneSteerPair>;
   thread: string;
   /** The message key of the input item at an index (`messageKeys`). */
   keyFor: (item: number) => string | undefined;
@@ -2362,9 +2365,14 @@ async function decideHuman(
     io.hold({ key, at: new Date(now).toISOString(), text: BATCHED_NOTE, attachments: 0 });
   };
   if (!turn.images.length && (isBareBypass(turn.own) || (locked && isBypassAttempt(turn.own)))) {
-    const text = bypassReply(state, now, turn.own);
+    const pair = io.phonePair;
+    const separate = locked && pair && !COMMAND_SHAPE.test(pair.followup)
+      && matchesPhrase(pair.command, state.bypass.phrase?.words);
+    const text = bypassReply(state, now, separate ? pair.command : turn.own, !!turn.multipleOwnParts && !separate);
     save({ what: "command", answer: text });
-    holdBatched();
+    if (separate && bypassActive(state, now)) {
+      io.hold({ key: io.keyFor(turn.newest) ?? "", at: new Date(now).toISOString(), text: pair.followup, attachments: 0 });
+    } else holdBatched();
     release(state, now, "BYPASS");
     return { action: "respond", text };
   }
