@@ -92,8 +92,10 @@ export const RESUMED_ARGUMENTS_NOTE =
  * "1": every resumed worker gets the line. "ab": only chats in the note arm, the rest being
  * a same-time control; the string share falls by itself as pre-object histories age out,
  * so only arms compared at once show the effect. The arm is per chat, from a hash of the
- * Codex thread id, so every worker of a chat (resumes, failovers, replays) stays in one arm
- * and a control chat's transcript never holds the line. No thread: no arm, no line.
+ * Codex thread id, so every worker of a chat (resumes, failovers, replays) stays in one arm.
+ * A Codex fork of a note-arm chat into a control-arm thread can still resume a transcript
+ * that holds the line (continuations match on history, not thread; review r3), so the
+ * canary drops such control chats from its count. No thread: no arm, no line.
  */
 export function noteArm(threadId: string | undefined): "note" | "control" | "off" {
   const flag = process.env[ARGS_NOTE_FLAG];
