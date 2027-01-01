@@ -1381,7 +1381,7 @@ async function runClaudeTurn(
     ? await prepareClaudePrompt(deltaRequest(request, delta))
     : await replayPrompt();
   // PROXY_ARGS_OBJECT_NOTE: a resumed worker's history holds string arguments, which it copies.
-  const note = delta && worker.resumed ? resumedArgumentsNote(request.tools ?? []) : undefined;
+  const note = delta && worker.resumed ? resumedArgumentsNote(request.tools ?? [], worker.sessionId) : undefined;
   if (note) prepared.content.push({ type: "text", text: note });
   let shrunk = false;
   const replayWorker = async (next: Account): Promise<ClaudeWorker> => {

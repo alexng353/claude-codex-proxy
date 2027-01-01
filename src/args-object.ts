@@ -79,7 +79,7 @@ export function stringifyObjectArguments(calls: unknown[]): void {
 }
 
 /**
- * Option 3, behind PROXY_ARGS_OBJECT_NOTE=1 (exactly "1"): one line for each turn on a
+ * Option 3, behind PROXY_ARGS_OBJECT_NOTE ("1" or "ab", see noteArm): one line for each turn on a
  * worker resumed from a stored session. Such chats copy the string arguments in their
  * history (canary run 5: 68 of 480 calls as strings, against 8 of 822 in new chats).
  * Only with object arguments on and a function tool in the request.
@@ -88,8 +88,20 @@ export const ARGS_NOTE_FLAG = "PROXY_ARGS_OBJECT_NOTE";
 export const RESUMED_ARGUMENTS_NOTE =
   "From now on, send each function tool's arguments as a JSON object of its parameters, even where earlier calls in this conversation used a JSON string.";
 
-export function resumedArgumentsNote(tools: ReadonlyArray<{ type?: string }>): string | undefined {
-  if (process.env[ARGS_NOTE_FLAG] !== "1" || !argsObjectEnabled()) return undefined;
+/**
+ * "1": every resumed worker gets the line. "ab": only those whose session id starts with
+ * an even hex digit, the odd half being a same-time control; the string share falls by
+ * itself as pre-object histories age out, so only arms compared at once show the effect.
+ */
+export function noteArm(sessionId: string): "note" | "control" | "off" {
+  const flag = process.env[ARGS_NOTE_FLAG];
+  if (flag === "1") return "note";
+  if (flag !== "ab") return "off";
+  return parseInt(sessionId.charAt(0), 16) % 2 === 0 ? "note" : "control";
+}
+
+export function resumedArgumentsNote(tools: ReadonlyArray<{ type?: string }>, sessionId: string): string | undefined {
+  if (noteArm(sessionId) !== "note" || !argsObjectEnabled()) return undefined;
   return tools.some((tool) => tool.type === "function") ? RESUMED_ARGUMENTS_NOTE : undefined;
 }
 
