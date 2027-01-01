@@ -120,13 +120,10 @@ const argsOf = (items: Array<Record<string, unknown>>) =>
 // ---------------------------------------------------------------------------------
 describe("flag off", () => {
   beforeEach(() => { process.env[FLAG] = "0"; });
-  for (const value of ["0"]) {
-    test(`${FLAG}=${JSON.stringify(value)}: schema and prompt are HEAD 5281e07's, byte for byte`, () => {
-      process.env[FLAG] = value;
-      expect(JSON.stringify(outputSchema(request().tools ?? []))).toBe(HEAD.schema);
-      expect(requestToPrompt(argsObjectRequest())).toBe(HEAD.prompt);
-    });
-  }
+  test(`${FLAG}="0": schema and prompt are HEAD 5281e07's, byte for byte`, () => {
+    expect(JSON.stringify(outputSchema(request().tools ?? []))).toBe(HEAD.schema);
+    expect(requestToPrompt(argsObjectRequest())).toBe(HEAD.prompt);
+  });
 
   test("the --json-schema the CLI is started with is HEAD's", async () => {
     const { fake } = await turn([{ text: "done" }]);
