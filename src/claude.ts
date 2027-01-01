@@ -86,7 +86,7 @@ import {
   type ClaudeInputBlock,
   type ToolDescriptor,
 } from "./request";
-import { sentAsObject, sentInexactNumber, stringifyObjectArguments } from "./args-object";
+import { resumedArgumentsNote, sentAsObject, sentInexactNumber, stringifyObjectArguments } from "./args-object";
 import type {
   ClaudeResult,
   ProxyOutput,
@@ -408,6 +408,10 @@ class ClaudeWorker {
   private closed = false;
   /** The stored session this process forked, if it did not start fresh. */
   private readonly resumedFrom?: string;
+  /** This process forked a stored session rather than starting fresh. */
+  get resumed(): boolean {
+    return this.resumedFrom !== undefined;
+  }
   /** How this process was started, so a composer prediction can fork its session. */
   private readonly bin: string;
   private readonly launchArgs: string[];
@@ -1376,6 +1380,9 @@ async function runClaudeTurn(
   let prepared = delta
     ? await prepareClaudePrompt(deltaRequest(request, delta))
     : await replayPrompt();
+  // PROXY_ARGS_OBJECT_NOTE: a resumed worker's history holds string arguments, which it copies.
+  const note = delta && worker.resumed ? resumedArgumentsNote(request.tools ?? []) : undefined;
+  if (note) prepared.content.push({ type: "text", text: note });
   let shrunk = false;
   const replayWorker = async (next: Account): Promise<ClaudeWorker> => {
     // Without a checkpoint, resuming could include the rejected answer.

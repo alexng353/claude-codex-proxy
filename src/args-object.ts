@@ -78,6 +78,21 @@ export function stringifyObjectArguments(calls: unknown[]): void {
   }
 }
 
+/**
+ * Option 3, behind PROXY_ARGS_OBJECT_NOTE=1 (exactly "1"): one line for each turn on a
+ * worker resumed from a stored session. Such chats copy the string arguments in their
+ * history (canary run 5: 68 of 480 calls as strings, against 8 of 822 in new chats).
+ * Only with object arguments on and a function tool in the request.
+ */
+export const ARGS_NOTE_FLAG = "PROXY_ARGS_OBJECT_NOTE";
+export const RESUMED_ARGUMENTS_NOTE =
+  "From now on, send each function tool's arguments as a JSON object of its parameters, even where earlier calls in this conversation used a JSON string.";
+
+export function resumedArgumentsNote(tools: ReadonlyArray<{ type?: string }>): string | undefined {
+  if (process.env[ARGS_NOTE_FLAG] !== "1" || !argsObjectEnabled()) return undefined;
+  return tools.some((tool) => tool.type === "function") ? RESUMED_ARGUMENTS_NOTE : undefined;
+}
+
 /** The JSON-object shape the native-call nudge shows, per the flag. */
 export function nudgeArgumentsExample(objects = argsObjectEnabled()): string {
   return objects ? "{...parameters}" : '"<json string>"';
