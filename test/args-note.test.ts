@@ -53,8 +53,8 @@ afterAll(async () => {
 const inputs = async () => (await readFile(join(directory, "inputs"), "utf8").catch(() => "")).split("\n").filter(Boolean);
 
 /** Three turns of one chat: a fresh worker, a resume from its stored session, a live turn on that worker. */
-async function chat(tools: unknown[] = [{ type: "function", name: "lookup", parameters: { type: "object" } }]) {
-  const base = { model: "claude-opus-5-5", instructions: `note-test-${++n}`, tools };
+async function chat(tools: unknown[] = [{ type: "function", name: "lookup", parameters: { type: "object" } }], extra: Record<string, unknown> = {}) {
+  const base = { model: "claude-opus-5-5", instructions: `note-test-${++n}`, tools, ...extra };
   const send = async (input: unknown) => (await (await handleRequest(new Request("http://local/v1/responses", {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...base, input }),
   }))).json()) as any;
@@ -108,24 +108,43 @@ test("a request without function tools gets no line", async () => {
 
 // Canary design (pasc): the resumed-chat string share also falls by itself as histories
 // written before object arguments age out, so the canary compares arms at the same time.
-// PROXY_ARGS_OBJECT_NOTE=ab gives the line only to workers whose session id starts with an
-// even hex digit; the odd half is the control.
+// PROXY_ARGS_OBJECT_NOTE=ab splits by chat: the Codex thread id (prompt_cache_key), hashed,
+// so every worker of a chat stays in one arm across resumes and failovers (review r2: a
+// session-id arm was redrawn on each fork, and a control fork inherited the line through
+// its transcript). sha256: thread-a 8…, thread-c c… (note); thread-b f…, thread-d 7… (control).
 import { resumedArgumentsNote, noteArm } from "../src/args-object";
 const FN = [{ type: "function" }];
 
-test("ab: the arm follows the session id's first hex digit", () => {
+test("ab: the arm follows the thread id's hash, and no thread means no line", () => {
   process.env.PROXY_ARGS_OBJECT_NOTE = "ab";
-  expect(noteArm("0a000000-0000-4000-8000-000000000000")).toBe("note");
-  expect(noteArm("e1000000-0000-4000-8000-000000000000")).toBe("note");
-  expect(noteArm("1a000000-0000-4000-8000-000000000000")).toBe("control");
-  expect(noteArm("f0000000-0000-4000-8000-000000000000")).toBe("control");
-  expect(resumedArgumentsNote(FN, "2b000000-0000-4000-8000-000000000000")).toContain(NOTE);
-  expect(resumedArgumentsNote(FN, "3b000000-0000-4000-8000-000000000000")).toBeUndefined();
+  expect(noteArm("thread-a")).toBe("note");
+  expect(noteArm("thread-c")).toBe("note");
+  expect(noteArm("thread-b")).toBe("control");
+  expect(noteArm("thread-d")).toBe("control");
+  expect(noteArm(undefined)).toBe("off");
+  expect(resumedArgumentsNote(FN, "thread-a")).toContain(NOTE);
+  expect(resumedArgumentsNote(FN, "thread-b")).toBeUndefined();
 });
 
-test("1: every resumed worker is in the note arm; off: none", () => {
+test("1: every resumed worker is in the note arm, thread or not; off: none", () => {
   process.env.PROXY_ARGS_OBJECT_NOTE = "1";
-  expect(resumedArgumentsNote(FN, "3b000000-0000-4000-8000-000000000000")).toContain(NOTE);
+  expect(resumedArgumentsNote(FN, "thread-b")).toContain(NOTE);
+  expect(resumedArgumentsNote(FN, undefined)).toContain(NOTE);
   delete process.env.PROXY_ARGS_OBJECT_NOTE;
-  expect(resumedArgumentsNote(FN, "2b000000-0000-4000-8000-000000000000")).toBeUndefined();
+  expect(resumedArgumentsNote(FN, "thread-a")).toBeUndefined();
+});
+
+test("ab, note-arm chat: its resumed turns carry the line", async () => {
+  process.env.PROXY_ARGS_OBJECT_NOTE = "ab";
+  const { fresh, resumed } = await chat(undefined, { prompt_cache_key: "thread-a" });
+  for (const line of fresh) expect(line).not.toContain(NOTE);
+  expect(resumed).toHaveLength(2);
+  for (const line of resumed) expect(line).toContain(NOTE);
+});
+
+test("ab, control-arm chat: never the line", async () => {
+  process.env.PROXY_ARGS_OBJECT_NOTE = "ab";
+  const { fresh, resumed } = await chat(undefined, { prompt_cache_key: "thread-b" });
+  expect(resumed).toHaveLength(2);
+  for (const line of [...fresh, ...resumed]) expect(line).not.toContain(NOTE);
 });
