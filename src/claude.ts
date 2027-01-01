@@ -1381,8 +1381,12 @@ async function runClaudeTurn(
     ? await prepareClaudePrompt(deltaRequest(request, delta))
     : await replayPrompt();
   // PROXY_ARGS_OBJECT_NOTE: a resumed worker's history holds string arguments, which it copies.
-  const note = delta && worker.resumed ? resumedArgumentsNote(request.tools ?? [], worker.sessionId) : undefined;
-  if (note) prepared.content.push({ type: "text", text: note });
+  // Decided per attempt from the worker that runs it: a failover may fork a resumed worker
+  // from a fresh one, and a full replay (delta cleared) is never resumed.
+  const contentFor = (w: ClaudeWorker): ClaudeInputBlock[] => {
+    const note = delta && w.resumed ? resumedArgumentsNote(request.tools ?? [], turn.threadId) : undefined;
+    return note ? [...prepared.content, { type: "text", text: note }] : prepared.content;
+  };
   let shrunk = false;
   const replayWorker = async (next: Account): Promise<ClaudeWorker> => {
     // Without a checkpoint, resuming could include the rejected answer.
@@ -1400,7 +1404,7 @@ async function runClaudeTurn(
     let attempt = 1;
     for (; ; attempt++) {
       try {
-        result = await worker.run(prepared.content, turn, attempt);
+        result = await worker.run(contentFor(worker), turn, attempt);
       } catch (error) {
         // Closed first, as before telemetry; the failover event below records a replay.
         worker.close("error");

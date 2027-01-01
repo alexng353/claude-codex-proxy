@@ -89,19 +89,22 @@ export const RESUMED_ARGUMENTS_NOTE =
   "From now on, send each function tool's arguments as a JSON object of its parameters, even where earlier calls in this conversation used a JSON string.";
 
 /**
- * "1": every resumed worker gets the line. "ab": only those whose session id starts with
- * an even hex digit, the odd half being a same-time control; the string share falls by
- * itself as pre-object histories age out, so only arms compared at once show the effect.
+ * "1": every resumed worker gets the line. "ab": only chats in the note arm, the rest being
+ * a same-time control; the string share falls by itself as pre-object histories age out,
+ * so only arms compared at once show the effect. The arm is per chat, from a hash of the
+ * Codex thread id, so every worker of a chat (resumes, failovers, replays) stays in one arm
+ * and a control chat's transcript never holds the line. No thread: no arm, no line.
  */
-export function noteArm(sessionId: string): "note" | "control" | "off" {
+export function noteArm(threadId: string | undefined): "note" | "control" | "off" {
   const flag = process.env[ARGS_NOTE_FLAG];
   if (flag === "1") return "note";
-  if (flag !== "ab") return "off";
-  return parseInt(sessionId.charAt(0), 16) % 2 === 0 ? "note" : "control";
+  if (flag !== "ab" || !threadId) return "off";
+  const digit = parseInt(new Bun.CryptoHasher("sha256").update(threadId).digest("hex").charAt(0), 16);
+  return digit % 2 === 0 ? "note" : "control";
 }
 
-export function resumedArgumentsNote(tools: ReadonlyArray<{ type?: string }>, sessionId: string): string | undefined {
-  if (noteArm(sessionId) !== "note" || !argsObjectEnabled()) return undefined;
+export function resumedArgumentsNote(tools: ReadonlyArray<{ type?: string }>, threadId: string | undefined): string | undefined {
+  if (noteArm(threadId) !== "note" || !argsObjectEnabled()) return undefined;
   return tools.some((tool) => tool.type === "function") ? RESUMED_ARGUMENTS_NOTE : undefined;
 }
 
