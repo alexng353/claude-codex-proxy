@@ -105,3 +105,27 @@ test("a request without function tools gets no line", async () => {
   expect(resumed.length).toBeGreaterThan(0);
   for (const line of resumed) expect(line).not.toContain(NOTE);
 });
+
+// Canary design (pasc): the resumed-chat string share also falls by itself as histories
+// written before object arguments age out, so the canary compares arms at the same time.
+// PROXY_ARGS_OBJECT_NOTE=ab gives the line only to workers whose session id starts with an
+// even hex digit; the odd half is the control.
+import { resumedArgumentsNote, noteArm } from "../src/args-object";
+const FN = [{ type: "function" }];
+
+test("ab: the arm follows the session id's first hex digit", () => {
+  process.env.PROXY_ARGS_OBJECT_NOTE = "ab";
+  expect(noteArm("0a000000-0000-4000-8000-000000000000")).toBe("note");
+  expect(noteArm("e1000000-0000-4000-8000-000000000000")).toBe("note");
+  expect(noteArm("1a000000-0000-4000-8000-000000000000")).toBe("control");
+  expect(noteArm("f0000000-0000-4000-8000-000000000000")).toBe("control");
+  expect(resumedArgumentsNote(FN, "2b000000-0000-4000-8000-000000000000")).toContain(NOTE);
+  expect(resumedArgumentsNote(FN, "3b000000-0000-4000-8000-000000000000")).toBeUndefined();
+});
+
+test("1: every resumed worker is in the note arm; off: none", () => {
+  process.env.PROXY_ARGS_OBJECT_NOTE = "1";
+  expect(resumedArgumentsNote(FN, "3b000000-0000-4000-8000-000000000000")).toContain(NOTE);
+  delete process.env.PROXY_ARGS_OBJECT_NOTE;
+  expect(resumedArgumentsNote(FN, "2b000000-0000-4000-8000-000000000000")).toBeUndefined();
+});
