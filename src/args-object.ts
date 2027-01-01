@@ -4,15 +4,17 @@
 // arguments JSON is escaped twice: once by hand inside the string, once by the outer
 // layer. Every recorded bad-JSON failure (2,974 on Forge in December, all
 // claude-opus-5-5) sat in the hand-escaped layer; the outer layer parsed every time.
-// With PROXY_ARGS_OBJECT=1 the schema also accepts an object, which the proxy turns
-// into the string Codex expects, so the model escapes once. A string still takes
-// today's path, repair included. Off (the default), schema and prompt are HEAD's.
+// The schema also accepts an object, which the proxy turns into the string Codex
+// expects, so the model escapes once. A string still takes today's path, repair
+// included. On by default since Forge canary run 5 (Dec 31 2026: F1 5.92/1k against a
+// 20.9/1k baseline median); PROXY_ARGS_OBJECT=0 is the kill switch and restores HEAD
+// 5281e07's schema, prompt and runtime path.
 
-/** The environment variable that turns object arguments on: exactly "1". */
+/** The kill switch for object arguments: exactly "0" turns them off. */
 export const ARGS_OBJECT_FLAG = "PROXY_ARGS_OBJECT";
 
 export function argsObjectEnabled(): boolean {
-  return process.env[ARGS_OBJECT_FLAG] === "1";
+  return process.env[ARGS_OBJECT_FLAG] !== "0";
 }
 
 /** The `arguments` schema for one tool call. */

@@ -140,9 +140,12 @@ let logSpy: ReturnType<typeof spyOn>;
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), "native-convert-"));
   saved = Object.fromEntries(
-    ["CLAUDE_BIN", "CLAUDE_CONFIG_DIR", "PROXY_STATE_DIR", "PROXY_NATIVE_CONVERT"].map((key) => [key, process.env[key]]),
+    ["CLAUDE_BIN", "CLAUDE_CONFIG_DIR", "PROXY_STATE_DIR", "PROXY_NATIVE_CONVERT", "PROXY_ARGS_OBJECT"].map((key) => [key, process.env[key]]),
   );
   delete process.env.PROXY_NATIVE_CONVERT;
+  // These pin the string-form nudge text; object arguments (default on) change its example,
+  // which test/args-object.test.ts covers, so they run with its kill switch.
+  process.env.PROXY_ARGS_OBJECT = "0";
   await mkdir(join(root, "base"));
   await mkdir(join(root, "state"));
   process.env.CLAUDE_CONFIG_DIR = join(root, "base");

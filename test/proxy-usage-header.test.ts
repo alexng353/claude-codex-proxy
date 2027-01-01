@@ -18,6 +18,9 @@ let modeFile = "";
 const old: Record<string, string | undefined> = {};
 
 beforeAll(async () => {
+  // BASELINE predates object tool-call arguments (default on), whose prompt line is longer.
+  old.PROXY_ARGS_OBJECT = process.env.PROXY_ARGS_OBJECT;
+  process.env.PROXY_ARGS_OBJECT = "0";
   directory = await mkdtemp(join(tmpdir(), "proxy-usage-header-"));
   modeFile = join(directory, "mode");
   const executable = join(directory, "claude.js");
