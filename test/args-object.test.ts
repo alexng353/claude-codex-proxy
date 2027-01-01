@@ -116,13 +116,13 @@ const argsOf = (items: Array<Record<string, unknown>>) =>
   items.filter((item) => item.type === "function_call").map((item) => item.arguments as string);
 
 // ---------------------------------------------------------------------------------
-// Flag off: byte-identical to HEAD 5281e07.
+// Kill switch (PROXY_ARGS_OBJECT=0): byte-identical to HEAD 5281e07.
 // ---------------------------------------------------------------------------------
 describe("flag off", () => {
-  for (const value of [undefined, "", "0", "true", "yes"]) {
+  beforeEach(() => { process.env[FLAG] = "0"; });
+  for (const value of ["0"]) {
     test(`${FLAG}=${JSON.stringify(value)}: schema and prompt are HEAD 5281e07's, byte for byte`, () => {
-      if (value === undefined) delete process.env[FLAG];
-      else process.env[FLAG] = value;
+      process.env[FLAG] = value;
       expect(JSON.stringify(outputSchema(request().tools ?? []))).toBe(HEAD.schema);
       expect(requestToPrompt(argsObjectRequest())).toBe(HEAD.prompt);
     });
@@ -132,6 +132,27 @@ describe("flag off", () => {
     const { fake } = await turn([{ text: "done" }]);
     const argv = await fake.argv();
     expect(argv[argv.indexOf("--json-schema") + 1]).toBe(HEAD.schema);
+  });
+});
+
+// ---------------------------------------------------------------------------------
+// Default on (proxy-args-default-on, after canary run 5): unset or any value but "0" is on.
+// ---------------------------------------------------------------------------------
+describe("default on", () => {
+  for (const value of [undefined, "", "1", "true", "yes"]) {
+    test(`${FLAG}=${JSON.stringify(value)}: the schema and prompt offer an object`, () => {
+      if (value === undefined) delete process.env[FLAG];
+      else process.env[FLAG] = value;
+      const args = (outputSchema(request().tools ?? []) as any).properties.tool_calls.items.properties.arguments;
+      expect(args.anyOf.map((branch: { type: string }) => branch.type)).toEqual(["object", "string"]);
+      expect(requestToPrompt(argsObjectRequest())).toContain("arguments must be the JSON object of its parameters, not a string.");
+    });
+  }
+
+  test("unset: an object reaches Codex as its JSON string", async () => {
+    delete process.env[FLAG];
+    const { items } = await turn([{ text: "", tool_calls: [{ name: "exec_command", arguments: { cmd: "ls" } }] }]);
+    expect(argsOf(items)).toEqual(['{"cmd":"ls"}']);
   });
 });
 
@@ -320,7 +341,7 @@ test("flag on: tool_search with object arguments becomes the same tool_search_ca
 // ---------------------------------------------------------------------------------
 describe("truncated answers", () => {
   const cut = j`{"text":"","tool_calls":[{"name":"exec_command","arguments":{"cmd":"grep -n '⧵"x`;
-  for (const flag of [undefined, "1"]) {
+  for (const flag of ["0", "1", undefined]) {
     test(`a cut-off object answer gets the delivery correction, then fails (${FLAG}=${flag ?? "unset"})`, async () => {
       if (flag) process.env[FLAG] = flag;
       const fake = await fakeClaude([{ raw: cut }]);
@@ -330,6 +351,7 @@ describe("truncated answers", () => {
   }
 
   test("an object missing its required field reaches Codex as today's string would", async () => {
+    process.env[FLAG] = "0";
     const off = argsOf((await turn([{ text: "", tool_calls: [{ name: "exec_command", arguments: "{}" }] }])).items);
     closeIdleWorkers();
     process.env[FLAG] = "1";
@@ -425,7 +447,7 @@ describe("flag on: other paths (review r1)", () => {
 });
 
 test("flag off: the native-call nudge is unchanged", () => {
-  delete process.env[FLAG];
+  process.env[FLAG] = "0";
   expect(nudgeMessage(["exec_command"])).toContain('{"name":"exec_command","arguments":"<json string>"}');
 });
 
@@ -435,6 +457,7 @@ test("flag off: the native-call nudge is unchanged", () => {
 // Same outcomes as logs/flagoff-5281e07.txt from the pasc probe, which ran 5281e07's tree.
 // ---------------------------------------------------------------------------------
 describe("flag off: object arguments take 5281e07's path", () => {
+  beforeEach(() => { process.env[FLAG] = "0"; });
   const patch = "*** Begin Patch\n*** Add File: a.txt\n+hi\n*** End Patch\n";
   const cases: ReadonlyArray<readonly [string, Call[], unknown[][]]> = [
     ["function object", [{ name: "exec_command", arguments: { cmd: "ls" } }], [["function_call", { cmd: "ls" }]]],
